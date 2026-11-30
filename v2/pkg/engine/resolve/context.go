@@ -260,9 +260,10 @@ func (c *Context) SetRateLimiter(limiter RateLimiter) {
 	c.rateLimiter = limiter
 }
 
-// responseCacheSubgraph is what the cache does for one subgraph.
-type responseCacheSubgraph struct {
-	ttl          time.Duration
+// subgraphCacheSettings holds the fallback TTL for a fetch and the user ID digest
+// used to build private cache keys when a private ID is configured.
+type subgraphCacheSettings struct {
+	fallbackTTL  time.Duration
 	privateID    caching.Digest
 	hasPrivateID bool
 }
@@ -271,13 +272,13 @@ type responseCache struct {
 	store        caching.Cache
 	onError      func(error)
 	invalidation ResponseCacheTagIndexOptions
-	// def serves every subgraph without an entry of its own, unless defaultDisabled.
-	def             responseCacheSubgraph
-	defaultDisabled bool
-	// subgraphs is the caller's map, read only after SetResponseCache.
-	subgraphs map[string]ResponseCacheSubgraphOptions
-	// privateIDs holds each entry's own id, digested once.
-	privateIDs map[string]caching.Digest
+	// Unconfigured subgraphs use the default TTL and private ID unless caching is disabled for them.
+	defaultSettings              subgraphCacheSettings
+	disableUnconfiguredSubgraphs bool
+	// subgraphOptions references the caller's read-only configuration.
+	subgraphOptions map[string]ResponseCacheSubgraphOptions
+	// subgraphPrivateIDs contains digests for enabled entries with an explicit private ID.
+	subgraphPrivateIDs map[string]caching.Digest
 	// singleFlightID tells requests acting for different users apart. It covers
 	// every id in play, the default and each entry's.
 	singleFlightID    caching.Digest
@@ -292,33 +293,29 @@ type responseCache struct {
 	unsatisfied  atomic.Bool
 }
 
-// responseCacheFor is the cache's settings for a subgraph, or false when nothing
-// of that subgraph is cached. No entry means the default. An entry replaces the
-// default whole: its private id is its own or none.
-func (c *Context) responseCacheFor(subgraph string) (responseCacheSubgraph, bool) {
-	if c.responseCache == nil {
-		return responseCacheSubgraph{}, false
-	}
-	opts, ok := c.responseCache.subgraphs[subgraph]
-	// When no specific subgraph path is available
-	if !ok {
-		if c.responseCache.defaultDisabled {
-			return responseCacheSubgraph{}, false
+// settingsForSubgraph returns the effective settings and whether caching is enabled for this subgraph.
+func (rc *responseCache) settingsForSubgraph(name string) (subgraphCacheSettings, bool) {
+	opts, configured := rc.subgraphOptions[name]
+	if !configured {
+		if rc.disableUnconfiguredSubgraphs {
+			return subgraphCacheSettings{}, false
 		}
-		return c.responseCache.def, true
+		return rc.defaultSettings, true
 	}
 	if opts.Disabled {
-		return responseCacheSubgraph{}, false
+		return subgraphCacheSettings{}, false
 	}
-	sub := responseCacheSubgraph{ttl: c.responseCache.def.ttl}
+
+	fallbackTTL := rc.defaultSettings.fallbackTTL
 	if opts.DefaultTTL != nil {
-		sub.ttl = *opts.DefaultTTL
+		fallbackTTL = *opts.DefaultTTL
 	}
-	if opts.PrivateID != "" {
-		sub.privateID = c.responseCache.privateIDs[subgraph]
-		sub.hasPrivateID = true
-	}
-	return sub, true
+	privateID, hasPrivateID := rc.subgraphPrivateIDs[name]
+	return subgraphCacheSettings{
+		fallbackTTL:  fallbackTTL,
+		privateID:    privateID,
+		hasPrivateID: hasPrivateID,
+	}, true
 }
 
 // responseCacheSingleFlightID is what keeps two users' resolutions apart in the
@@ -381,9 +378,9 @@ type ResponseCacheOptions struct {
 	// DefaultDisabled caches nothing of a subgraph without an entry in Subgraphs,
 	// so only the entries that are not Disabled are cached at all.
 	DefaultDisabled bool
-	// Subgraphs overrides the above per subgraph, keyed by FetchInfo.DataSourceName.
-	// An entry replaces DefaultTTL and PrivateID whole for that subgraph. The map
-	// is kept, not copied, and must not change after SetResponseCache.
+	// Subgraphs configures caching per FetchInfo.DataSourceName. An entry with a nil
+	// DefaultTTL inherits the global TTL. Each entry supplies its own PrivateID.
+	// The map must not change after SetResponseCache.
 	Subgraphs map[string]ResponseCacheSubgraphOptions
 	// OnlyIfCached fails every fetch the cache cannot answer instead of sending
 	// it (RFC 9111 §5.2.1.7). Fetches of uncached subgraphs fail too.
@@ -408,23 +405,23 @@ func (c *Context) SetResponseCache(opts ResponseCacheOptions) {
 		return
 	}
 	rc := &responseCache{
-		store:           opts.Store,
-		onError:         opts.OnError,
-		invalidation:    opts.Invalidation,
-		def:             responseCacheSubgraph{ttl: opts.DefaultTTL},
-		defaultDisabled: opts.DefaultDisabled,
-		subgraphs:       opts.Subgraphs,
-		onlyIfCached:    opts.OnlyIfCached,
-		traceDetails:    opts.TraceDetails,
+		store:                        opts.Store,
+		onError:                      opts.OnError,
+		invalidation:                 opts.Invalidation,
+		defaultSettings:              subgraphCacheSettings{fallbackTTL: opts.DefaultTTL},
+		disableUnconfiguredSubgraphs: opts.DefaultDisabled,
+		subgraphOptions:              opts.Subgraphs,
+		onlyIfCached:                 opts.OnlyIfCached,
+		traceDetails:                 opts.TraceDetails,
 	}
 	if opts.DefaultDisabled {
 		// Nothing is keyed by it, so it must not keep users apart either.
 		opts.PrivateID = ""
 	}
 	if opts.PrivateID != "" {
-		rc.def.privateID = caching.DigestString(opts.PrivateID)
-		rc.def.hasPrivateID = true
-		rc.singleFlightID = rc.def.privateID
+		rc.defaultSettings.privateID = caching.DigestString(opts.PrivateID)
+		rc.defaultSettings.hasPrivateID = true
+		rc.singleFlightID = rc.defaultSettings.privateID
 		rc.hasSingleFlightID = true
 	}
 
@@ -433,10 +430,10 @@ func (c *Context) SetResponseCache(opts ResponseCacheOptions) {
 		if sub.Disabled || sub.PrivateID == "" {
 			continue
 		}
-		if rc.privateIDs == nil {
-			rc.privateIDs = make(map[string]caching.Digest)
+		if rc.subgraphPrivateIDs == nil {
+			rc.subgraphPrivateIDs = make(map[string]caching.Digest)
 		}
-		rc.privateIDs[name] = caching.DigestString(sub.PrivateID)
+		rc.subgraphPrivateIDs[name] = caching.DigestString(sub.PrivateID)
 		named = append(named, name)
 	}
 	if len(named) > 0 {

@@ -15,8 +15,7 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/caching"
 )
 
-// responseCacheEnabled reports whether this request was handed a cache. Whether
-// a particular fetch is cached is responseCacheSubgraph's call.
+// responseCacheEnabled reports whether a response cache is configured for this request.
 func (l *Loader) responseCacheEnabled() bool {
 	return l.ctx != nil && l.ctx.responseCache != nil
 }
@@ -35,26 +34,25 @@ func (l *Loader) responseCacheRefuse(res *result) bool {
 	return true
 }
 
-// responseCacheSubgraph is the cache's settings for the subgraph a fetch goes
-// to, or false when nothing of that subgraph is cached.
-func (l *Loader) responseCacheSubgraph(subgraph string) (responseCacheSubgraph, bool) {
+// responseCacheSettingsFor returns the subgraph settings when this request can use the cache.
+func (l *Loader) responseCacheSettingsFor(subgraph string) (subgraphCacheSettings, bool) {
 	if !l.responseCacheEnabled() {
-		return responseCacheSubgraph{}, false
+		return subgraphCacheSettings{}, false
 	}
 	// A mutation or subscription must see fresh data, entities included.
 	if l.info != nil && l.info.OperationType != ast.OperationTypeQuery {
-		return responseCacheSubgraph{}, false
+		return subgraphCacheSettings{}, false
 	}
 	// Uploaded files reach the subgraph but not the key.
 	if len(l.ctx.Files) > 0 {
-		return responseCacheSubgraph{}, false
+		return subgraphCacheSettings{}, false
 	}
-	return l.ctx.responseCacheFor(subgraph)
+	return l.ctx.responseCache.settingsForSubgraph(subgraph)
 }
 
-// responseCacheEnabledFor is responseCacheSubgraph for a caller that only gates.
+// responseCacheEnabledFor reports whether this request can use the cache for the given subgraph.
 func (l *Loader) responseCacheEnabledFor(subgraph string) bool {
-	_, ok := l.responseCacheSubgraph(subgraph)
+	_, ok := l.responseCacheSettingsFor(subgraph)
 	return ok
 }
 
@@ -142,16 +140,16 @@ func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 // decides which one is written. A subgraph the cache is off for gets no keys,
 // and so no lookup and no write.
 func (l *Loader) responseCacheSetKeys(prepared *preparedFetch, selection caching.Digest, entities []caching.Digest) {
-	sub, ok := l.responseCacheSubgraph(prepared.res.ds.Name)
+	settings, ok := l.responseCacheSettingsFor(prepared.res.ds.Name)
 	if !ok {
 		return
 	}
-	prepared.responseCacheKeys, prepared.responseCachePrivateKeys = l.responseCacheKeys(sub, selection, entities)
+	prepared.responseCacheKeys, prepared.responseCachePrivateKeys = l.responseCacheKeys(settings, selection, entities)
 }
 
 // responseCacheKeys is responseCacheSetKeys for a caller that keeps the keys
 // itself. privateKeys is nil when the subgraph has no user id.
-func (l *Loader) responseCacheKeys(sub responseCacheSubgraph, selection caching.Digest, entities []caching.Digest) (keys, privateKeys []string) {
+func (l *Loader) responseCacheKeys(settings subgraphCacheSettings, selection caching.Digest, entities []caching.Digest) (keys, privateKeys []string) {
 	// Forwarded client extensions reach the subgraph beside the input.
 	if len(l.ctx.Extensions) > 0 {
 		selection = caching.DigestParts(selection[:], l.ctx.Extensions)
@@ -161,13 +159,13 @@ func (l *Loader) responseCacheKeys(sub responseCacheSubgraph, selection caching.
 		keys[i] = caching.Key(entity, selection)
 	}
 
-	if !sub.hasPrivateID {
+	if !settings.hasPrivateID {
 		return keys, nil
 	}
 
 	privateKeys = make([]string, len(entities))
 	for i, entity := range entities {
-		privateKeys[i] = caching.PrivateKey(entity, selection, sub.privateID)
+		privateKeys[i] = caching.PrivateKey(entity, selection, settings.privateID)
 	}
 	return keys, privateKeys
 }
@@ -535,14 +533,14 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 		return nil
 	}
 
-	sub, ok := l.responseCacheSubgraph(res.ds.Name)
+	settings, ok := l.responseCacheSettingsFor(res.ds.Name)
 	if !ok {
 		return nil
 	}
 
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	policy := caching.CachePolicyOf(headers, res.sentHeaders, settings.fallbackTTL)
 	if policy.Decision != caching.StoreDecisionStored {
 		res.responseCache.StoreDecision = policy.Decision
 		return nil
@@ -828,7 +826,7 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 		return
 	}
 
-	sub, ok := l.responseCacheSubgraph(res.ds.Name)
+	settings, ok := l.responseCacheSettingsFor(res.ds.Name)
 	if !ok {
 		return
 	}
@@ -838,7 +836,7 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	// single-fetch path does.
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	policy := caching.CachePolicyOf(headers, res.sentHeaders, settings.fallbackTTL)
 	headerDecision := policy.Decision
 
 	// One Vary as well: what the merged answer varied on covers every entry in

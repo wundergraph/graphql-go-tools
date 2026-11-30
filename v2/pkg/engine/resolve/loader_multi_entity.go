@@ -363,7 +363,7 @@ func (l *Loader) assembleMultiEntity(opts *assembleMultiEntityOptions) (*assembl
 // setResponseCacheKeys derives and sets a key per unique representation of every
 // entry. Nothing is set for a subgraph the cache is off for.
 func (l *Loader) setResponseCacheKeys(subgraph string, entries []preparedMultiEntry, assembled *assembleMultiEntityResult) {
-	sub, ok := l.responseCacheSubgraph(subgraph)
+	settings, ok := l.responseCacheSettingsFor(subgraph)
 	if !ok {
 		return
 	}
@@ -382,7 +382,7 @@ func (l *Loader) setResponseCacheKeys(subgraph string, entries []preparedMultiEn
 			assembled.entryVariables[i],
 			assembled.footer,
 		)
-		multiEntry.responseCacheKeys, multiEntry.responseCachePrivateKeys = l.responseCacheKeys(sub, selection, multiEntry.representations)
+		multiEntry.responseCacheKeys, multiEntry.responseCachePrivateKeys = l.responseCacheKeys(settings, selection, multiEntry.representations)
 	}
 }
 

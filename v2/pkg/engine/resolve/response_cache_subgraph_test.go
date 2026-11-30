@@ -107,9 +107,9 @@ func TestResponseCacheSubgraphKeys(t *testing.T) {
 			"accounts": {PrivateID: "u1"},
 		}}
 		loader, _ := subgraphLoader(t, newTestCache(), "accounts", "public", body, opts)
-		sub, ok := loader.responseCacheSubgraph("accounts")
+		settings, ok := loader.responseCacheSettingsFor("accounts")
 		require.True(t, ok)
-		require.Equal(t, caching.DigestString("u1"), sub.privateID)
+		require.Equal(t, caching.DigestString("u1"), settings.privateID)
 	})
 }
 
