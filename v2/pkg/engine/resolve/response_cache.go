@@ -34,8 +34,8 @@ func (l *Loader) responseCacheRefuse(res *result) bool {
 	return true
 }
 
-// responseCacheSettingsFor returns the subgraph settings when this request can use the cache.
-func (l *Loader) responseCacheSettingsFor(subgraph string) responseCacheSettings {
+// responseCacheSettings returns the subgraph settings when this request can use the cache.
+func (l *Loader) responseCacheSettings(subgraph string) responseCacheSettings {
 	if !l.responseCacheEnabled() {
 		return responseCacheSettings{}
 	}
@@ -48,11 +48,6 @@ func (l *Loader) responseCacheSettingsFor(subgraph string) responseCacheSettings
 		return responseCacheSettings{}
 	}
 	return l.ctx.responseCache.settingsForSubgraph(subgraph)
-}
-
-// responseCacheEnabledFor reports whether this request can use the cache for the given subgraph.
-func (l *Loader) responseCacheEnabledFor(subgraph string) bool {
-	return l.responseCacheSettingsFor(subgraph).enabled
 }
 
 // ResponseCacheOperation is what the engine was doing when the cache failed it.
@@ -139,7 +134,7 @@ func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 // decides which one is written. A subgraph the cache is off for gets no keys,
 // and so no lookup and no write.
 func (l *Loader) responseCacheSetKeys(prepared *preparedFetch, selection caching.Digest, entities []caching.Digest) {
-	settings := l.responseCacheSettingsFor(prepared.res.ds.Name)
+	settings := l.responseCacheSettings(prepared.res.ds.Name)
 	if !settings.enabled {
 		return
 	}
@@ -532,7 +527,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 		return nil
 	}
 
-	settings := l.responseCacheSettingsFor(res.ds.Name)
+	settings := l.responseCacheSettings(res.ds.Name)
 	if !settings.enabled {
 		return nil
 	}
@@ -825,7 +820,7 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 		return
 	}
 
-	settings := l.responseCacheSettingsFor(res.ds.Name)
+	settings := l.responseCacheSettings(res.ds.Name)
 	if !settings.enabled {
 		return
 	}

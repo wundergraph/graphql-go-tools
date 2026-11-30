@@ -65,9 +65,9 @@ func TestResponseCacheSubgraphKeys(t *testing.T) {
 			"accounts": {Disabled: true},
 		}}
 		loader, res := subgraphLoader(t, newTestCache(), "accounts", "public", body, opts)
-		require.False(t, loader.responseCacheEnabledFor("accounts"))
-		require.True(t, loader.responseCacheEnabledFor("products"))
-		require.True(t, loader.responseCacheEnabledFor(""), "no name means the default")
+		require.False(t, loader.responseCacheSettings("accounts").enabled)
+		require.True(t, loader.responseCacheSettings("products").enabled)
+		require.True(t, loader.responseCacheSettings("").enabled, "no name means the default")
 
 		prepared := &preparedFetch{res: res}
 		loader.responseCacheSetKeys(prepared, sel, entities)
@@ -86,13 +86,13 @@ func TestResponseCacheSubgraphKeys(t *testing.T) {
 			"reviews":  {Disabled: true},
 		}}
 		loader, _ := subgraphLoader(t, newTestCache(), "accounts", "public", body, opts)
-		settings := loader.responseCacheSettingsFor("accounts")
+		settings := loader.responseCacheSettings("accounts")
 		require.True(t, settings.enabled)
 		require.Equal(t, time.Minute, settings.fallbackTTL)
 		require.False(t, settings.hasPrivateID)
-		require.False(t, loader.responseCacheEnabledFor("reviews"))
-		require.False(t, loader.responseCacheEnabledFor("products"))
-		require.False(t, loader.responseCacheEnabledFor(""))
+		require.False(t, loader.responseCacheSettings("reviews").enabled)
+		require.False(t, loader.responseCacheSettings("products").enabled)
+		require.False(t, loader.responseCacheSettings("").enabled)
 		_, ok := loader.ctx.responseCacheSingleFlightID()
 		require.False(t, ok, "the default's id keys nothing")
 	})
@@ -128,7 +128,7 @@ func TestResponseCacheSubgraphKeys(t *testing.T) {
 			"accounts": {PrivateID: "u1"},
 		}}
 		loader, _ := subgraphLoader(t, newTestCache(), "accounts", "public", body, opts)
-		settings := loader.responseCacheSettingsFor("accounts")
+		settings := loader.responseCacheSettings("accounts")
 		require.True(t, settings.enabled)
 		require.Equal(t, caching.DigestString("u1"), settings.privateID)
 	})
