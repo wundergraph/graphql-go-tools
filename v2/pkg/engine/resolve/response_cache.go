@@ -35,25 +35,24 @@ func (l *Loader) responseCacheRefuse(res *result) bool {
 }
 
 // responseCacheSettingsFor returns the subgraph settings when this request can use the cache.
-func (l *Loader) responseCacheSettingsFor(subgraph string) (subgraphCacheSettings, bool) {
+func (l *Loader) responseCacheSettingsFor(subgraph string) responseCacheSettings {
 	if !l.responseCacheEnabled() {
-		return subgraphCacheSettings{}, false
+		return responseCacheSettings{}
 	}
 	// A mutation or subscription must see fresh data, entities included.
 	if l.info != nil && l.info.OperationType != ast.OperationTypeQuery {
-		return subgraphCacheSettings{}, false
+		return responseCacheSettings{}
 	}
 	// Uploaded files reach the subgraph but not the key.
 	if len(l.ctx.Files) > 0 {
-		return subgraphCacheSettings{}, false
+		return responseCacheSettings{}
 	}
 	return l.ctx.responseCache.settingsForSubgraph(subgraph)
 }
 
 // responseCacheEnabledFor reports whether this request can use the cache for the given subgraph.
 func (l *Loader) responseCacheEnabledFor(subgraph string) bool {
-	_, ok := l.responseCacheSettingsFor(subgraph)
-	return ok
+	return l.responseCacheSettingsFor(subgraph).enabled
 }
 
 // ResponseCacheOperation is what the engine was doing when the cache failed it.
@@ -140,8 +139,8 @@ func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 // decides which one is written. A subgraph the cache is off for gets no keys,
 // and so no lookup and no write.
 func (l *Loader) responseCacheSetKeys(prepared *preparedFetch, selection caching.Digest, entities []caching.Digest) {
-	settings, ok := l.responseCacheSettingsFor(prepared.res.ds.Name)
-	if !ok {
+	settings := l.responseCacheSettingsFor(prepared.res.ds.Name)
+	if !settings.enabled {
 		return
 	}
 	prepared.responseCacheKeys, prepared.responseCachePrivateKeys = l.responseCacheKeys(settings, selection, entities)
@@ -149,7 +148,7 @@ func (l *Loader) responseCacheSetKeys(prepared *preparedFetch, selection caching
 
 // responseCacheKeys is responseCacheSetKeys for a caller that keeps the keys
 // itself. privateKeys is nil when the subgraph has no user id.
-func (l *Loader) responseCacheKeys(settings subgraphCacheSettings, selection caching.Digest, entities []caching.Digest) (keys, privateKeys []string) {
+func (l *Loader) responseCacheKeys(settings responseCacheSettings, selection caching.Digest, entities []caching.Digest) (keys, privateKeys []string) {
 	// Forwarded client extensions reach the subgraph beside the input.
 	if len(l.ctx.Extensions) > 0 {
 		selection = caching.DigestParts(selection[:], l.ctx.Extensions)
@@ -533,8 +532,8 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 		return nil
 	}
 
-	settings, ok := l.responseCacheSettingsFor(res.ds.Name)
-	if !ok {
+	settings := l.responseCacheSettingsFor(res.ds.Name)
+	if !settings.enabled {
 		return nil
 	}
 
@@ -826,8 +825,8 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 		return
 	}
 
-	settings, ok := l.responseCacheSettingsFor(res.ds.Name)
-	if !ok {
+	settings := l.responseCacheSettingsFor(res.ds.Name)
+	if !settings.enabled {
 		return
 	}
 
@@ -843,6 +842,7 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	// it, even one that alone would have varied on less.
 	var vary responseVary
 	if headerDecision == caching.StoreDecisionStored {
+		var ok bool
 		if vary, ok = responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res)); !ok {
 			headerDecision = caching.StoreDecisionUnusableVary
 		}

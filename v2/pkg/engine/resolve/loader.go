@@ -1976,6 +1976,7 @@ func (l *Loader) prepareBatchEntityFetch(fetchItem *FetchItem, fetch *BatchEntit
 	}
 	responseCacheHeaderEnd := preparedInput.Len()
 	var responseCacheItems []caching.Digest
+	cacheSettings := l.responseCacheSettingsFor(res.ds.Name)
 
 	batchItemIndex := 0
 	addSeparator := false
@@ -2017,7 +2018,7 @@ WithNextItem:
 				}
 			}
 			// Digested before WriteTo drains the buffer.
-			if l.responseCacheEnabledFor(res.ds.Name) {
+			if cacheSettings.enabled {
 				responseCacheItems = append(responseCacheItems, caching.DigestBytes(itemInput.Bytes()))
 			}
 			start := preparedInput.Len()
@@ -2056,7 +2057,7 @@ WithNextItem:
 	if len(responseCacheItems) > 0 {
 		rendered := preparedInput.Bytes()
 		selection := responseCacheSelection(rendered[:responseCacheHeaderEnd], rendered[responseCacheFooterStart:], undefinedVariables)
-		l.responseCacheSetKeys(prepared, selection, responseCacheItems)
+		prepared.responseCacheKeys, prepared.responseCachePrivateKeys = l.responseCacheKeys(cacheSettings, selection, responseCacheItems)
 	}
 
 	err = SetInputUndefinedVariables(preparedInput, undefinedVariables)
