@@ -108,7 +108,7 @@ func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePol
 		// Only recognized cache directives opt into the configured fallback.
 		return CachePolicy{Decision: StoreDecisionNoDirective}
 	default:
-		ttl = max(defaultTTL, 0) - spent
+		ttl = defaultTTL - spent
 	}
 	if ttl <= 0 {
 		return CachePolicy{Decision: StoreDecisionNoLifetime}

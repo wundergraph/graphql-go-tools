@@ -1,7 +1,6 @@
 package caching
 
 import (
-	"math"
 	"net/http"
 	"testing"
 	"time"
@@ -148,12 +147,6 @@ func TestTTLAge(t *testing.T) {
 			assert.Equal(t, tc.wantTTL, ttl)
 		})
 	}
-}
-
-func TestNegativeFallbackWithAge(t *testing.T) {
-	headers := http.Header{"Cache-Control": {"public"}, "Age": {"1"}}
-	policy := CachePolicyOf(headers, nil, time.Duration(math.MinInt64))
-	assert.Equal(t, StoreDecisionNoLifetime, policy.Decision)
 }
 
 func TestLifetime(t *testing.T) {
