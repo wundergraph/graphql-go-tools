@@ -37,6 +37,24 @@ func subgraphLoader(t *testing.T, store caching.Cache, subgraph, cacheControl, b
 	return &Loader{ctx: ctx}, res
 }
 
+func TestSetResponseCacheSnapshotsSubgraphSettings(t *testing.T) {
+	ttl := time.Minute
+	subgraphs := map[string]ResponseCacheSubgraphOptions{
+		"accounts": {DefaultTTL: &ttl, PrivateID: "u1"},
+	}
+	ctx := NewContext(context.Background())
+	ctx.SetResponseCache(ResponseCacheOptions{Store: newTestCache(), Subgraphs: subgraphs})
+
+	ttl = 0
+	subgraphs["accounts"] = ResponseCacheSubgraphOptions{Disabled: true}
+
+	settings := ctx.responseCache.settingsForSubgraph("accounts")
+	require.True(t, settings.enabled)
+	require.Equal(t, time.Minute, settings.fallbackTTL)
+	require.True(t, settings.hasPrivateID)
+	require.Equal(t, caching.DigestString("u1"), settings.privateID)
+}
+
 func TestResponseCacheSubgraphKeys(t *testing.T) {
 	const body = `{"data":{"_entities":[{"__typename":"User","id":1}]}}`
 	sel, e1 := caching.DigestString("sel"), caching.DigestString("e1")
