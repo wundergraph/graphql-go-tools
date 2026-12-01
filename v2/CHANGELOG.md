@@ -1,5 +1,31 @@
 # Changelog
 
+## [2.35.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.34.0...v2.35.0) (2026-11-27)
+
+
+### Features
+
+* **resolve:** support a zero fallback TTL per subgraph ([#1783](https://github.com/wundergraph/graphql-go-tools/issues/1783)) ([adb582a](https://github.com/wundergraph/graphql-go-tools/commit/adb582aa9d250271039dd7dbb17e62564202e55f))
+
+
+### Bug Fixes
+
+* **plan:** do not defer a field that repeats a mutation root fetch ([#1699](https://github.com/wundergraph/graphql-go-tools/issues/1699)) ([3496966](https://github.com/wundergraph/graphql-go-tools/commit/3496966c296123f6e4e3f484e5c325dc4a79a599))
+
+## [2.34.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.33.0...v2.34.0) (2026-11-26)
+
+
+### Features
+
+* **grpc_datasource:** support proto3 optional fields for nullable scalars ([#1786](https://github.com/wundergraph/graphql-go-tools/issues/1786)) ([efdec8c](https://github.com/wundergraph/graphql-go-tools/commit/efdec8caf684a4eff4a4b61bc37cf7ce52d79a0a))
+
+
+### Bug Fixes
+
+* **engine:** merge schema extensions into a root schema type ([#1746](https://github.com/wundergraph/graphql-go-tools/issues/1746)) ([5362871](https://github.com/wundergraph/graphql-go-tools/commit/5362871ab1c753555f90c6ca73a030af4b7f3e0c))
+* **grpc_datasource:** send wrapper-typed context fields to field resolvers ([#1790](https://github.com/wundergraph/graphql-go-tools/issues/1790)) ([2131b53](https://github.com/wundergraph/graphql-go-tools/commit/2131b5379f35038c87766ea0588d9a3b4c458b15))
+* **plan:** scope key external-state inheritance to ancestors ([#1727](https://github.com/wundergraph/graphql-go-tools/issues/1727)) ([5e5a884](https://github.com/wundergraph/graphql-go-tools/commit/5e5a884e566685072ba0bb8d75f18159564a5254))
+
 ## [2.33.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.32.3...v2.33.0) (2026-11-23)
 
 
