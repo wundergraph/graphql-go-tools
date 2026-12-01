@@ -3,6 +3,7 @@ package resolve
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -68,14 +69,7 @@ func TestInboundSingleFlight_LeaderPanicReleasesFlight(t *testing.T) {
 		followerErr <- err
 	}()
 	require.Eventually(t, func() bool {
-		joined := false
-		for i := range r.inboundRequestSingleFlight.shards {
-			r.inboundRequestSingleFlight.shards[i].m.Range(func(_, v any) bool {
-				joined = joined || v.(*InflightRequest).HasFollowers()
-				return true
-			})
-		}
-		return joined
+		return r.inboundRequestSingleFlight.maxFollowers() > 0
 	}, 3*time.Second, 5*time.Millisecond)
 
 	close(hooks.release)
@@ -106,5 +100,62 @@ func TestInboundSingleFlight_LeaderPanicReleasesFlight(t *testing.T) {
 		require.Equal(t, `{"data":{"name":"Jens"}}`, res.out)
 	case <-time.After(3 * time.Second):
 		t.Fatal("request after the panic is wedged on the stale flight")
+	}
+}
+
+// blockingFailAuthorizer fails once release is closed.
+type blockingFailAuthorizer struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (a *blockingFailAuthorizer) AuthorizeFields(*Context, []GraphCoordinate) ([]AuthorizationDecision, error) {
+	close(a.entered)
+	<-a.release
+	return nil, errors.New("authorizer failed")
+}
+
+func TestInboundSingleFlight_LeaderErrorReleasesFollowers(t *testing.T) {
+	// This test guards the deferred lead.abort(err) in ArenaResolveGraphQLResponse.
+	response := &GraphQLResponse{
+		Info: &GraphQLResponseInfo{
+			OperationType: ast.OperationTypeQuery,
+			AuthorizationCoordinates: []AuthorizationCoordinate{
+				{DataSourceID: "users", Coordinate: GraphCoordinate{TypeName: "Query", FieldName: "name"}},
+			},
+		},
+		Data: &Object{Fields: []*Field{{Name: []byte("name"), Value: &String{Path: []string{"name"}}}}},
+	}
+
+	r := newResolver(t.Context())
+	auth := &blockingFailAuthorizer{entered: make(chan struct{}), release: make(chan struct{})}
+	leaderErr := make(chan error, 1)
+	go func() {
+		ctx := NewContext(t.Context())
+		ctx.Request.ID = 43
+		ctx.SetPreFetchFieldAuthorizer(auth)
+		_, err := r.ArenaResolveGraphQLResponse(ctx, response, &bytes.Buffer{})
+		leaderErr <- err
+	}()
+	<-auth.entered
+
+	followerErr := make(chan error, 1)
+	go func() {
+		ctx := NewContext(t.Context())
+		ctx.Request.ID = 43
+		_, err := r.ArenaResolveGraphQLResponse(ctx, response, &bytes.Buffer{})
+		followerErr <- err
+	}()
+	require.Eventually(t, func() bool {
+		return r.inboundRequestSingleFlight.maxFollowers() > 0
+	}, 3*time.Second, 5*time.Millisecond)
+
+	close(auth.release)
+	require.EqualError(t, <-leaderErr, "authorizer failed")
+	select {
+	case err := <-followerErr:
+		require.EqualError(t, err, "authorizer failed")
+	case <-time.After(3 * time.Second):
+		t.Fatal("follower still waiting on the failed leader")
 	}
 }
