@@ -2216,18 +2216,27 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	}
 
 	item, shared := l.singleFlight.GetOrCreateItem(fetchItem, input, extraKey)
+	for shared {
+		select {
+		case <-item.loaded:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if !item.leaderCancelled {
+			break
+		}
+		// select picks at random when ctx is done too: do not fetch again then.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		item, shared = l.singleFlight.GetOrCreateItem(fetchItem, input, extraKey)
+	}
 	if res.singleFlightStats != nil {
 		res.singleFlightStats.used = true
 		res.singleFlightStats.shared = shared
 	}
 
 	if shared {
-		select {
-		case <-item.loaded:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-
 		if item.err != nil {
 			return item.err
 		}
@@ -2259,6 +2268,10 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 
 	// Perform the actual load
 	err := l.loadByContextDirect(ctx, source, headers, input, res)
+	// A data source may report a cancel as an error body and no error (gRPC),
+	// so only the leader's ctx tells whether the result is the followers' too.
+	// A per-subgraph timeout does not end ctx, so real timeouts are still shared.
+	item.leaderCancelled = ctx.Err() != nil
 	if err != nil {
 		item.err = err
 		return err
