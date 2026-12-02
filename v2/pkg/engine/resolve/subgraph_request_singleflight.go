@@ -39,6 +39,9 @@ type SingleFlightItem struct {
 	statusCode int
 	// err is non nil if the leader produced an error while doing the work
 	err error
+	// leaderCancelled is true when the leader's own request was cancelled during the fetch.
+	// Then response and err are not the followers', and they fetch again.
+	leaderCancelled bool
 	// sizeHint keeps track of the last 50 responses per fetchKey to give an estimate on the size
 	// this gives a leader a hint on how much space it should pre-allocate for buffers when fetching
 	// this reduces memory usage

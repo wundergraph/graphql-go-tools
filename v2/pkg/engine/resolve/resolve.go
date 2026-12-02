@@ -453,6 +453,11 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 				lead.abort(errDeduplicatedLeaderPanicked)
 				panic(p)
 			}
+			if ctx.ctx.Err() != nil {
+				// The leader's client went away, so its failure is not the followers'.
+				lead.abort(errDeduplicatedLeaderCancelled)
+				return
+			}
 			lead.abort(err)
 		}()
 	}
@@ -480,6 +485,7 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	db := &DataBuffer{data: resolvable.data}
 	loader := NewLoader(r.options, r.allowedErrorExtensionFields, r.allowedErrorFields, r.subgraphRequestSingleFlight, resolveArena.Arena, db, authorization)
 
+	loadedWhileCancelled := false
 	if !ctx.ExecutionOptions.SkipLoader {
 		// Pre-fetch field authorization only matters when fetches actually run. When the loader is
 		// skipped (e.g. query-plan-only responses) there are no origin fetches, so we must not invoke
@@ -489,6 +495,9 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 			return nil, err
 		}
 		err = loader.LoadGraphQLResponseData(ctx, response)
+		// A data source may report a cancel as an error body and no error (gRPC),
+		// so only the leader's ctx tells whether the loaded data is the followers' too.
+		loadedWhileCancelled = ctx.ctx.Err() != nil
 		if err != nil {
 			r.resolveArenaPool.Release(resolveArena)
 			return nil, err
@@ -528,10 +537,8 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	// Publish before the response buffer is released: the body lives in it.
 	// This runs after the leader has fully resolved and written its response, so all
 	// subgraph response headers have been accumulated on the leader's context.
-	//
-	// TODO(ROUTER-1010): when the leader's client cancels, followers still get
-	// the leader's error body instead of running on their own.
-	if lead != nil {
+	// A cancel after loading does not change the body: rendering does not watch ctx.
+	if lead != nil && !loadedWhileCancelled {
 		sfResult := inboundResult{body: buf.Bytes()}
 		if ctx.GetDeduplicationData != nil {
 			sfResult.sharedData = ctx.GetDeduplicationData(ctx.ctx)
