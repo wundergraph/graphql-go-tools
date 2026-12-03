@@ -119,9 +119,9 @@ type ResponseCacheInfo struct {
 	KeysRequested  int
 	KeysFound      int
 	LookupDuration time.Duration
-	// Parts is each response's own outcome, in ResponseHeaderParts order. Nil
-	// when the fetch was rejected before its responses were judged, e.g. on
-	// failure or errors: the fetch's own outcome then holds for each.
+	// Parts is what each response alone would have been stored with, in
+	// ResponseHeaderParts order: not what was written, which StoreDecision
+	// says. Nil when the fetch failed before its responses were judged.
 	Parts []ResponseCachePart
 }
 

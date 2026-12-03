@@ -482,9 +482,46 @@ func TestCacheTags(t *testing.T) {
 		require.Nil(t, perEntity)
 	})
 
+	t.Run("a root fetch whose calls together exceed the per-entry tag count declares none", func(t *testing.T) {
+		tags := func(prefix string) []string {
+			out := make([]string, maxCacheTagsPerCall/2+1)
+			for i := range out {
+				out[i] = fmt.Sprintf("%s%d", prefix, i)
+			}
+			return out
+		}
+		calls := []callTags{{metadata: &callMetadata{tags: tags("a")}}, {metadata: &callMetadata{tags: tags("b")}}}
+		flat, perEntity := cacheTags(calls, 0, false)
+		require.Nil(t, flat)
+		require.Nil(t, perEntity)
+	})
+
 	t.Run("a fetch without tags allocates no lists", func(t *testing.T) {
 		flat, perEntity := cacheTags([]callTags{{metadata: &callMetadata{}}}, 1000, true)
 		require.Nil(t, flat)
 		require.Nil(t, perEntity)
 	})
+}
+
+func TestParseCacheTags(t *testing.T) {
+	t.Run("repeats of one tag over the raw size declare nothing", func(t *testing.T) {
+		raw := strings.Repeat("a,", maxCacheTagRawBytesPerCall/2+1)
+		require.Nil(t, parseCacheTags([]string{raw}))
+	})
+
+	t.Run("repeats within the raw size declare the tag once", func(t *testing.T) {
+		require.Equal(t, []string{"a"}, parseCacheTags([]string{"a, a,a"}))
+	})
+}
+
+func TestReportResponseOfFailedLoad(t *testing.T) {
+	ds, err := NewDataSource(nil, DataSourceConfig{Disabled: true})
+	require.NoError(t, err)
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer ctx")
+	ctx, rc := httpclient.InjectResponseContext(ctx)
+	_, err = ds.Load(ctx, http.Header{"X-Tenant": {"a"}}, []byte(`{}`))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusInternalServerError, rc.DecisionStatusCode)
+	require.Equal(t, "Bearer ctx", rc.Response.Request.Header.Get("Authorization"))
+	require.Equal(t, "a", rc.Response.Request.Header.Get("X-Tenant"), "the forwarded headers, though nothing was sent")
 }

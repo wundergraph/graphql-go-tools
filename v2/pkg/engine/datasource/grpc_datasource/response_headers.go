@@ -38,8 +38,11 @@ const (
 	cacheEntityTagsKey = "cache-entity-tags"
 
 	// Per call, as the cache's per-entry limits: more is dropped, not truncated.
+	// A root fetch is one entry, so its calls together are held to them too.
 	maxCacheTagsPerCall     = 10_000
 	maxCacheTagBytesPerCall = 256 * 1024
+	// maxCacheTagRawBytesPerCall bounds the cache-tag values read, repeats included.
+	maxCacheTagRawBytesPerCall = 4 * maxCacheTagBytesPerCall
 	// maxCacheTagBytesPerFetch and maxCacheTagsPerFetch bound the tags one
 	// fetch declares, counting a call's tags once per entity; beyond either
 	// the fetch declares none. cache-entity-tags JSON is bounded per call.
@@ -116,6 +119,15 @@ func (m *callMetadata) declaresTags() bool {
 
 // parseCacheTags reads comma separated cache-tag values, nil past the per call limits.
 func parseCacheTags(lists ...[]string) []string {
+	raw := 0
+	for _, values := range lists {
+		for _, v := range values {
+			raw += len(v)
+		}
+	}
+	if raw > maxCacheTagRawBytesPerCall {
+		return nil
+	}
 	var set tagSet
 	for _, values := range lists {
 		for _, v := range values {
@@ -169,9 +181,9 @@ func cacheTags(calls []callTags, entities int, isEntityFetch bool) (flat []strin
 		var set tagSet
 		for _, c := range calls {
 			set.add(c.metadata.tags...)
-		}
-		if set.bytes > maxCacheTagBytesPerFetch {
-			return nil, nil
+			if len(set.list) > maxCacheTagsPerCall || set.bytes > maxCacheTagBytesPerCall {
+				return nil, nil
+			}
 		}
 		return set.list, nil
 	}

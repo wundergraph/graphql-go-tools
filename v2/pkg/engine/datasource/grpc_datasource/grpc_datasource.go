@@ -128,18 +128,6 @@ func NewDataSource(transport RPCTransport, config DataSourceConfig) (*DataSource
 // The input is expected to contain the necessary information to make
 // a gRPC call, including service name, method name, and request data.
 func (d *DataSource) Load(ctx context.Context, headers http.Header, input []byte) (data []byte, err error) {
-	// If the datasource is disabled we will return an error message instead of executing the query.
-	if d.disabled {
-		reportResponse(ctx, headers, nil, false)
-		return newJSONBuilder(nil, d.mapping).writeErrorBytes(fmt.Errorf("gRPC / connect datasource needs to be enabled to be used")), nil
-	}
-
-	// If the transport is nil we will return the following error message instead
-	if d.transport == nil {
-		reportResponse(ctx, headers, nil, false)
-		return nil, fmt.Errorf("gRPC / connect configuration requires an rpc transport")
-	}
-
 	// convert headers to grpc metadata and attach to ctx
 	if len(headers) > 0 {
 		// assume that each header has exactly one value for default pairs size
@@ -151,6 +139,18 @@ func (d *DataSource) Load(ctx context.Context, headers http.Header, input []byte
 			}
 		}
 		ctx = metadata.AppendToOutgoingContext(ctx, pairs...)
+	}
+
+	// If the datasource is disabled we will return an error message instead of executing the query.
+	if d.disabled {
+		reportResponse(ctx, headers, nil, false)
+		return newJSONBuilder(nil, d.mapping).writeErrorBytes(fmt.Errorf("gRPC / connect datasource needs to be enabled to be used")), nil
+	}
+
+	// If the transport is nil we will return the following error message instead
+	if d.transport == nil {
+		reportResponse(ctx, headers, nil, false)
+		return nil, fmt.Errorf("gRPC / connect configuration requires an rpc transport")
 	}
 
 	var called []*callMetadata
@@ -290,7 +290,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 		}
 
 		if err := errGrp.Wait(); err != nil {
-			return builder.writeErrorBytes(err), metadataOf(tagged), false, nil
+			return builder.writeErrorBytes(err), nil, false, nil
 		}
 
 		// Populate callMap and merge into root serially — no concurrent map access.
@@ -313,7 +313,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 			}
 			tagged = append(tagged, callTags{metadata: result.metadata, positions: positions})
 			if err != nil {
-				return builder.writeErrorBytes(err), metadataOf(tagged), false, nil
+				return builder.writeErrorBytes(err), nil, false, nil
 			}
 		}
 	}
