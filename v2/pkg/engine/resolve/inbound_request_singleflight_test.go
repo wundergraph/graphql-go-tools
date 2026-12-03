@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 )
@@ -20,7 +21,7 @@ func TestInboundSingleFlight_PlanEligibility(t *testing.T) {
 	}}
 	sf := NewRequestSingleFlight(1)
 	request, err := sf.GetOrCreate(NewContext(t.Context()), response)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Nil(t, request, "expected the request to run independently")
 }
 
