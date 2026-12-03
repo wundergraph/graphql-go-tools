@@ -432,27 +432,3 @@ func TestConnectTransport_Invoke_RecordsCacheMetadata(t *testing.T) {
 	require.True(t, m.entityTagsSet)
 	require.Equal(t, [][]string{{"e:1"}}, m.entityTags)
 }
-
-func TestConnectTransport_Invoke_RecordsHeadersInterceptorsSent(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/proto")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	interceptor := connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
-		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			req.Header().Set("X-Tenant", "b")
-			return next(ctx, req)
-		}
-	})
-	transport := NewConnectTransport(ConnectTransportConfig{BaseURL: server.URL, Encoding: ConnectEncodingProtobuf, Interceptors: []connect.Interceptor{interceptor}})
-	compiler := newTestCompiler(t)
-	inputMsg := dynamicpb.NewMessage(findMessageDesc(t, compiler, "productv1.QueryCategoryRequest"))
-	outputMsg := dynamicpb.NewMessage(findMessageDesc(t, compiler, "productv1.QueryCategoryResponse"))
-
-	ctx := metadata.AppendToOutgoingContext(context.Background(), "x-tenant", "a")
-	ctx, m := withCallMetadata(ctx)
-	require.NoError(t, transport.Invoke(ctx, "/productv1.ProductService/QueryCategory", inputMsg, outputMsg))
-	require.Equal(t, "b", m.wire.Get("X-Tenant"))
-}

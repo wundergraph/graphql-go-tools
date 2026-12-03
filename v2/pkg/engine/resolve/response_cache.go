@@ -457,19 +457,20 @@ func foundSurrogateKeys(items []caching.Item) []caching.SurrogateKey {
 // others), public when every entry said it, shared only when every entry was.
 // A negative TTL is dropped, as no cache should report one; zero counts.
 type hitLifetimes struct {
-	ttl, clientTTL     time.Duration
-	public, sharedOnly bool
-	seen               bool
+	ttl, clientTTL                time.Duration
+	public, anyPublic, sharedOnly bool
+	seen                          bool
 }
 
-func (h *hitLifetimes) add(ttl, clientTTL time.Duration, public, sharedOnly bool) {
+func (h *hitLifetimes) add(ttl, clientTTL time.Duration, public, anyPublic, sharedOnly bool) {
 	if !h.seen {
-		*h = hitLifetimes{ttl: -1, clientTTL: -1, public: true, sharedOnly: true, seen: true}
+		*h = hitLifetimes{ttl: -1, clientTTL: -1, public: true, anyPublic: true, sharedOnly: true, seen: true}
 	}
 	if ttl >= 0 && (h.ttl < 0 || ttl < h.ttl) {
 		h.ttl = ttl
 	}
 	h.public = h.public && public
+	h.anyPublic = h.anyPublic && anyPublic
 	if sharedOnly {
 		return
 	}
@@ -482,7 +483,7 @@ func (h *hitLifetimes) add(ttl, clientTTL time.Duration, public, sharedOnly bool
 func hitLifetimesOf(items []caching.Item) hitLifetimes {
 	var h hitLifetimes
 	for _, item := range items {
-		h.add(item.TTL, item.ClientTTL, item.Public, item.SharedOnly)
+		h.add(item.TTL, item.ClientTTL, item.Public, item.AnyPublic, item.SharedOnly)
 	}
 	return h
 }
@@ -492,6 +493,7 @@ func (h hitLifetimes) report(res *result) {
 	res.responseCacheTTL = max(h.ttl, 0)
 	res.responseCache.ClientTTL = max(h.clientTTL, 0)
 	res.responseCache.Public = h.public
+	res.responseCache.AnyPublic = h.anyPublic
 	res.responseCache.SharedOnly = h.sharedOnly
 }
 
@@ -588,6 +590,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 			Value:      value.MarshalTo(nil),
 			TTL:        policy.TTL,
 			Public:     policy.Public,
+			AnyPublic:  policy.AnyPublic,
 			SharedOnly: policy.SharedOnly,
 			ClientTTL:  policy.ClientTTL,
 			FetchedAt:  res.responseCacheFetchedAt,
@@ -907,6 +910,7 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 				Value:      value.MarshalTo(nil),
 				TTL:        policy.TTL,
 				Public:     policy.Public,
+				AnyPublic:  policy.AnyPublic,
 				SharedOnly: policy.SharedOnly,
 				ClientTTL:  policy.ClientTTL,
 				FetchedAt:  prepared.res.responseCacheFetchedAt,
@@ -1071,7 +1075,7 @@ func cachedEntryLifetimes(entries []preparedMultiEntry) hitLifetimes {
 	var h hitLifetimes
 	for i := range entries {
 		if e := entries[i].lifetimes; entries[i].cacheHit() && e.seen {
-			h.add(e.ttl, e.clientTTL, e.public, e.sharedOnly)
+			h.add(e.ttl, e.clientTTL, e.public, e.anyPublic, e.sharedOnly)
 		}
 	}
 	return h
@@ -1172,8 +1176,15 @@ func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool
 // metadata from the context included.
 func responseCachePolicySent(res *result) http.Header {
 	rc := res.httpResponseContext
-	if rc != nil && rc.DecisionStatusCode != 0 && rc.Response != nil && rc.Response.Request != nil {
+	if rc == nil || rc.DecisionStatusCode == 0 {
+		return res.sentHeaders
+	}
+	if rc.Response != nil && rc.Response.Request != nil {
 		return rc.Response.Request.Header
+	}
+	// A single flight follower: the leader's request.
+	if res.sharedWireHeaders != nil {
+		return res.sharedWireHeaders
 	}
 	return res.sentHeaders
 }

@@ -62,6 +62,8 @@ type CachePolicy struct {
 
 	// Public is the response's own public directive.
 	Public bool
+	// AnyPublic is whether any response said public; Public for one.
+	AnyPublic bool
 	// Private is stored per user only: private, or a request with
 	// Authorization the response did not allow to be shared.
 	Private bool
@@ -114,7 +116,7 @@ func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePol
 		return CachePolicy{Decision: StoreDecisionNoLifetime}
 	}
 
-	p := CachePolicy{Decision: StoreDecisionStored, TTL: ttl, Public: cc.Public, Private: private}
+	p := CachePolicy{Decision: StoreDecisionStored, TTL: ttl, Public: cc.Public, AnyPublic: cc.Public, Private: private}
 	// A client's lifetime is max-age, else Expires; s-maxage is for shared
 	// caches only (RFC 9111 §5.2.2.10).
 	switch {
@@ -152,6 +154,7 @@ func MostRestrictive(policies []CachePolicy) CachePolicy {
 	for _, p := range policies[1:] {
 		out.TTL = min(out.TTL, p.TTL)
 		out.Public = out.Public && p.Public
+		out.AnyPublic = out.AnyPublic || p.AnyPublic
 		out.Private = out.Private || p.Private
 	}
 	// A shared-only response gives clients nothing to take the minimum of.
@@ -168,6 +171,7 @@ func MostRestrictive(policies []CachePolicy) CachePolicy {
 	if out.Private {
 		out.SharedOnly = false
 		out.Public = false
+		out.AnyPublic = false
 	}
 	out.ClientTTL = min(out.ClientTTL, out.TTL)
 	return out

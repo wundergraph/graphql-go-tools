@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 
 	"github.com/cespare/xxhash/v2"
@@ -59,6 +58,8 @@ type DataSource struct {
 
 	pool    *arena.Pool
 	program *program
+	// answersEntities is whether the program answers _entities.
+	answersEntities bool
 }
 
 type DataSourceConfig struct {
@@ -115,6 +116,7 @@ func NewDataSource(transport RPCTransport, config DataSourceConfig) (*DataSource
 		useProtoReflect:   config.UseProtoReflect,
 		pool:              arena.NewArenaPool(),
 		program:           program,
+		answersEntities:   program.answersEntities(),
 	}, nil
 }
 
@@ -172,7 +174,7 @@ func reportResponse(ctx context.Context, sent http.Header, called []*callMetadat
 		return
 	}
 	// No URL to report, but readers of a request expect one.
-	request := (&http.Request{Method: http.MethodPost, URL: &url.URL{}, Header: sentRequestHeaders(ctx, sent, called)}).WithContext(ctx)
+	request := (&http.Request{Method: http.MethodPost, URL: &url.URL{}, Header: sentRequestHeaders(ctx, sent)}).WithContext(ctx)
 	if !ok {
 		rc.DecisionStatusCode = http.StatusInternalServerError
 		rc.Response = &http.Response{Header: http.Header{}, Request: request}
@@ -189,35 +191,19 @@ func reportResponse(ctx context.Context, sent http.Header, called []*callMetadat
 	rc.Response = &http.Response{Header: combinedHeaders(parts), Request: request}
 }
 
-// sentRequestHeaders is what the calls went out with: the outgoing metadata,
-// context metadata included, with any value a transport saw changed after.
-func sentRequestHeaders(ctx context.Context, sent http.Header, called []*callMetadata) http.Header {
-	out := make(http.Header)
-	if md, ok := metadata.FromOutgoingContext(ctx); ok {
-		for name, values := range md {
-			out[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+// sentRequestHeaders is what every call went out with: the outgoing metadata,
+// context metadata included. Transport interceptors' changes are not seen.
+func sentRequestHeaders(ctx context.Context, sent http.Header) http.Header {
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		if out := sent.Clone(); out != nil {
+			return out
 		}
-	} else {
-		out = sent.Clone()
-		if out == nil {
-			out = make(http.Header)
-		}
+		return make(http.Header)
 	}
-	for _, m := range called {
-		if m.wire == nil {
-			continue
-		}
-		// Connect sends -bin values base64 encoded: not a change.
-		for name, values := range m.wire {
-			if !strings.HasSuffix(strings.ToLower(name), "-bin") && !slices.Equal(out.Values(name), values) {
-				out[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
-			}
-		}
-		for name := range out {
-			if !strings.HasSuffix(strings.ToLower(name), "-bin") && len(m.wire.Values(name)) == 0 {
-				delete(out, name)
-			}
-		}
+	out := make(http.Header, len(md))
+	for name, values := range md {
+		out[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
 	}
 	return out
 }
@@ -329,7 +315,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 	}
 
 	resultValue := builder.toDataObject(root)
-	flat, perEntity := cacheTags(tagged, len(getRepresentations(astJsonVariables)), d.program.answersEntities())
+	flat, perEntity := cacheTags(tagged, len(getRepresentations(astJsonVariables)), d.answersEntities)
 	builder.setCacheTags(resultValue, flat, perEntity)
 	return resultValue.MarshalTo(nil), metadataOf(tagged), true, err
 }

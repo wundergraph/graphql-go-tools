@@ -61,7 +61,8 @@ type ResponseInfo struct {
 	Request *http.Request
 	// ResponseHeaders contains a clone of the headers of the response from the subgraph.
 	ResponseHeaders http.Header
-	// DecisionStatusCode replaces a zero StatusCode in cache decisions only.
+	// DecisionStatusCode replaces a zero StatusCode in decisions that read a
+	// status: the response cache and Cache-Control rules. Never reported.
 	DecisionStatusCode int
 	// ResponseHeaderParts are one header set per response when the fetch had
 	// several, e.g. one per gRPC call.
@@ -108,8 +109,10 @@ type ResponseCacheInfo struct {
 	// ClientTTL, Public and SharedOnly are what a client may be told of a hit:
 	// the subgraph's max-age net of time cached, whether every entry said
 	// public, and whether none gave a client lifetime (caching.Item.SharedOnly).
+	// AnyPublic is Public with each entry's caching.Item.AnyPublic.
 	ClientTTL  time.Duration
 	Public     bool
+	AnyPublic  bool
 	SharedOnly bool
 	// KeysRequested and KeysFound count what the cache was asked for and answered.
 	KeysRequested  int
@@ -2286,8 +2289,8 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	}
 
 	item.response = res.out
-	// Capture the leader's HTTP response metadata so followers can reuse it.
-	// The ResponseContext was populated by the HTTP client during loadByContextDirect.
+	// Capture the leader's response metadata so followers can reuse it.
+	// The data source populated the ResponseContext during loadByContextDirect.
 	if rc := httpclient.GetResponseContext(ctx); rc != nil {
 		item.statusCode = rc.StatusCode
 		item.decisionStatusCode = rc.DecisionStatusCode

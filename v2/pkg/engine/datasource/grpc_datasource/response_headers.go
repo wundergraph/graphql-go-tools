@@ -24,7 +24,7 @@ const (
 	maxCacheTagsPerCall     = 10_000
 	maxCacheTagBytesPerCall = 256 * 1024
 	// maxCacheTagBytesPerFetch bounds the tags one fetch declares; beyond it
-	// the fetch declares none.
+	// the fetch declares none. cache-entity-tags JSON is bounded per call.
 	maxCacheTagBytesPerFetch = 4 << 20
 )
 
@@ -32,10 +32,7 @@ const (
 // transport, in the goroutine that runs the call.
 type callMetadata struct {
 	// header holds responseHeaderNames from header, then trailer, metadata.
-	header http.Header
-	// wire is the request headers as sent, when the transport sees them
-	// after its interceptors.
-	wire          http.Header
+	header        http.Header
 	tags          []string
 	entityTags    [][]string
 	entityTagsSet bool
@@ -44,7 +41,8 @@ type callMetadata struct {
 type callMetadataKey struct{}
 
 func withCallMetadata(ctx context.Context) (context.Context, *callMetadata) {
-	m := &callMetadata{}
+	// Headers even if a transport records none.
+	m := &callMetadata{header: make(http.Header)}
 	return context.WithValue(ctx, callMetadataKey{}, m), m
 }
 
@@ -79,8 +77,9 @@ func (m *callMetadata) record(header, trailer func(string) []string) {
 		if len(values) == 0 {
 			continue
 		}
-		// Invalid or oversized JSON costs this call its per-item tags only.
-		if len(values[0]) <= maxCacheTagBytesPerFetch && json.Unmarshal([]byte(values[0]), &m.entityTags) == nil {
+		// The first of header, then trailer. Invalid or oversized JSON costs
+		// this call its per-item tags only.
+		if len(values[0]) <= maxCacheTagBytesPerCall && json.Unmarshal([]byte(values[0]), &m.entityTags) == nil {
 			m.entityTagsSet = true
 		} else {
 			m.entityTags = nil

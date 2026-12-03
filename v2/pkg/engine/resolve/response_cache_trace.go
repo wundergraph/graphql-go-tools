@@ -3,6 +3,7 @@ package resolve
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/wundergraph/astjson"
 
@@ -105,8 +106,9 @@ func (l *Loader) setResponseCacheTrace(prepared *preparedFetch, written []cachin
 	}
 	if rc := res.httpResponseContext; rc != nil && rc.Response != nil && rc.Response.Header != nil {
 		headers := rc.Response.Header
-		trace.CacheControl = headers.Get("Cache-Control")
-		trace.Vary = headers.Get("Vary")
+		// Every line: a gRPC fetch of several calls has one per call.
+		trace.CacheControl = strings.Join(headers.Values("Cache-Control"), ", ")
+		trace.Vary = strings.Join(headers.Values("Vary"), ", ")
 	}
 	if writeErr != nil {
 		trace.WriteError = writeErr.Error()

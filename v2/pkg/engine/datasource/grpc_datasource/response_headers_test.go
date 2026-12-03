@@ -280,6 +280,16 @@ func TestLoadDeclaresCacheTags(t *testing.T) {
 		require.Nil(t, resp.Extensions.EntityTags)
 	})
 
+	t.Run("cache-entity-tags over the per call size declares no per-item tags for that call", func(t *testing.T) {
+		huge := "[" + strings.Repeat(`[],`, maxCacheTagBytesPerCall/3) + "[]]"
+		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
+			"LookupProductById": metadata.Pairs("cache-tag", "product", "cache-entity-tags", huge),
+		})
+		body := `{"variables":{"representations":[{"__typename":"Product","id":"1"}]}}`
+		resp, _ := loadTagged(t, conn, `query($representations: [_Any!]!) { _entities(representations: $representations) { ...on Product { id name } } }`, body, plan.FederationFieldConfigurations{{TypeName: "Product", SelectionSet: "id"}})
+		require.Equal(t, [][]string{{"product"}}, resp.Extensions.EntityTags)
+	})
+
 	t.Run("cache-tag over the per call limit declares nothing for that call", func(t *testing.T) {
 		tags := make([]string, maxCacheTagsPerCall+1)
 		for i := range tags {
@@ -409,23 +419,15 @@ func TestLoadDeclaresCacheTags(t *testing.T) {
 }
 
 func TestSentRequestHeaders(t *testing.T) {
-	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-tenant", "a", "x-keep", "k", "x-trace-bin", "raw")
-
-	t.Run("without what a transport sent, the outgoing metadata is what was sent", func(t *testing.T) {
-		got := sentRequestHeaders(ctx, nil, []*callMetadata{{}})
-		require.Equal(t, http.Header{"X-Tenant": {"a"}, "X-Keep": {"k"}, "X-Trace-Bin": {"raw"}}, got)
+	t.Run("the outgoing metadata, context metadata included, is what was sent", func(t *testing.T) {
+		ctx := metadata.AppendToOutgoingContext(t.Context(), "x-tenant", "a", "authorization", "Bearer x")
+		got := sentRequestHeaders(ctx, http.Header{"X-Tenant": {"a"}})
+		require.Equal(t, http.Header{"X-Tenant": {"a"}, "Authorization": {"Bearer x"}}, got)
 	})
 
-	t.Run("a value a transport saw changed, added or removed is what was sent", func(t *testing.T) {
-		wire := http.Header{"X-Tenant": {"b"}, "X-Added": {"n"}, "X-Trace-Bin": {"cmF3"}}
-		got := sentRequestHeaders(ctx, nil, []*callMetadata{{wire: wire}})
-		require.Equal(t, http.Header{"X-Tenant": {"b"}, "X-Added": {"n"}, "X-Trace-Bin": {"raw"}}, got)
-	})
-
-	t.Run("one call's change counts, whatever the others sent", func(t *testing.T) {
-		same := http.Header{"X-Tenant": {"a"}, "X-Keep": {"k"}}
-		changed := http.Header{"X-Tenant": {"b"}, "X-Keep": {"k"}}
-		got := sentRequestHeaders(ctx, nil, []*callMetadata{{wire: same}, {wire: changed}})
-		require.Equal(t, "b", got.Get("X-Tenant"))
+	t.Run("without outgoing metadata, the headers given are what was sent", func(t *testing.T) {
+		got := sentRequestHeaders(t.Context(), http.Header{"X-Tenant": {"a"}})
+		require.Equal(t, http.Header{"X-Tenant": {"a"}}, got)
+		require.NotNil(t, sentRequestHeaders(t.Context(), nil))
 	})
 }

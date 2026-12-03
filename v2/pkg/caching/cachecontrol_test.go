@@ -338,6 +338,16 @@ func TestMostRestrictive(t *testing.T) {
 		assert.True(t, MostRestrictive([]CachePolicy{a, b}).Public)
 	})
 
+	t.Run("any public when some response is public, unless private", func(t *testing.T) {
+		a, b := stored(time.Minute, time.Minute), stored(time.Minute, time.Minute)
+		a.Public, a.AnyPublic = true, true
+		p := MostRestrictive([]CachePolicy{a, b})
+		assert.False(t, p.Public)
+		assert.True(t, p.AnyPublic)
+		b.Private = true
+		assert.False(t, MostRestrictive([]CachePolicy{a, b}).AnyPublic)
+	})
+
 	t.Run("private when any response is private", func(t *testing.T) {
 		a, b := stored(time.Minute, time.Minute), stored(time.Minute, time.Minute)
 		a.Public, b.Private = true, true

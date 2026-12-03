@@ -67,6 +67,14 @@ func TestResponseCacheParts(t *testing.T) {
 		require.Equal(t, 20*time.Second, prepared.responseCacheItems[0].ClientTTL, "the private part gave clients a lifetime")
 	})
 
+	t.Run("an entry of parts where some said public records that any did", func(t *testing.T) {
+		loader, res := partsLoader(t, http.Header{}, "public, max-age=60", "max-age=60")
+		prepared := collect(t, loader, res)
+		require.Len(t, prepared.responseCacheItems, 1)
+		require.False(t, prepared.responseCacheItems[0].Public)
+		require.True(t, prepared.responseCacheItems[0].AnyPublic)
+	})
+
 	t.Run("each part's own outcome is kept", func(t *testing.T) {
 		loader, res := partsLoader(t, http.Header{}, "public", "max-age=60", "no-store")
 		collect(t, loader, res)
@@ -160,7 +168,10 @@ func (d *partsDataSource) Load(ctx context.Context, headers http.Header, input [
 	if rc := httpclient.GetResponseContext(ctx); rc != nil {
 		rc.DecisionStatusCode = http.StatusOK
 		rc.ResponseParts = []http.Header{{"Cache-Control": {"max-age=60"}}, {"Cache-Control": {"public"}}}
-		rc.Response = &http.Response{Header: http.Header{"Cache-Control": {"max-age=60", "public"}}}
+		rc.Response = &http.Response{
+			Header:  http.Header{"Cache-Control": {"max-age=60", "public"}},
+			Request: &http.Request{Header: http.Header{"Authorization": {"Bearer ctx"}}},
+		}
 	}
 	return d.data, nil
 }
@@ -175,31 +186,38 @@ func TestResponseCachePartsSingleFlightFollower(t *testing.T) {
 	fetchItem := newFetchItem(&FetchInfo{DataSourceName: "accounts", OperationType: ast.OperationTypeQuery})
 	flight := NewSingleFlight(1)
 
-	load := func(ctx context.Context) (*httpclient.ResponseContext, error) {
+	load := func(ctx context.Context) (*result, error) {
 		loader := &Loader{ctx: NewContext(context.Background()), singleFlight: flight}
 		ctx, rc := httpclient.InjectResponseContext(ctx)
-		return rc, loader.loadByContext(ctx, ds, fetchItem, []byte(`{}`), &result{})
+		res := &result{}
+		err := loader.loadByContext(ctx, ds, fetchItem, []byte(`{}`), res)
+		res.httpResponseContext = rc
+		return res, err
 	}
 
-	leaderDone := make(chan *httpclient.ResponseContext, 1)
+	leaderDone := make(chan *result, 1)
 	go func() {
-		rc, err := load(context.Background())
+		res, err := load(context.Background())
 		require.NoError(t, err)
-		leaderDone <- rc
+		leaderDone <- res
 	}()
 	<-ds.ready
 
 	joined := &joinedCtx{Context: context.Background(), joined: make(chan struct{})}
-	followerDone := make(chan *httpclient.ResponseContext, 1)
+	followerDone := make(chan *result, 1)
 	go func() {
-		rc, err := load(joined)
+		res, err := load(joined)
 		require.NoError(t, err)
-		followerDone <- rc
+		followerDone <- res
 	}()
 	<-joined.joined
 	close(ds.release)
 
-	leader, follower := <-leaderDone, <-followerDone
+	leaderRes, followerRes := <-leaderDone, <-followerDone
+	leader, follower := leaderRes.httpResponseContext, followerRes.httpResponseContext
+	require.Equal(t, "Bearer ctx", responseCachePolicySent(leaderRes).Get("Authorization"))
+	require.Equal(t, "Bearer ctx", responseCachePolicySent(followerRes).Get("Authorization"),
+		"a follower judges privacy by the leader's request, as the leader does")
 	require.Equal(t, http.StatusOK, follower.DecisionStatusCode)
 	require.Equal(t, leader.ResponseParts, follower.ResponseParts)
 	follower.ResponseParts[0].Set("Cache-Control", "no-store")
