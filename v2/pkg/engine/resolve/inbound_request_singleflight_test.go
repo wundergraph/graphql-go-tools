@@ -9,6 +9,23 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 )
 
+func TestInboundSingleFlight_PlanEligibility(t *testing.T) {
+	response := &GraphQLResponse{Info: &GraphQLResponseInfo{
+		OperationType: ast.OperationTypeQuery,
+		AuthorizationCoordinates: []AuthorizationCoordinate{
+			{Coordinate: GraphCoordinate{TypeName: "Query", FieldName: "name"}},
+		},
+	}}
+	sf := NewRequestSingleFlight(1)
+	request, err := sf.GetOrCreate(NewContext(context.Background()), response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request != nil {
+		t.Fatal("expected the request to run independently")
+	}
+}
+
 // TestInboundSingleFlight_ConcurrentFollowerTimeout exercises the scenario where
 // multiple followers time out concurrently. Before the fix, each follower wrote
 // its context error to the shared request.Err field without synchronization,
