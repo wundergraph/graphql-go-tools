@@ -150,13 +150,16 @@ func cacheTags(calls []callTags, entities int, isEntityFetch bool) (flat []strin
 		return set.list, nil
 	}
 
-	sets := make([]tagSet, entities)
+	var sets []tagSet
 	total := 0
 	declared := false
 	for _, c := range calls {
 		m := c.metadata
 		if len(m.tags) == 0 && !m.entityTagsSet {
 			continue
+		}
+		if sets == nil {
+			sets = make([]tagSet, entities)
 		}
 		positions := c.positions
 		if positions == nil {
@@ -167,12 +170,17 @@ func cacheTags(calls []callTags, entities int, isEntityFetch bool) (flat []strin
 		}
 		// Positional, as for a GraphQL subgraph: a count mismatch drops them.
 		perItem := m.entityTagsSet && len(m.entityTags) == len(positions)
+		// A resolver answers several items per entity: its cache-tag once each.
+		tagged := make([]bool, entities)
 		for j, pos := range positions {
 			if pos < 0 || pos >= entities {
 				continue
 			}
 			before := sets[pos].bytes
-			sets[pos].add(m.tags...)
+			if !tagged[pos] {
+				tagged[pos] = true
+				sets[pos].add(m.tags...)
+			}
 			if perItem {
 				sets[pos].add(m.entityTags[j]...)
 			}

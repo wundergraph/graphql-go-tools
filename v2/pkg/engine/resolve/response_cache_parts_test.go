@@ -25,7 +25,7 @@ func partsLoader(t *testing.T, sent http.Header, parts ...string) (*Loader, *res
 		if cc != "" {
 			h.Set("Cache-Control", cc)
 		}
-		rc.ResponseParts = append(rc.ResponseParts, h)
+		rc.ResponseHeaderParts = append(rc.ResponseHeaderParts, h)
 	}
 	res := &result{
 		out:                 []byte(`{"data":{"_entities":[{"__typename":"User","id":1}]}}`),
@@ -87,10 +87,21 @@ func TestResponseCacheParts(t *testing.T) {
 
 	t.Run("a part varying on everything is not stored on its own", func(t *testing.T) {
 		loader, res := partsLoader(t, http.Header{}, "public", "max-age=60")
-		res.httpResponseContext.ResponseParts[1].Set("Vary", "*")
+		res.httpResponseContext.ResponseHeaderParts[1].Set("Vary", "*")
 		collect(t, loader, res)
 		require.Equal(t, caching.StoreDecisionStored, res.responseCache.Parts[0].StoreDecision)
 		require.Equal(t, caching.StoreDecisionUnusableVary, res.responseCache.Parts[1].StoreDecision)
+	})
+
+	t.Run("a response that does not match its keys stores no part", func(t *testing.T) {
+		loader, res := partsLoader(t, http.Header{}, "public", "max-age=60")
+		res.out = []byte(`{"data":{"_entities":[{"__typename":"User","id":1},{"__typename":"User","id":2}]}}`)
+		prepared := &preparedFetch{res: res, responseCacheKeys: []string{"k"}, responseCachePrivateKeys: []string{"pk"}}
+		require.Error(t, loader.responseCacheCollect(prepared))
+		require.Equal(t, []ResponseCachePart{
+			{StoreDecision: caching.StoreDecisionInvalidResponse},
+			{StoreDecision: caching.StoreDecisionInvalidResponse},
+		}, res.responseCache.Parts)
 	})
 
 	t.Run("a response with no entity to store stores no part", func(t *testing.T) {
@@ -147,8 +158,8 @@ func TestResponseCacheParts(t *testing.T) {
 func TestResponseInfoFromParts(t *testing.T) {
 	part := http.Header{"Cache-Control": {"max-age=60"}}
 	res := &result{httpResponseContext: &httpclient.ResponseContext{
-		DecisionStatusCode: http.StatusOK,
-		ResponseParts:      []http.Header{part, {}},
+		DecisionStatusCode:  http.StatusOK,
+		ResponseHeaderParts: []http.Header{part, {}},
 	}}
 	info := newResponseInfo(res)
 	require.Zero(t, info.StatusCode)
@@ -167,7 +178,7 @@ func (d *partsDataSource) Load(ctx context.Context, headers http.Header, input [
 	d.waitForRelease()
 	if rc := httpclient.GetResponseContext(ctx); rc != nil {
 		rc.DecisionStatusCode = http.StatusOK
-		rc.ResponseParts = []http.Header{{"Cache-Control": {"max-age=60"}}, {"Cache-Control": {"public"}}}
+		rc.ResponseHeaderParts = []http.Header{{"Cache-Control": {"max-age=60"}}, {"Cache-Control": {"public"}}}
 		rc.Response = &http.Response{
 			Header:  http.Header{"Cache-Control": {"max-age=60", "public"}},
 			Request: &http.Request{Header: http.Header{"Authorization": {"Bearer ctx"}}},
@@ -219,7 +230,18 @@ func TestResponseCachePartsSingleFlightFollower(t *testing.T) {
 	require.Equal(t, "Bearer ctx", responseCachePolicySent(followerRes).Get("Authorization"),
 		"a follower judges privacy by the leader's request, as the leader does")
 	require.Equal(t, http.StatusOK, follower.DecisionStatusCode)
-	require.Equal(t, leader.ResponseParts, follower.ResponseParts)
-	follower.ResponseParts[0].Set("Cache-Control", "no-store")
-	require.Equal(t, "max-age=60", leader.ResponseParts[0].Get("Cache-Control"), "a follower gets its own copy")
+	require.Equal(t, leader.ResponseHeaderParts, follower.ResponseHeaderParts)
+	follower.ResponseHeaderParts[0].Set("Cache-Control", "no-store")
+	require.Equal(t, "max-age=60", leader.ResponseHeaderParts[0].Get("Cache-Control"), "a follower gets its own copy")
+}
+
+func TestHitLifetimesAnyPublic(t *testing.T) {
+	require.True(t, hitLifetimesOf([]caching.Item{{Public: true}}).anyPublic, "a store that keeps only Public still says any public")
+	require.True(t, hitLifetimesOf([]caching.Item{{AnyPublic: true}}).anyPublic)
+	require.False(t, hitLifetimesOf([]caching.Item{{AnyPublic: true}, {}}).anyPublic, "every entry must have had a public response")
+
+	res := &result{}
+	hitLifetimesOf([]caching.Item{{AnyPublic: true, TTL: time.Minute}}).report(res)
+	require.True(t, res.responseCache.AnyPublic)
+	require.False(t, res.responseCache.Public)
 }

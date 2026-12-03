@@ -454,7 +454,8 @@ func foundSurrogateKeys(items []caching.Item) []caching.SurrogateKey {
 
 // hitLifetimes folds a hit's entries into what it reports: the least life
 // left, the least a client may keep (shared only entries leave that to the
-// others), public when every entry said it, shared only when every entry was.
+// others), public when every entry said it, any public when every entry had
+// a response that said it, shared only when every entry was.
 // A negative TTL is dropped, as no cache should report one; zero counts.
 type hitLifetimes struct {
 	ttl, clientTTL                time.Duration
@@ -470,7 +471,8 @@ func (h *hitLifetimes) add(ttl, clientTTL time.Duration, public, anyPublic, shar
 		h.ttl = ttl
 	}
 	h.public = h.public && public
-	h.anyPublic = h.anyPublic && anyPublic
+	// A store that does not keep AnyPublic still keeps Public, which implies it.
+	h.anyPublic = h.anyPublic && (anyPublic || public)
 	if sharedOnly {
 		return
 	}
@@ -1127,7 +1129,7 @@ func responseCacheHeaders(res *result) http.Header {
 	if res.httpResponseContext == nil {
 		return nil
 	}
-	if parts := res.httpResponseContext.ResponseParts; len(parts) > 0 {
+	if parts := res.httpResponseContext.ResponseHeaderParts; len(parts) > 0 {
 		// Only Vary is read from it: every part's names count.
 		vary := http.Header{}
 		for _, part := range parts {
@@ -1147,10 +1149,10 @@ func responseCacheHeaders(res *result) http.Header {
 // the most restrictive of each alone, each also kept in responseCache.Parts.
 func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool) caching.CachePolicy {
 	sent := responseCachePolicySent(res)
-	if res.httpResponseContext != nil && len(res.httpResponseContext.ResponseParts) > 0 {
-		policies := make([]caching.CachePolicy, len(res.httpResponseContext.ResponseParts))
+	if res.httpResponseContext != nil && len(res.httpResponseContext.ResponseHeaderParts) > 0 {
+		policies := make([]caching.CachePolicy, len(res.httpResponseContext.ResponseHeaderParts))
 		res.responseCache.Parts = make([]ResponseCachePart, len(policies))
-		for i, header := range res.httpResponseContext.ResponseParts {
+		for i, header := range res.httpResponseContext.ResponseHeaderParts {
 			policies[i] = caching.CachePolicyOf(header, sent, defaultTTL)
 			outcome := ResponseCachePart{StoreDecision: policies[i].Decision}
 			switch {

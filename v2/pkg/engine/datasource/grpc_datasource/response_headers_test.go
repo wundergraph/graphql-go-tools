@@ -117,7 +117,7 @@ func TestLoadReportsResponse(t *testing.T) {
 			"Vary":          {"x-tenant"},
 			"Last-Modified": {"Wed, 01 Jan 2025 00:00:00 GMT"},
 		}, rc.Response.Header)
-		require.Nil(t, rc.ResponseParts, "one RPC is one response")
+		require.Nil(t, rc.ResponseHeaderParts, "one RPC is one response")
 	})
 
 	t.Run("a successful fetch counts as 200 for cache decisions", func(t *testing.T) {
@@ -174,8 +174,8 @@ func TestLoadReportsResponse(t *testing.T) {
 			"ResolveCategoryProductCount": metadata.Pairs("cache-control", "public, max-age=90"),
 		})
 		rc, _ := loadResponseContext(t, conn, `query { categories { id productCount } users { id } }`, nil)
-		got := make([]string, len(rc.ResponseParts))
-		for i, part := range rc.ResponseParts {
+		got := make([]string, len(rc.ResponseHeaderParts))
+		for i, part := range rc.ResponseHeaderParts {
 			got[i] = part.Get("Cache-Control")
 		}
 		require.ElementsMatch(t, []string{"private, max-age=30", "public, max-age=60", "public, max-age=90"}, got)
@@ -188,8 +188,8 @@ func TestLoadReportsResponse(t *testing.T) {
 			"QueryUsers": metadata.Pairs("cache-control", "max-age=30"),
 		})
 		rc, _ := loadResponseContext(t, conn, `query { categories { id } users { id } }`, nil)
-		require.Len(t, rc.ResponseParts, 2)
-		got := []string{rc.ResponseParts[0].Get("Cache-Control"), rc.ResponseParts[1].Get("Cache-Control")}
+		require.Len(t, rc.ResponseHeaderParts, 2)
+		got := []string{rc.ResponseHeaderParts[0].Get("Cache-Control"), rc.ResponseHeaderParts[1].Get("Cache-Control")}
 		require.ElementsMatch(t, []string{"max-age=30", ""}, got)
 	})
 }
@@ -281,13 +281,33 @@ func TestLoadDeclaresCacheTags(t *testing.T) {
 	})
 
 	t.Run("cache-entity-tags over the per call size declares no per-item tags for that call", func(t *testing.T) {
-		huge := "[" + strings.Repeat(`[],`, maxCacheTagBytesPerCall/3) + "[]]"
+		// One list for the one representation, so only its size can drop it.
+		tags := make([]string, 0, maxCacheTagBytesPerCall/8)
+		for i := range cap(tags) {
+			tags = append(tags, fmt.Sprintf("tag-%05d", i))
+		}
+		encoded, err := json.Marshal([][]string{tags})
+		require.NoError(t, err)
+		require.Greater(t, len(encoded), maxCacheTagBytesPerCall)
 		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
-			"LookupProductById": metadata.Pairs("cache-tag", "product", "cache-entity-tags", huge),
+			"LookupProductById": metadata.Pairs("cache-tag", "product", "cache-entity-tags", string(encoded)),
 		})
 		body := `{"variables":{"representations":[{"__typename":"Product","id":"1"}]}}`
 		resp, _ := loadTagged(t, conn, `query($representations: [_Any!]!) { _entities(representations: $representations) { ...on Product { id name } } }`, body, plan.FederationFieldConfigurations{{TypeName: "Product", SelectionSet: "id"}})
 		require.Equal(t, [][]string{{"product"}}, resp.Extensions.EntityTags)
+	})
+
+	t.Run("cache-tag over the per call size declares nothing for that call", func(t *testing.T) {
+		long := strings.Repeat("x", 1000)
+		tags := make([]string, maxCacheTagBytesPerCall/1000+1)
+		for i := range tags {
+			tags[i] = fmt.Sprintf("%s-%d", long, i)
+		}
+		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
+			"QueryUsers": metadata.Pairs("cache-tag", strings.Join(tags, ",")),
+		})
+		resp, _ := loadTagged(t, conn, `query { users { id } }`, `{}`, nil)
+		require.Nil(t, resp.Extensions)
 	})
 
 	t.Run("cache-tag over the per call limit declares nothing for that call", func(t *testing.T) {
@@ -429,5 +449,29 @@ func TestSentRequestHeaders(t *testing.T) {
 		got := sentRequestHeaders(t.Context(), http.Header{"X-Tenant": {"a"}})
 		require.Equal(t, http.Header{"X-Tenant": {"a"}}, got)
 		require.NotNil(t, sentRequestHeaders(t.Context(), nil))
+	})
+}
+
+func TestCacheTags(t *testing.T) {
+	t.Run("a call's cache-tag lands once on each entity its items belong to", func(t *testing.T) {
+		m := &callMetadata{tags: []string{"a"}, entityTags: [][]string{{"x"}, {"y"}, {"z"}}, entityTagsSet: true}
+		_, perEntity := cacheTags([]callTags{{metadata: m, positions: []int{0, 0, 1}}}, 2, true)
+		require.Equal(t, [][]string{{"a", "x", "y"}, {"a", "z"}}, perEntity)
+	})
+
+	t.Run("a fetch whose tags exceed the fetch size declares none", func(t *testing.T) {
+		long := strings.Repeat("x", 100_000)
+		tags := []string{long + "1", long + "2"}
+		m := &callMetadata{tags: tags}
+		entities := maxCacheTagBytesPerFetch/(2*len(long)) + 1
+		flat, perEntity := cacheTags([]callTags{{metadata: m}}, entities, true)
+		require.Nil(t, flat)
+		require.Nil(t, perEntity)
+	})
+
+	t.Run("a fetch without tags allocates no lists", func(t *testing.T) {
+		flat, perEntity := cacheTags([]callTags{{metadata: &callMetadata{}}}, 1000, true)
+		require.Nil(t, flat)
+		require.Nil(t, perEntity)
 	})
 }

@@ -186,7 +186,7 @@ func reportResponse(ctx context.Context, sent http.Header, called []*callMetadat
 		parts = append(parts, m.header)
 	}
 	if len(parts) > 1 {
-		rc.ResponseParts = parts
+		rc.ResponseHeaderParts = parts
 	}
 	rc.Response = &http.Response{Header: combinedHeaders(parts), Request: request}
 }

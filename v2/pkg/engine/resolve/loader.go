@@ -62,7 +62,8 @@ type ResponseInfo struct {
 	// ResponseHeaders contains a clone of the headers of the response from the subgraph.
 	ResponseHeaders http.Header
 	// DecisionStatusCode replaces a zero StatusCode in decisions that read a
-	// status: the response cache and Cache-Control rules. Never reported.
+	// status: the response cache and Cache-Control rules. It is never the
+	// status reported for the fetch.
 	DecisionStatusCode int
 	// ResponseHeaderParts are one header set per response when the fetch had
 	// several, e.g. one per gRPC call.
@@ -156,7 +157,7 @@ func newResponseInfo(res *result) *ResponseInfo {
 			}
 		}
 		responseInfo.DecisionStatusCode = res.httpResponseContext.DecisionStatusCode
-		for _, part := range res.httpResponseContext.ResponseParts {
+		for _, part := range res.httpResponseContext.ResponseHeaderParts {
 			responseInfo.ResponseHeaderParts = append(responseInfo.ResponseHeaderParts, part.Clone())
 		}
 
@@ -2261,7 +2262,7 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 			rc.StatusCode = item.statusCode
 			rc.DecisionStatusCode = item.decisionStatusCode
 			for _, part := range item.responseParts {
-				rc.ResponseParts = append(rc.ResponseParts, part.Clone())
+				rc.ResponseHeaderParts = append(rc.ResponseHeaderParts, part.Clone())
 			}
 			if item.responseHeaders != nil {
 				// Minimal synthetic http.Response carrying only status and headers.
@@ -2294,7 +2295,7 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	if rc := httpclient.GetResponseContext(ctx); rc != nil {
 		item.statusCode = rc.StatusCode
 		item.decisionStatusCode = rc.DecisionStatusCode
-		for _, part := range rc.ResponseParts {
+		for _, part := range rc.ResponseHeaderParts {
 			item.responseParts = append(item.responseParts, part.Clone())
 		}
 		if rc.Response != nil && rc.Response.Header != nil {

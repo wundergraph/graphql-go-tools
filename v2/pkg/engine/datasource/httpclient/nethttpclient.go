@@ -77,9 +77,9 @@ type ResponseContext struct {
 	// DecisionStatusCode is 200/500 from a source without HTTP, for decisions
 	// that read a status; StatusCode stays 0.
 	DecisionStatusCode int
-	// ResponseParts are one header set per response when a fetch had
+	// ResponseHeaderParts are one header set per response when a fetch had
 	// several, e.g. one per gRPC call.
-	ResponseParts []http.Header
+	ResponseHeaderParts []http.Header
 }
 
 func InjectResponseContext(ctx context.Context) (context.Context, *ResponseContext) {
