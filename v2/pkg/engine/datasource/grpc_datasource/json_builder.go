@@ -600,6 +600,33 @@ func (j *jsonBuilder) toDataObject(root *astjson.Value) *astjson.Value {
 	return data
 }
 
+// setCacheTags adds declared cache tags under the extension keys a GraphQL
+// subgraph uses: apolloCacheTags flat, or apolloEntityCacheTags per entity.
+func (j *jsonBuilder) setCacheTags(response *astjson.Value, flat []string, perEntity [][]string) {
+	if len(flat) == 0 && perEntity == nil {
+		return
+	}
+	extensions := astjson.ObjectValue(j.jsonArena)
+	if len(flat) > 0 {
+		extensions.Set(j.jsonArena, "apolloCacheTags", j.stringArray(flat))
+	} else {
+		lists := astjson.ArrayValue(j.jsonArena)
+		for i, tags := range perEntity {
+			lists.SetArrayItem(j.jsonArena, i, j.stringArray(tags))
+		}
+		extensions.Set(j.jsonArena, "apolloEntityCacheTags", lists)
+	}
+	response.Set(j.jsonArena, "extensions", extensions)
+}
+
+func (j *jsonBuilder) stringArray(values []string) *astjson.Value {
+	arr := astjson.ArrayValue(j.jsonArena)
+	for i, v := range values {
+		arr.SetArrayItem(j.jsonArena, i, astjson.StringValue(j.jsonArena, v))
+	}
+	return arr
+}
+
 // writeErrorBytes creates a properly formatted GraphQL error response in JSON format.
 // This includes the error message and gRPC status code information in the extensions
 // field, following GraphQL error specification standards.

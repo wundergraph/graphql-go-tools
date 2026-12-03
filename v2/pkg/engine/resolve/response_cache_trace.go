@@ -103,7 +103,8 @@ func (l *Loader) setResponseCacheTrace(prepared *preparedFetch, written []cachin
 		trace.LookupDurationNano = info.LookupDuration.Nanoseconds()
 		trace.LookupDurationPretty = info.LookupDuration.String()
 	}
-	if headers := responseCacheHeaders(res); headers != nil {
+	if rc := res.httpResponseContext; rc != nil && rc.Response != nil && rc.Response.Header != nil {
+		headers := rc.Response.Header
 		trace.CacheControl = headers.Get("Cache-Control")
 		trace.Vary = headers.Get("Vary")
 	}

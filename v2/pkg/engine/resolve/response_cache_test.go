@@ -61,9 +61,15 @@ func TestRootFetchCacheable(t *testing.T) {
 		require.False(t, rootFetchCacheable(rootItem(), fetch))
 	})
 
-	t.Run("a fetch answered by anything but a GraphQL subgraph is not", func(t *testing.T) {
-		// Introspection, pubsub and gRPC plugins answer without a Cache-Control
-		// header, so a lookup for them could only ever cost a round trip.
+	t.Run("a root query fetch against a gRPC subgraph is cacheable", func(t *testing.T) {
+		fetch := queryFetch()
+		fetch.DataSourceIdentifier = grpcDataSourceIdentifier
+		require.True(t, rootFetchCacheable(rootItem(), fetch))
+	})
+
+	t.Run("a fetch answered by anything but a GraphQL or gRPC subgraph is not", func(t *testing.T) {
+		// Introspection and pubsub answer without a Cache-Control header, so a
+		// lookup for them could only ever cost a round trip.
 		fetch := queryFetch()
 		fetch.DataSourceIdentifier = []byte("introspection_datasource.Source")
 		require.False(t, rootFetchCacheable(rootItem(), fetch))

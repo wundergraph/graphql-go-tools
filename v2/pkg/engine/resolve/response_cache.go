@@ -113,7 +113,7 @@ func (i *ResponseCacheInfo) countKeys(found map[string]caching.Item, keys, priva
 }
 
 // rootFetchCacheable reports whether this fetch is the one shape the cache can
-// key: a root query fetch answered by a GraphQL subgraph.
+// key: a root query fetch answered by a GraphQL or gRPC subgraph.
 func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 	// Root position only: a nested fetch's request was rendered from data an
 	// earlier fetch returned.
@@ -132,8 +132,9 @@ func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 		return false
 	}
 
-	// The identifier of the graphql datasource
-	return bytes.Equal(fetch.DataSourceIdentifier, graphqlDataSourceIdentifier)
+	// GraphQL and gRPC subgraphs report cache headers.
+	return bytes.Equal(fetch.DataSourceIdentifier, graphqlDataSourceIdentifier) ||
+		bytes.Equal(fetch.DataSourceIdentifier, grpcDataSourceIdentifier)
 }
 
 // responseCacheSetKeys builds the keys of a fetch, one per entity, and
@@ -508,13 +509,13 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 	}
 
 	res := prepared.res
-	if res.err != nil || len(res.out) == 0 || res.statusCode >= 400 {
+	if res.err != nil || len(res.out) == 0 || res.decisionStatusCode() >= 400 {
 		// A failed fetch is not cacheable, which is not a collection failure and is
 		// handled at other locations.
 		res.responseCache.StoreDecision = caching.StoreDecisionFetchFailed
 		return nil //nolint:nilerr
 	}
-	if !caching.CacheableStatus(res.statusCode) {
+	if !caching.CacheableStatus(res.decisionStatusCode()) {
 		res.responseCache.StoreDecision = caching.StoreDecisionUncacheableStatus
 		return nil
 	}
@@ -542,7 +543,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	policy := responseCachePolicy(res, sub.ttl, prepared.responseCachePrivateKeys != nil)
 	if policy.Decision != caching.StoreDecisionStored {
 		res.responseCache.StoreDecision = policy.Decision
 		return nil
@@ -810,11 +811,11 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	}
 
 	res := prepared.res
-	if res.err != nil || len(res.out) == 0 || res.statusCode >= 400 {
+	if res.err != nil || len(res.out) == 0 || res.decisionStatusCode() >= 400 {
 		res.responseCache.StoreDecision = caching.StoreDecisionFetchFailed
 		return
 	}
-	if !caching.CacheableStatus(res.statusCode) {
+	if !caching.CacheableStatus(res.decisionStatusCode()) {
 		res.responseCache.StoreDecision = caching.StoreDecisionUncacheableStatus
 		return
 	}
@@ -838,7 +839,8 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	// single-fetch path does.
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	// Merged fetches are GraphQL only, so never answered in parts.
+	policy := responseCachePolicy(res, sub.ttl, true)
 	headerDecision := policy.Decision
 
 	// One Vary as well: what the merged answer varied on covers every entry in
@@ -1114,10 +1116,55 @@ func remainingLifetimes(items []caching.Item, elapsed time.Duration) []caching.I
 }
 
 func responseCacheHeaders(res *result) http.Header {
-	if res.httpResponseContext == nil || res.httpResponseContext.Response == nil {
+	if res.httpResponseContext == nil {
+		return nil
+	}
+	if parts := res.httpResponseContext.ResponseParts; len(parts) > 0 {
+		// Only Vary is read from it: every part's names count.
+		vary := http.Header{}
+		for _, part := range parts {
+			for _, v := range part.Values("Vary") {
+				vary.Add("Vary", v)
+			}
+		}
+		return vary
+	}
+	if res.httpResponseContext.Response == nil {
 		return nil
 	}
 	return res.httpResponseContext.Response.Header
+}
+
+// responseCachePolicy is what the response allows; with several responses,
+// the most restrictive of each alone, each also kept in responseCache.Parts.
+func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool) caching.CachePolicy {
+	if res.httpResponseContext != nil && len(res.httpResponseContext.ResponseParts) > 0 {
+		policies := make([]caching.CachePolicy, len(res.httpResponseContext.ResponseParts))
+		res.responseCache.Parts = make([]ResponseCachePart, len(policies))
+		for i, header := range res.httpResponseContext.ResponseParts {
+			policies[i] = caching.CachePolicyOf(header, res.sentHeaders, defaultTTL)
+			outcome := ResponseCachePart{StoreDecision: policies[i].Decision}
+			switch {
+			case outcome.StoreDecision != caching.StoreDecisionStored:
+			case policies[i].Private && !privateKeys:
+				outcome.StoreDecision = caching.StoreDecisionPrivateWithoutID
+			default:
+				outcome.StoredTTL = policies[i].TTL
+			}
+			res.responseCache.Parts[i] = outcome
+		}
+		return caching.MostRestrictive(policies)
+	}
+	return caching.CachePolicyOf(responseCacheHeaders(res), res.sentHeaders, defaultTTL)
+}
+
+// decisionStatusCode is the status cache decisions use: the real one, or the
+// stand-in of a source without HTTP.
+func (r *result) decisionStatusCode() int {
+	if r.statusCode == 0 && r.httpResponseContext != nil {
+		return r.httpResponseContext.DecisionStatusCode
+	}
+	return r.statusCode
 }
 
 const (
@@ -1147,4 +1194,6 @@ var (
 	// What the planner records for an HTTP GraphQL subgraph: reflect.TypeOf of
 	// the datasource, see plan.Visitor.configureFetch.
 	graphqlDataSourceIdentifier = []byte("graphql_datasource.Source")
+	// Same for a gRPC subgraph or plugin.
+	grpcDataSourceIdentifier = []byte("grpcdatasource.DataSource")
 )

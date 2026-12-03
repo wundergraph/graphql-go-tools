@@ -132,6 +132,41 @@ func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePol
 	return p
 }
 
+// MostRestrictive is one entry's policy from several responses, each read
+// by CachePolicyOf: not stored if any is not, for the earliest reason; else
+// the shortest lifetimes, private if any, public only if all.
+func MostRestrictive(policies []CachePolicy) CachePolicy {
+	if len(policies) == 0 {
+		return CachePolicy{Decision: StoreDecisionNoDirective}
+	}
+	out := policies[0]
+	for _, p := range policies {
+		if p.Decision != StoreDecisionStored && (out.Decision == StoreDecisionStored || p.Decision < out.Decision) {
+			out.Decision = p.Decision
+		}
+	}
+	if out.Decision != StoreDecisionStored {
+		return CachePolicy{Decision: out.Decision}
+	}
+	for _, p := range policies[1:] {
+		out.TTL = min(out.TTL, p.TTL)
+		out.ClientTTL = min(out.ClientTTL, p.ClientTTL)
+		out.Public = out.Public && p.Public
+		out.Private = out.Private || p.Private
+		out.SharedOnly = out.SharedOnly || p.SharedOnly
+	}
+	// A shared-only part gives clients no lifetime; a private one no sharing.
+	if out.SharedOnly {
+		out.ClientTTL = 0
+	}
+	if out.Private {
+		out.SharedOnly = false
+		out.Public = false
+	}
+	out.ClientTTL = min(out.ClientTTL, out.TTL)
+	return out
+}
+
 // expiresTTL is what Expires leaves after spent: Expires less Date, or less
 // now without a Date, and never past Expires itself, whatever Date said. An
 // invalid Expires, "0" included, is already expired (RFC 9111 §5.3).

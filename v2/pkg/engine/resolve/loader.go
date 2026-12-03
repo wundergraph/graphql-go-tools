@@ -61,6 +61,11 @@ type ResponseInfo struct {
 	Request *http.Request
 	// ResponseHeaders contains a clone of the headers of the response from the subgraph.
 	ResponseHeaders http.Header
+	// DecisionStatusCode replaces a zero StatusCode in cache decisions only.
+	DecisionStatusCode int
+	// ResponseHeaderParts are one header set per response when the fetch had
+	// several, e.g. one per gRPC call.
+	ResponseHeaderParts []http.Header
 	// ResponseCacheHit reports the fetch was served from the response cache rather than the subgraph.
 	ResponseCacheHit bool
 	// ResponseCacheTTL is the lowest lifetime left on the entries the fetch was served from. Non-negative TTLs are considered.
@@ -110,6 +115,14 @@ type ResponseCacheInfo struct {
 	KeysRequested  int
 	KeysFound      int
 	LookupDuration time.Duration
+	// Parts is each response's own outcome, in ResponseHeaderParts order.
+	Parts []ResponseCachePart
+}
+
+// ResponseCachePart is what one response alone would have been stored with.
+type ResponseCachePart struct {
+	StoreDecision caching.StoreDecision
+	StoredTTL     time.Duration
 }
 
 func (r *ResponseInfo) GetResponseBody() string {
@@ -138,6 +151,10 @@ func newResponseInfo(res *result) *ResponseInfo {
 			if res.httpResponseContext.Response.Header != nil {
 				responseInfo.ResponseHeaders = res.httpResponseContext.Response.Header.Clone()
 			}
+		}
+		responseInfo.DecisionStatusCode = res.httpResponseContext.DecisionStatusCode
+		for _, part := range res.httpResponseContext.ResponseParts {
+			responseInfo.ResponseHeaderParts = append(responseInfo.ResponseHeaderParts, part.Clone())
 		}
 
 		if responseInfo.Request == nil {
@@ -2239,6 +2256,10 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 		// fields will be set correctly even though no HTTP call was made.
 		if rc := httpclient.GetResponseContext(ctx); rc != nil {
 			rc.StatusCode = item.statusCode
+			rc.DecisionStatusCode = item.decisionStatusCode
+			for _, part := range item.responseParts {
+				rc.ResponseParts = append(rc.ResponseParts, part.Clone())
+			}
 			if item.responseHeaders != nil {
 				// Minimal synthetic http.Response carrying only status and headers.
 				// Clone headers so each concurrent follower gets an independent copy.
@@ -2269,6 +2290,10 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	// The ResponseContext was populated by the HTTP client during loadByContextDirect.
 	if rc := httpclient.GetResponseContext(ctx); rc != nil {
 		item.statusCode = rc.StatusCode
+		item.decisionStatusCode = rc.DecisionStatusCode
+		for _, part := range rc.ResponseParts {
+			item.responseParts = append(item.responseParts, part.Clone())
+		}
 		if rc.Response != nil && rc.Response.Header != nil {
 			item.responseHeaders = rc.Response.Header.Clone()
 		}
