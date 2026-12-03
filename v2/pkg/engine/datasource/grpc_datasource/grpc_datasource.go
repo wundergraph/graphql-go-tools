@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/cespare/xxhash/v2"
@@ -171,10 +172,7 @@ func reportResponse(ctx context.Context, sent http.Header, called []*callMetadat
 		return
 	}
 	// No URL to report, but readers of a request expect one.
-	request := (&http.Request{Method: http.MethodPost, URL: &url.URL{}, Header: sent.Clone()}).WithContext(ctx)
-	if request.Header == nil {
-		request.Header = http.Header{}
-	}
+	request := (&http.Request{Method: http.MethodPost, URL: &url.URL{}, Header: sentRequestHeaders(ctx, sent, called)}).WithContext(ctx)
 	if !ok {
 		rc.DecisionStatusCode = http.StatusInternalServerError
 		rc.Response = &http.Response{Header: http.Header{}, Request: request}
@@ -189,6 +187,39 @@ func reportResponse(ctx context.Context, sent http.Header, called []*callMetadat
 		rc.ResponseParts = parts
 	}
 	rc.Response = &http.Response{Header: combinedHeaders(parts), Request: request}
+}
+
+// sentRequestHeaders is what the calls went out with: the outgoing metadata,
+// context metadata included, with any value a transport saw changed after.
+func sentRequestHeaders(ctx context.Context, sent http.Header, called []*callMetadata) http.Header {
+	out := make(http.Header)
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		for name, values := range md {
+			out[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+		}
+	} else {
+		out = sent.Clone()
+		if out == nil {
+			out = make(http.Header)
+		}
+	}
+	for _, m := range called {
+		if m.wire == nil {
+			continue
+		}
+		// Connect sends -bin values base64 encoded: not a change.
+		for name, values := range m.wire {
+			if !strings.HasSuffix(strings.ToLower(name), "-bin") && !slices.Equal(out.Values(name), values) {
+				out[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+			}
+		}
+		for name := range out {
+			if !strings.HasSuffix(strings.ToLower(name), "-bin") && len(m.wire.Values(name)) == 0 {
+				delete(out, name)
+			}
+		}
+	}
+	return out
 }
 
 func (d *DataSource) loadWithGRPC(ctx context.Context, input []byte) ([]byte, []*callMetadata, bool, error) {
@@ -298,8 +329,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 	}
 
 	resultValue := builder.toDataObject(root)
-	isEntityFetch := root.Get(entityPath) != nil
-	flat, perEntity := cacheTags(tagged, len(getRepresentations(astJsonVariables)), isEntityFetch)
+	flat, perEntity := cacheTags(tagged, len(getRepresentations(astJsonVariables)), d.program.answersEntities())
 	builder.setCacheTags(resultValue, flat, perEntity)
 	return resultValue.MarshalTo(nil), metadataOf(tagged), true, err
 }

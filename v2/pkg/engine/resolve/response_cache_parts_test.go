@@ -96,6 +96,14 @@ func TestResponseCacheParts(t *testing.T) {
 		}, res.responseCache.Parts)
 	})
 
+	t.Run("Authorization a source without HTTP reports sending makes a part private, though the loader did not send it", func(t *testing.T) {
+		loader, res := partsLoader(t, http.Header{}, "s-maxage=20", "max-age=60")
+		res.httpResponseContext.Response.Request = &http.Request{Header: http.Header{"Authorization": {"Bearer x"}}}
+		prepared := collect(t, loader, res)
+		require.Len(t, prepared.responseCacheItems, 1)
+		require.Equal(t, "pk", prepared.responseCacheItems[0].Key, "stored under the per-user key only")
+	})
+
 	t.Run("a private part without a per-user key is not stored on its own", func(t *testing.T) {
 		loader, res := partsLoader(t, http.Header{}, "private, max-age=30", "max-age=60")
 		prepared := &preparedFetch{res: res, responseCacheKeys: []string{"k"}}

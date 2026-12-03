@@ -1142,11 +1142,12 @@ func responseCacheHeaders(res *result) http.Header {
 // responseCachePolicy is what the response allows; with several responses,
 // the most restrictive of each alone, each also kept in responseCache.Parts.
 func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool) caching.CachePolicy {
+	sent := responseCachePolicySent(res)
 	if res.httpResponseContext != nil && len(res.httpResponseContext.ResponseParts) > 0 {
 		policies := make([]caching.CachePolicy, len(res.httpResponseContext.ResponseParts))
 		res.responseCache.Parts = make([]ResponseCachePart, len(policies))
 		for i, header := range res.httpResponseContext.ResponseParts {
-			policies[i] = caching.CachePolicyOf(header, res.sentHeaders, defaultTTL)
+			policies[i] = caching.CachePolicyOf(header, sent, defaultTTL)
 			outcome := ResponseCachePart{StoreDecision: policies[i].Decision}
 			switch {
 			case outcome.StoreDecision != caching.StoreDecisionStored:
@@ -1163,7 +1164,18 @@ func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool
 		}
 		return caching.MostRestrictive(policies)
 	}
-	return caching.CachePolicyOf(responseCacheHeaders(res), res.sentHeaders, defaultTTL)
+	return caching.CachePolicyOf(responseCacheHeaders(res), sent, defaultTTL)
+}
+
+// responseCachePolicySent is the request a response answered, for its privacy:
+// what the loader sent, or for a source without HTTP what it reports sending,
+// metadata from the context included.
+func responseCachePolicySent(res *result) http.Header {
+	rc := res.httpResponseContext
+	if rc != nil && rc.DecisionStatusCode != 0 && rc.Response != nil && rc.Response.Request != nil {
+		return rc.Response.Request.Header
+	}
+	return res.sentHeaders
 }
 
 // rejectResponseCacheParts marks every part not stored, for a reason of the

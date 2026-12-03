@@ -146,6 +146,27 @@ func TestLoadReportsResponse(t *testing.T) {
 		require.Equal(t, http.MethodPost, rc.Response.Request.Method)
 	})
 
+	t.Run("the request carries metadata the context already had, as it was sent", func(t *testing.T) {
+		conn := setupHeaderGRPCServer(t, nil)
+		schemaDoc := grpctest.MustGraphQLSchema(t)
+		query := `query { users { id } }`
+		queryDoc, report := astparser.ParseGraphqlDocumentString(query)
+		require.False(t, report.HasErrors(), report.Error())
+		compiler, err := NewProtoCompiler(grpctest.MustProtoSchema(t), testMapping())
+		require.NoError(t, err)
+		ds, err := NewDataSource(NewGRPCTransport(conn), DataSourceConfig{
+			Operation: &queryDoc, Definition: &schemaDoc, SubgraphName: "Products", Mapping: testMapping(), Compiler: compiler,
+		})
+		require.NoError(t, err)
+
+		ctx := metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer ctx")
+		ctx, rc := httpclient.InjectResponseContext(ctx)
+		_, err = ds.Load(ctx, http.Header{"X-Tenant": {"a"}}, fmt.Appendf(nil, `{"query":%q,"body":{}}`, query))
+		require.NoError(t, err)
+		require.Equal(t, "Bearer ctx", rc.Response.Request.Header.Get("Authorization"))
+		require.Equal(t, "a", rc.Response.Request.Header.Get("X-Tenant"))
+	})
+
 	t.Run("several RPCs are each reported as their own response", func(t *testing.T) {
 		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
 			"QueryUsers":                  metadata.Pairs("cache-control", "private, max-age=30", "vary", "x-user"),
@@ -248,6 +269,15 @@ func TestLoadDeclaresCacheTags(t *testing.T) {
 		resp, header := loadTagged(t, conn, `query { users { id } }`, `{}`, nil)
 		require.Equal(t, []string{"header-tag", "trailer-tag"}, resp.Extensions.RootTags)
 		require.Equal(t, "x-late", header.Get("Vary"))
+	})
+
+	t.Run("a root field aliased _entities still declares flat tags", func(t *testing.T) {
+		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
+			"QueryUsers": metadata.Pairs("cache-tag", "user"),
+		})
+		resp, _ := loadTagged(t, conn, `query { _entities: users { id } }`, `{}`, nil)
+		require.Equal(t, []string{"user"}, resp.Extensions.RootTags)
+		require.Nil(t, resp.Extensions.EntityTags)
 	})
 
 	t.Run("cache-tag over the per call limit declares nothing for that call", func(t *testing.T) {
@@ -375,5 +405,27 @@ func TestLoadDeclaresCacheTags(t *testing.T) {
 		})
 		resp, _ := loadTagged(t, conn, `query { users { id } }`, `{}`, nil)
 		require.Nil(t, resp.Extensions)
+	})
+}
+
+func TestSentRequestHeaders(t *testing.T) {
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-tenant", "a", "x-keep", "k", "x-trace-bin", "raw")
+
+	t.Run("without what a transport sent, the outgoing metadata is what was sent", func(t *testing.T) {
+		got := sentRequestHeaders(ctx, nil, []*callMetadata{{}})
+		require.Equal(t, http.Header{"X-Tenant": {"a"}, "X-Keep": {"k"}, "X-Trace-Bin": {"raw"}}, got)
+	})
+
+	t.Run("a value a transport saw changed, added or removed is what was sent", func(t *testing.T) {
+		wire := http.Header{"X-Tenant": {"b"}, "X-Added": {"n"}, "X-Trace-Bin": {"cmF3"}}
+		got := sentRequestHeaders(ctx, nil, []*callMetadata{{wire: wire}})
+		require.Equal(t, http.Header{"X-Tenant": {"b"}, "X-Added": {"n"}, "X-Trace-Bin": {"raw"}}, got)
+	})
+
+	t.Run("one call's change counts, whatever the others sent", func(t *testing.T) {
+		same := http.Header{"X-Tenant": {"a"}, "X-Keep": {"k"}}
+		changed := http.Header{"X-Tenant": {"b"}, "X-Keep": {"k"}}
+		got := sentRequestHeaders(ctx, nil, []*callMetadata{{wire: same}, {wire: changed}})
+		require.Equal(t, "b", got.Get("X-Tenant"))
 	})
 }

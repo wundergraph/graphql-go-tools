@@ -32,7 +32,10 @@ const (
 // transport, in the goroutine that runs the call.
 type callMetadata struct {
 	// header holds responseHeaderNames from header, then trailer, metadata.
-	header        http.Header
+	header http.Header
+	// wire is the request headers as sent, when the transport sees them
+	// after its interceptors.
+	wire          http.Header
 	tags          []string
 	entityTags    [][]string
 	entityTagsSet bool

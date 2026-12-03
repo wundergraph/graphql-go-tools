@@ -236,6 +236,8 @@ func (t *connectTransport) Invoke(ctx context.Context, methodFullName string, in
 	proto.Merge(outDyn, resp.Msg)
 	if m := callMetadataFrom(ctx); m != nil {
 		m.recordConnect(resp.Header(), resp.Trailer())
+		// Interceptors may have changed what was sent.
+		m.wire = req.Header().Clone()
 	}
 	return nil
 }
