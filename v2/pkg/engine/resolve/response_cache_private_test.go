@@ -77,9 +77,10 @@ func TestResponseCachePrivateKeys(t *testing.T) {
 		loader, res := privateLoader(t, newTestCache(), "public", `{}`, "u1")
 		prepared := &preparedFetch{res: res}
 		loader.responseCacheSetKeys(prepared, sel, []caching.Digest{e1, e2})
-		digest, ok := loader.ctx.responseCacheSingleFlightID()
+		flightID, ok := loader.ctx.responseCacheSingleFlightID()
 		require.True(t, ok)
-		require.Equal(t, caching.DigestString("u1"), digest)
+		require.Equal(t, caching.DigestParts([]byte("u1")), flightID)
+		digest := caching.DigestString("u1")
 		require.Equal(t, []string{caching.PrivateKey(e1, sel, digest), caching.PrivateKey(e2, sel, digest)}, prepared.responseCachePrivateKeys)
 		require.NotEqual(t, prepared.responseCacheKeys[0], prepared.responseCachePrivateKeys[0])
 	})

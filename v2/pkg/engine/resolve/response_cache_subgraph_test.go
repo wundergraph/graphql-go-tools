@@ -37,6 +37,24 @@ func subgraphLoader(t *testing.T, store caching.Cache, subgraph, cacheControl, b
 	return &Loader{ctx: ctx}, res
 }
 
+func TestSetResponseCacheSnapshotsSubgraphSettings(t *testing.T) {
+	ttl := time.Minute
+	subgraphs := map[string]ResponseCacheSubgraphOptions{
+		"accounts": {DefaultTTL: &ttl, PrivateID: "u1"},
+	}
+	ctx := NewContext(context.Background())
+	ctx.SetResponseCache(ResponseCacheOptions{Store: newTestCache(), Subgraphs: subgraphs})
+
+	ttl = 0
+	subgraphs["accounts"] = ResponseCacheSubgraphOptions{Disabled: true}
+
+	settings := ctx.responseCache.settingsForSubgraph("accounts")
+	require.True(t, settings.enabled)
+	require.Equal(t, time.Minute, settings.fallbackTTL)
+	require.True(t, settings.hasPrivateID)
+	require.Equal(t, caching.DigestString("u1"), settings.privateID)
+}
+
 func TestResponseCacheSubgraphKeys(t *testing.T) {
 	const body = `{"data":{"_entities":[{"__typename":"User","id":1}]}}`
 	sel, e1 := caching.DigestString("sel"), caching.DigestString("e1")
@@ -47,9 +65,9 @@ func TestResponseCacheSubgraphKeys(t *testing.T) {
 			"accounts": {Disabled: true},
 		}}
 		loader, res := subgraphLoader(t, newTestCache(), "accounts", "public", body, opts)
-		require.False(t, loader.responseCacheEnabledFor("accounts"))
-		require.True(t, loader.responseCacheEnabledFor("products"))
-		require.True(t, loader.responseCacheEnabledFor(""), "no name means the default")
+		require.False(t, loader.responseCacheSettings("accounts").enabled)
+		require.True(t, loader.responseCacheSettings("products").enabled)
+		require.True(t, loader.responseCacheSettings("").enabled, "no name means the default")
 
 		prepared := &preparedFetch{res: res}
 		loader.responseCacheSetKeys(prepared, sel, entities)
@@ -64,14 +82,17 @@ func TestResponseCacheSubgraphKeys(t *testing.T) {
 
 	t.Run("a disabled default caches only the entries", func(t *testing.T) {
 		opts := ResponseCacheOptions{DefaultTTL: time.Minute, PrivateID: "u1", DefaultDisabled: true, Subgraphs: map[string]ResponseCacheSubgraphOptions{
-			"accounts": {DefaultTTL: new(time.Hour)},
+			"accounts": {},
 			"reviews":  {Disabled: true},
 		}}
 		loader, _ := subgraphLoader(t, newTestCache(), "accounts", "public", body, opts)
-		require.True(t, loader.responseCacheEnabledFor("accounts"))
-		require.False(t, loader.responseCacheEnabledFor("reviews"))
-		require.False(t, loader.responseCacheEnabledFor("products"))
-		require.False(t, loader.responseCacheEnabledFor(""))
+		settings := loader.responseCacheSettings("accounts")
+		require.True(t, settings.enabled)
+		require.Equal(t, time.Minute, settings.fallbackTTL)
+		require.False(t, settings.hasPrivateID)
+		require.False(t, loader.responseCacheSettings("reviews").enabled)
+		require.False(t, loader.responseCacheSettings("products").enabled)
+		require.False(t, loader.responseCacheSettings("").enabled)
 		_, ok := loader.ctx.responseCacheSingleFlightID()
 		require.False(t, ok, "the default's id keys nothing")
 	})
@@ -107,9 +128,9 @@ func TestResponseCacheSubgraphKeys(t *testing.T) {
 			"accounts": {PrivateID: "u1"},
 		}}
 		loader, _ := subgraphLoader(t, newTestCache(), "accounts", "public", body, opts)
-		sub, ok := loader.responseCacheSubgraph("accounts")
-		require.True(t, ok)
-		require.Equal(t, caching.DigestString("u1"), sub.privateID)
+		settings := loader.responseCacheSettings("accounts")
+		require.True(t, settings.enabled)
+		require.Equal(t, caching.DigestString("u1"), settings.privateID)
 	})
 }
 
@@ -182,8 +203,8 @@ func TestResponseCacheSubgraphSingleFlightID(t *testing.T) {
 		require.False(t, ok)
 	})
 
-	t.Run("only the default id is the default's digest", func(t *testing.T) {
-		require.Equal(t, caching.DigestString("u1"), id(t, ResponseCacheOptions{PrivateID: "u1"}))
+	t.Run("only the default id forms a single-part identity", func(t *testing.T) {
+		require.Equal(t, caching.DigestParts([]byte("u1")), id(t, ResponseCacheOptions{PrivateID: "u1"}))
 	})
 
 	t.Run("a differing entry id changes it", func(t *testing.T) {
@@ -202,11 +223,18 @@ func TestResponseCacheSubgraphSingleFlightID(t *testing.T) {
 		)
 	})
 
-	t.Run("a disabled entry's id is ignored", func(t *testing.T) {
-		require.Equal(t,
-			id(t, ResponseCacheOptions{PrivateID: "u1"}),
-			id(t, ResponseCacheOptions{PrivateID: "u1", Subgraphs: map[string]ResponseCacheSubgraphOptions{"accounts": {Disabled: true, PrivateID: "a"}}}),
-		)
+	t.Run("an override can clear the default private identity", func(t *testing.T) {
+		withDefault := id(t, ResponseCacheOptions{PrivateID: "u1"})
+		withEntry := func(entry ResponseCacheSubgraphOptions) caching.Digest {
+			return id(t, ResponseCacheOptions{
+				PrivateID: "u1",
+				Subgraphs: map[string]ResponseCacheSubgraphOptions{"accounts": entry},
+			})
+		}
+		withoutID := withEntry(ResponseCacheSubgraphOptions{})
+		require.NotEqual(t, withDefault, withoutID)
+		require.Equal(t, withoutID, withEntry(ResponseCacheSubgraphOptions{Disabled: true, PrivateID: "unused"}))
+		require.Equal(t, withDefault, withEntry(ResponseCacheSubgraphOptions{PrivateID: "u1"}))
 	})
 
 	t.Run("the single flight keeps users with different entry ids apart", func(t *testing.T) {

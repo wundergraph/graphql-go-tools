@@ -260,24 +260,22 @@ func (c *Context) SetRateLimiter(limiter RateLimiter) {
 	c.rateLimiter = limiter
 }
 
-// responseCacheSubgraph is what the cache does for one subgraph.
-type responseCacheSubgraph struct {
-	ttl          time.Duration
+// responseCacheSettings controls caching for a fetch to one subgraph.
+// The zero value disables caching.
+type responseCacheSettings struct {
+	fallbackTTL  time.Duration
 	privateID    caching.Digest
 	hasPrivateID bool
+	enabled      bool
 }
 
 type responseCache struct {
 	store        caching.Cache
 	onError      func(error)
 	invalidation ResponseCacheTagIndexOptions
-	// def serves every subgraph without an entry of its own, unless defaultDisabled.
-	def             responseCacheSubgraph
-	defaultDisabled bool
-	// subgraphs is the caller's map, read only after SetResponseCache.
-	subgraphs map[string]ResponseCacheSubgraphOptions
-	// privateIDs holds each entry's own id, digested once.
-	privateIDs map[string]caching.Digest
+	// Subgraphs without an explicit entry use defaults.
+	defaults  responseCacheSettings
+	subgraphs map[string]responseCacheSettings
 	// singleFlightID tells requests acting for different users apart. It covers
 	// every id in play, the default and each entry's.
 	singleFlightID    caching.Digest
@@ -292,33 +290,11 @@ type responseCache struct {
 	unsatisfied  atomic.Bool
 }
 
-// responseCacheFor is the cache's settings for a subgraph, or false when nothing
-// of that subgraph is cached. No entry means the default. An entry replaces the
-// default whole: its private id is its own or none.
-func (c *Context) responseCacheFor(subgraph string) (responseCacheSubgraph, bool) {
-	if c.responseCache == nil {
-		return responseCacheSubgraph{}, false
+func (rc *responseCache) settingsForSubgraph(name string) responseCacheSettings {
+	if settings, ok := rc.subgraphs[name]; ok {
+		return settings
 	}
-	opts, ok := c.responseCache.subgraphs[subgraph]
-	// When no specific subgraph path is available
-	if !ok {
-		if c.responseCache.defaultDisabled {
-			return responseCacheSubgraph{}, false
-		}
-		return c.responseCache.def, true
-	}
-	if opts.Disabled {
-		return responseCacheSubgraph{}, false
-	}
-	sub := responseCacheSubgraph{ttl: c.responseCache.def.ttl}
-	if opts.DefaultTTL != nil {
-		sub.ttl = *opts.DefaultTTL
-	}
-	if opts.PrivateID != "" {
-		sub.privateID = c.responseCache.privateIDs[subgraph]
-		sub.hasPrivateID = true
-	}
-	return sub, true
+	return rc.defaults
 }
 
 // responseCacheSingleFlightID is what keeps two users' resolutions apart in the
@@ -378,12 +354,12 @@ type ResponseCacheOptions struct {
 	Invalidation ResponseCacheTagIndexOptions
 	// PrivateID is the id of the user this request acts for.
 	PrivateID string
-	// DefaultDisabled caches nothing of a subgraph without an entry in Subgraphs,
-	// so only the entries that are not Disabled are cached at all.
+	// DefaultDisabled limits caching to enabled entries in Subgraphs. Those
+	// entries can still inherit DefaultTTL.
 	DefaultDisabled bool
-	// Subgraphs overrides the above per subgraph, keyed by FetchInfo.DataSourceName.
-	// An entry replaces DefaultTTL and PrivateID whole for that subgraph. The map
-	// is kept, not copied, and must not change after SetResponseCache.
+	// Subgraphs configures caching per FetchInfo.DataSourceName. An entry with a nil
+	// DefaultTTL inherits the global TTL. Each entry supplies its own PrivateID.
+	// SetResponseCache snapshots these settings for the request.
 	Subgraphs map[string]ResponseCacheSubgraphOptions
 	// OnlyIfCached fails every fetch the cache cannot answer instead of sending
 	// it (RFC 9111 §5.2.1.7). Fetches of uncached subgraphs fail too.
@@ -408,49 +384,68 @@ func (c *Context) SetResponseCache(opts ResponseCacheOptions) {
 		return
 	}
 	rc := &responseCache{
-		store:           opts.Store,
-		onError:         opts.OnError,
-		invalidation:    opts.Invalidation,
-		def:             responseCacheSubgraph{ttl: opts.DefaultTTL},
-		defaultDisabled: opts.DefaultDisabled,
-		subgraphs:       opts.Subgraphs,
-		onlyIfCached:    opts.OnlyIfCached,
-		traceDetails:    opts.TraceDetails,
+		store:        opts.Store,
+		onError:      opts.OnError,
+		invalidation: opts.Invalidation,
+		onlyIfCached: opts.OnlyIfCached,
+		traceDetails: opts.TraceDetails,
 	}
-	if opts.DefaultDisabled {
-		// Nothing is keyed by it, so it must not keep users apart either.
-		opts.PrivateID = ""
+	rc.setSubgraphSettings(opts)
+	c.responseCache = rc
+}
+
+// effectivePrivateID returns the ID used for this subgraph's private cache keys.
+func (o ResponseCacheSubgraphOptions) effectivePrivateID() string {
+	if o.Disabled {
+		return ""
 	}
-	if opts.PrivateID != "" {
-		rc.def.privateID = caching.DigestString(opts.PrivateID)
-		rc.def.hasPrivateID = true
-		rc.singleFlightID = rc.def.privateID
-		rc.hasSingleFlightID = true
+	return o.PrivateID
+}
+
+func (o ResponseCacheSubgraphOptions) resolve(fallbackTTL time.Duration) responseCacheSettings {
+	if o.Disabled {
+		return responseCacheSettings{}
+	}
+	if o.DefaultTTL != nil {
+		fallbackTTL = *o.DefaultTTL
+	}
+	settings := responseCacheSettings{enabled: true, fallbackTTL: fallbackTTL}
+	if o.PrivateID != "" {
+		settings.privateID = caching.DigestString(o.PrivateID)
+		settings.hasPrivateID = true
+	}
+	return settings
+}
+
+func (rc *responseCache) setSubgraphSettings(opts ResponseCacheOptions) {
+	defaults := ResponseCacheSubgraphOptions{Disabled: opts.DefaultDisabled, PrivateID: opts.PrivateID}
+	rc.defaults = defaults.resolve(opts.DefaultTTL)
+	defaultID := defaults.effectivePrivateID()
+
+	var overrides []string
+	if len(opts.Subgraphs) > 0 {
+		rc.subgraphs = make(map[string]responseCacheSettings, len(opts.Subgraphs))
+	}
+	for name, subgraph := range opts.Subgraphs {
+		rc.subgraphs[name] = subgraph.resolve(opts.DefaultTTL)
+		if subgraph.effectivePrivateID() != defaultID {
+			overrides = append(overrides, name)
+		}
+	}
+	if defaultID == "" && len(overrides) == 0 {
+		return
 	}
 
-	var named []string
-	for name, sub := range opts.Subgraphs {
-		if sub.Disabled || sub.PrivateID == "" {
-			continue
-		}
-		if rc.privateIDs == nil {
-			rc.privateIDs = make(map[string]caching.Digest)
-		}
-		rc.privateIDs[name] = caching.DigestString(sub.PrivateID)
-		named = append(named, name)
+	// Requests can share a result only when their effective private IDs match.
+	// An override that clears the default ID also changes that identity.
+	sort.Strings(overrides)
+	parts := make([][]byte, 0, 1+2*len(overrides))
+	parts = append(parts, []byte(defaultID))
+	for _, name := range overrides {
+		parts = append(parts, []byte(name), []byte(opts.Subgraphs[name].effectivePrivateID()))
 	}
-	if len(named) > 0 {
-		// Sorted so the same ids always digest the same way.
-		sort.Strings(named)
-		parts := make([][]byte, 0, 1+2*len(named))
-		parts = append(parts, []byte(opts.PrivateID))
-		for _, name := range named {
-			parts = append(parts, []byte(name), []byte(opts.Subgraphs[name].PrivateID))
-		}
-		rc.singleFlightID = caching.DigestParts(parts...)
-		rc.hasSingleFlightID = true
-	}
-	c.responseCache = rc
+	rc.singleFlightID = caching.DigestParts(parts...)
+	rc.hasSingleFlightID = true
 }
 
 // ResponseCacheUnsatisfied reports whether an only-if-cached request had a
