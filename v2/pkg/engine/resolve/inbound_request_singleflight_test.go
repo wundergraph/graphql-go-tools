@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 )
 
@@ -17,13 +19,9 @@ func TestInboundSingleFlight_PlanEligibility(t *testing.T) {
 		},
 	}}
 	sf := NewRequestSingleFlight(1)
-	request, err := sf.GetOrCreate(NewContext(context.Background()), response)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if request != nil {
-		t.Fatal("expected the request to run independently")
-	}
+	request, err := sf.GetOrCreate(NewContext(t.Context()), response)
+	require.NoError(t, err)
+	require.Nil(t, request, "expected the request to run independently")
 }
 
 // TestInboundSingleFlight_ConcurrentFollowerTimeout exercises the scenario where
