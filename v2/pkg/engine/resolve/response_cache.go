@@ -113,7 +113,7 @@ func (i *ResponseCacheInfo) countKeys(found map[string]caching.Item, keys, priva
 }
 
 // rootFetchCacheable reports whether this fetch is the one shape the cache can
-// key: a root query fetch answered by a GraphQL subgraph.
+// key: a root query fetch answered by a GraphQL or gRPC subgraph.
 func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 	// Root position only: a nested fetch's request was rendered from data an
 	// earlier fetch returned.
@@ -132,8 +132,9 @@ func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 		return false
 	}
 
-	// The identifier of the graphql datasource
-	return bytes.Equal(fetch.DataSourceIdentifier, graphqlDataSourceIdentifier)
+	// GraphQL and gRPC subgraphs report cache headers.
+	return bytes.Equal(fetch.DataSourceIdentifier, graphqlDataSourceIdentifier) ||
+		bytes.Equal(fetch.DataSourceIdentifier, grpcDataSourceIdentifier)
 }
 
 // responseCacheSetKeys builds the keys of a fetch, one per entity, and
@@ -453,22 +454,25 @@ func foundSurrogateKeys(items []caching.Item) []caching.SurrogateKey {
 
 // hitLifetimes folds a hit's entries into what it reports: the least life
 // left, the least a client may keep (shared only entries leave that to the
-// others), public when every entry said it, shared only when every entry was.
+// others), public when every entry said it, any public when every entry had
+// a response that said it, shared only when every entry was.
 // A negative TTL is dropped, as no cache should report one; zero counts.
 type hitLifetimes struct {
-	ttl, clientTTL     time.Duration
-	public, sharedOnly bool
-	seen               bool
+	ttl, clientTTL                time.Duration
+	public, anyPublic, sharedOnly bool
+	seen                          bool
 }
 
-func (h *hitLifetimes) add(ttl, clientTTL time.Duration, public, sharedOnly bool) {
+func (h *hitLifetimes) add(ttl, clientTTL time.Duration, public, anyPublic, sharedOnly bool) {
 	if !h.seen {
-		*h = hitLifetimes{ttl: -1, clientTTL: -1, public: true, sharedOnly: true, seen: true}
+		*h = hitLifetimes{ttl: -1, clientTTL: -1, public: true, anyPublic: true, sharedOnly: true, seen: true}
 	}
 	if ttl >= 0 && (h.ttl < 0 || ttl < h.ttl) {
 		h.ttl = ttl
 	}
 	h.public = h.public && public
+	// A store that does not keep AnyPublic still keeps Public, which implies it.
+	h.anyPublic = h.anyPublic && (anyPublic || public)
 	if sharedOnly {
 		return
 	}
@@ -481,7 +485,7 @@ func (h *hitLifetimes) add(ttl, clientTTL time.Duration, public, sharedOnly bool
 func hitLifetimesOf(items []caching.Item) hitLifetimes {
 	var h hitLifetimes
 	for _, item := range items {
-		h.add(item.TTL, item.ClientTTL, item.Public, item.SharedOnly)
+		h.add(item.TTL, item.ClientTTL, item.Public, item.AnyPublic, item.SharedOnly)
 	}
 	return h
 }
@@ -491,6 +495,7 @@ func (h hitLifetimes) report(res *result) {
 	res.responseCacheTTL = max(h.ttl, 0)
 	res.responseCache.ClientTTL = max(h.clientTTL, 0)
 	res.responseCache.Public = h.public
+	res.responseCache.AnyPublic = h.anyPublic
 	res.responseCache.SharedOnly = h.sharedOnly
 }
 
@@ -508,13 +513,13 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 	}
 
 	res := prepared.res
-	if res.err != nil || len(res.out) == 0 || res.statusCode >= 400 {
+	if res.err != nil || len(res.out) == 0 || res.decisionStatusCode() >= 400 {
 		// A failed fetch is not cacheable, which is not a collection failure and is
 		// handled at other locations.
 		res.responseCache.StoreDecision = caching.StoreDecisionFetchFailed
 		return nil //nolint:nilerr
 	}
-	if !caching.CacheableStatus(res.statusCode) {
+	if !caching.CacheableStatus(res.decisionStatusCode()) {
 		res.responseCache.StoreDecision = caching.StoreDecisionUncacheableStatus
 		return nil
 	}
@@ -542,7 +547,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	policy := responseCachePolicy(res, sub.ttl, prepared.responseCachePrivateKeys != nil)
 	if policy.Decision != caching.StoreDecisionStored {
 		res.responseCache.StoreDecision = policy.Decision
 		return nil
@@ -567,6 +572,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 	values, err := responseCacheValues(prepared, response)
 	if err != nil {
 		res.responseCache.StoreDecision = caching.StoreDecisionInvalidResponse
+		res.rejectResponseCacheParts(caching.StoreDecisionInvalidResponse)
 		return err
 	}
 
@@ -586,6 +592,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 			Value:      value.MarshalTo(nil),
 			TTL:        policy.TTL,
 			Public:     policy.Public,
+			AnyPublic:  policy.AnyPublic,
 			SharedOnly: policy.SharedOnly,
 			ClientTTL:  policy.ClientTTL,
 			FetchedAt:  res.responseCacheFetchedAt,
@@ -613,6 +620,9 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 	prepared.responseCacheCollectedAt = collectedAt
 	prepared.res.responseCacheSurrogateKeys = caching.MergeSurrogateKeys(nil, surrogateKeyLists...)
 	res.responseCache.StoreDecision = storeDecisionFor(items)
+	if res.responseCache.StoreDecision != caching.StoreDecisionStored {
+		res.rejectResponseCacheParts(res.responseCache.StoreDecision)
+	}
 	if res.responseCache.StoreDecision == caching.StoreDecisionStored {
 		res.responseCache.StoredTTL = policy.TTL
 	}
@@ -810,11 +820,11 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	}
 
 	res := prepared.res
-	if res.err != nil || len(res.out) == 0 || res.statusCode >= 400 {
+	if res.err != nil || len(res.out) == 0 || res.decisionStatusCode() >= 400 {
 		res.responseCache.StoreDecision = caching.StoreDecisionFetchFailed
 		return
 	}
-	if !caching.CacheableStatus(res.statusCode) {
+	if !caching.CacheableStatus(res.decisionStatusCode()) {
 		res.responseCache.StoreDecision = caching.StoreDecisionUncacheableStatus
 		return
 	}
@@ -838,7 +848,8 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	// single-fetch path does.
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	// Merged fetches are GraphQL only, so never answered in parts.
+	policy := responseCachePolicy(res, sub.ttl, true)
 	headerDecision := policy.Decision
 
 	// One Vary as well: what the merged answer varied on covers every entry in
@@ -901,6 +912,7 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 				Value:      value.MarshalTo(nil),
 				TTL:        policy.TTL,
 				Public:     policy.Public,
+				AnyPublic:  policy.AnyPublic,
 				SharedOnly: policy.SharedOnly,
 				ClientTTL:  policy.ClientTTL,
 				FetchedAt:  prepared.res.responseCacheFetchedAt,
@@ -1065,7 +1077,7 @@ func cachedEntryLifetimes(entries []preparedMultiEntry) hitLifetimes {
 	var h hitLifetimes
 	for i := range entries {
 		if e := entries[i].lifetimes; entries[i].cacheHit() && e.seen {
-			h.add(e.ttl, e.clientTTL, e.public, e.sharedOnly)
+			h.add(e.ttl, e.clientTTL, e.public, e.anyPublic, e.sharedOnly)
 		}
 	}
 	return h
@@ -1114,10 +1126,85 @@ func remainingLifetimes(items []caching.Item, elapsed time.Duration) []caching.I
 }
 
 func responseCacheHeaders(res *result) http.Header {
-	if res.httpResponseContext == nil || res.httpResponseContext.Response == nil {
+	if res.httpResponseContext == nil {
+		return nil
+	}
+	if parts := res.httpResponseContext.ResponseHeaderParts; len(parts) > 0 {
+		// Only Vary is read from it: every part's names count.
+		vary := http.Header{}
+		for _, part := range parts {
+			for _, v := range part.Values("Vary") {
+				vary.Add("Vary", v)
+			}
+		}
+		return vary
+	}
+	if res.httpResponseContext.Response == nil {
 		return nil
 	}
 	return res.httpResponseContext.Response.Header
+}
+
+// responseCachePolicy is what the response allows; with several responses,
+// the most restrictive of each alone, each also kept in responseCache.Parts.
+func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool) caching.CachePolicy {
+	sent := responseCachePolicySent(res)
+	if res.httpResponseContext != nil && len(res.httpResponseContext.ResponseHeaderParts) > 0 {
+		policies := make([]caching.CachePolicy, len(res.httpResponseContext.ResponseHeaderParts))
+		res.responseCache.Parts = make([]ResponseCachePart, len(policies))
+		for i, header := range res.httpResponseContext.ResponseHeaderParts {
+			policies[i] = caching.CachePolicyOf(header, sent, defaultTTL)
+			outcome := ResponseCachePart{StoreDecision: policies[i].Decision}
+			// In the whole fetch's order: Vary, then private without an id.
+			if outcome.StoreDecision == caching.StoreDecisionStored {
+				if _, ok := responseCacheVary(header, res.sentHeaders, responseCacheWireHeaders(res)); !ok {
+					outcome.StoreDecision = caching.StoreDecisionUnusableVary
+				} else if policies[i].Private && !privateKeys {
+					outcome.StoreDecision = caching.StoreDecisionPrivateWithoutID
+				} else {
+					outcome.StoredTTL = policies[i].TTL
+				}
+			}
+			res.responseCache.Parts[i] = outcome
+		}
+		return caching.MostRestrictive(policies)
+	}
+	return caching.CachePolicyOf(responseCacheHeaders(res), sent, defaultTTL)
+}
+
+// responseCachePolicySent is the request a response answered, for its privacy:
+// what the loader sent, or for a source without HTTP what it reports sending,
+// metadata from the context included.
+func responseCachePolicySent(res *result) http.Header {
+	rc := res.httpResponseContext
+	if rc == nil || rc.DecisionStatusCode == 0 {
+		return res.sentHeaders
+	}
+	if rc.Response != nil && rc.Response.Request != nil {
+		return rc.Response.Request.Header
+	}
+	// A single flight follower: the leader's request.
+	if res.sharedWireHeaders != nil {
+		return res.sharedWireHeaders
+	}
+	return res.sentHeaders
+}
+
+// rejectResponseCacheParts marks every part not stored, for a reason of the
+// whole response rather than one part's.
+func (r *result) rejectResponseCacheParts(decision caching.StoreDecision) {
+	for i := range r.responseCache.Parts {
+		r.responseCache.Parts[i] = ResponseCachePart{StoreDecision: decision}
+	}
+}
+
+// decisionStatusCode is the status cache decisions use: the real one, or the
+// stand-in of a source without HTTP.
+func (r *result) decisionStatusCode() int {
+	if r.statusCode == 0 && r.httpResponseContext != nil {
+		return r.httpResponseContext.DecisionStatusCode
+	}
+	return r.statusCode
 }
 
 const (
@@ -1147,4 +1234,6 @@ var (
 	// What the planner records for an HTTP GraphQL subgraph: reflect.TypeOf of
 	// the datasource, see plan.Visitor.configureFetch.
 	graphqlDataSourceIdentifier = []byte("graphql_datasource.Source")
+	// Same for a gRPC subgraph or plugin.
+	grpcDataSourceIdentifier = []byte("grpcdatasource.DataSource")
 )

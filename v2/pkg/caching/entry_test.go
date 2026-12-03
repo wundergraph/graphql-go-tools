@@ -205,3 +205,19 @@ func TestClientEntryRoundTrip(t *testing.T) {
 func encodeEntry(value []byte, surrogateKeys []SurrogateKey) []byte {
 	return encodeBody(Item{Value: value, SurrogateKeys: surrogateKeys})
 }
+
+func TestEntryAnyPublicRoundTrip(t *testing.T) {
+	anyPublic, err := DecodeItem(encodeItem(t, Item{Value: []byte("v"), AnyPublic: true}), time.Minute)
+	require.NoError(t, err)
+	require.False(t, anyPublic.Public)
+	require.True(t, anyPublic.AnyPublic)
+
+	public, err := DecodeItem(encodeItem(t, Item{Value: []byte("v"), Public: true, AnyPublic: true}), time.Minute)
+	require.NoError(t, err)
+	require.True(t, public.Public)
+	require.True(t, public.AnyPublic, "public implies any public")
+
+	neither, err := DecodeItem(encodeItem(t, Item{Value: []byte("v")}), time.Minute)
+	require.NoError(t, err)
+	require.False(t, neither.AnyPublic)
+}

@@ -15,6 +15,19 @@ type program struct {
 	stages []stage
 }
 
+// answersEntities reports whether the program answers _entities, so its
+// cache tags are declared per entity.
+func (p *program) answersEntities() bool {
+	for _, s := range p.stages {
+		for _, f := range s.fetches {
+			if f.kind == CallKindEntity || f.kind == CallKindRequired {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type stage struct {
 	fetches []fetchProgram
 }

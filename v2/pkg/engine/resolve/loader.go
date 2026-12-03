@@ -61,6 +61,13 @@ type ResponseInfo struct {
 	Request *http.Request
 	// ResponseHeaders contains a clone of the headers of the response from the subgraph.
 	ResponseHeaders http.Header
+	// DecisionStatusCode replaces a zero StatusCode in decisions that read a
+	// status: the response cache and Cache-Control rules. It is never the
+	// status reported for the fetch.
+	DecisionStatusCode int
+	// ResponseHeaderParts are one header set per response when the fetch had
+	// several, e.g. one per gRPC call.
+	ResponseHeaderParts []http.Header
 	// ResponseCacheHit reports the fetch was served from the response cache rather than the subgraph.
 	ResponseCacheHit bool
 	// ResponseCacheTTL is the lowest lifetime left on the entries the fetch was served from. Non-negative TTLs are considered.
@@ -103,13 +110,34 @@ type ResponseCacheInfo struct {
 	// ClientTTL, Public and SharedOnly are what a client may be told of a hit:
 	// the subgraph's max-age net of time cached, whether every entry said
 	// public, and whether none gave a client lifetime (caching.Item.SharedOnly).
+	// AnyPublic is Public with each entry's caching.Item.AnyPublic.
 	ClientTTL  time.Duration
 	Public     bool
+	AnyPublic  bool
 	SharedOnly bool
 	// KeysRequested and KeysFound count what the cache was asked for and answered.
 	KeysRequested  int
 	KeysFound      int
 	LookupDuration time.Duration
+	// Parts is what each response alone would have been stored with, in
+	// ResponseHeaderParts order: not what was written, which StoreDecision
+	// says. Nil when the fetch failed before its responses were judged.
+	Parts []ResponseCachePart
+}
+
+// ResponseCachePart is what one response alone would have been stored with.
+type ResponseCachePart struct {
+	StoreDecision caching.StoreDecision
+	StoredTTL     time.Duration
+}
+
+// DecisionStatus is the status decisions read: StatusCode, or for a source
+// without HTTP its DecisionStatusCode.
+func (r *ResponseInfo) DecisionStatus() int {
+	if r.StatusCode == 0 {
+		return r.DecisionStatusCode
+	}
+	return r.StatusCode
 }
 
 func (r *ResponseInfo) GetResponseBody() string {
@@ -138,6 +166,10 @@ func newResponseInfo(res *result) *ResponseInfo {
 			if res.httpResponseContext.Response.Header != nil {
 				responseInfo.ResponseHeaders = res.httpResponseContext.Response.Header.Clone()
 			}
+		}
+		responseInfo.DecisionStatusCode = res.httpResponseContext.DecisionStatusCode
+		for _, part := range res.httpResponseContext.ResponseHeaderParts {
+			responseInfo.ResponseHeaderParts = append(responseInfo.ResponseHeaderParts, part.Clone())
 		}
 
 		if responseInfo.Request == nil {
@@ -2239,6 +2271,10 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 		// fields will be set correctly even though no HTTP call was made.
 		if rc := httpclient.GetResponseContext(ctx); rc != nil {
 			rc.StatusCode = item.statusCode
+			rc.DecisionStatusCode = item.decisionStatusCode
+			for _, part := range item.responseParts {
+				rc.ResponseHeaderParts = append(rc.ResponseHeaderParts, part.Clone())
+			}
 			if item.responseHeaders != nil {
 				// Minimal synthetic http.Response carrying only status and headers.
 				// Clone headers so each concurrent follower gets an independent copy.
@@ -2265,10 +2301,14 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	}
 
 	item.response = res.out
-	// Capture the leader's HTTP response metadata so followers can reuse it.
-	// The ResponseContext was populated by the HTTP client during loadByContextDirect.
+	// Capture the leader's response metadata so followers can reuse it.
+	// The data source populated the ResponseContext during loadByContextDirect.
 	if rc := httpclient.GetResponseContext(ctx); rc != nil {
 		item.statusCode = rc.StatusCode
+		item.decisionStatusCode = rc.DecisionStatusCode
+		for _, part := range rc.ResponseHeaderParts {
+			item.responseParts = append(item.responseParts, part.Clone())
+		}
 		if rc.Response != nil && rc.Response.Header != nil {
 			item.responseHeaders = rc.Response.Header.Clone()
 		}
