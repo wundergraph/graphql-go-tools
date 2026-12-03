@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.35.2](https://github.com/wundergraph/graphql-go-tools/compare/v2.35.1...v2.35.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **resolve:** refine inbound request eligibility ([#1803](https://github.com/wundergraph/graphql-go-tools/issues/1803)) ([ed00c0c](https://github.com/wundergraph/graphql-go-tools/commit/ed00c0ca2b3aa7696c5bccd5b9a90e19285671f5))
+
 ## [2.35.1](https://github.com/wundergraph/graphql-go-tools/compare/v2.35.0...v2.35.1) (2026-12-03)
 
 
