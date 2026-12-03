@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/caching"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 )
@@ -63,14 +64,52 @@ func TestResponseCacheParts(t *testing.T) {
 		require.Len(t, prepared.responseCacheItems, 1)
 		require.Equal(t, "pk", prepared.responseCacheItems[0].Key, "stored under the per-user key only")
 		require.Equal(t, 20*time.Second, prepared.responseCacheItems[0].TTL)
+		require.Equal(t, 20*time.Second, prepared.responseCacheItems[0].ClientTTL, "the private part gave clients a lifetime")
 	})
 
-	t.Run("a shared-only part gives clients no lifetime", func(t *testing.T) {
+	t.Run("each part's own outcome is kept", func(t *testing.T) {
+		loader, res := partsLoader(t, http.Header{}, "public", "max-age=60", "no-store")
+		collect(t, loader, res)
+		require.Equal(t, []ResponseCachePart{
+			{StoreDecision: caching.StoreDecisionStored, StoredTTL: 30 * time.Second},
+			{StoreDecision: caching.StoreDecisionStored, StoredTTL: time.Minute},
+			{StoreDecision: caching.StoreDecisionNoStore},
+		}, res.responseCache.Parts)
+	})
+
+	t.Run("a part varying on everything is not stored on its own", func(t *testing.T) {
+		loader, res := partsLoader(t, http.Header{}, "public", "max-age=60")
+		res.httpResponseContext.ResponseParts[1].Set("Vary", "*")
+		collect(t, loader, res)
+		require.Equal(t, caching.StoreDecisionStored, res.responseCache.Parts[0].StoreDecision)
+		require.Equal(t, caching.StoreDecisionUnusableVary, res.responseCache.Parts[1].StoreDecision)
+	})
+
+	t.Run("a response with no entity to store stores no part", func(t *testing.T) {
+		loader, res := partsLoader(t, http.Header{}, "public", "max-age=60")
+		res.out = []byte(`{"data":{"_entities":[null]}}`)
+		collect(t, loader, res)
+		require.Equal(t, caching.StoreDecisionNoEntity, res.responseCache.StoreDecision)
+		require.Equal(t, []ResponseCachePart{
+			{StoreDecision: caching.StoreDecisionNoEntity},
+			{StoreDecision: caching.StoreDecisionNoEntity},
+		}, res.responseCache.Parts)
+	})
+
+	t.Run("a private part without a per-user key is not stored on its own", func(t *testing.T) {
+		loader, res := partsLoader(t, http.Header{}, "private, max-age=30", "max-age=60")
+		prepared := &preparedFetch{res: res, responseCacheKeys: []string{"k"}}
+		require.NoError(t, loader.responseCacheCollect(prepared))
+		require.Equal(t, caching.StoreDecisionPrivateWithoutID, res.responseCache.Parts[0].StoreDecision)
+		require.Equal(t, caching.StoreDecisionStored, res.responseCache.Parts[1].StoreDecision)
+	})
+
+	t.Run("a shared-only part leaves clients the lifetime another part gave, within the entry's", func(t *testing.T) {
 		loader, res := partsLoader(t, http.Header{}, "public, s-maxage=20", "max-age=60")
 		prepared := collect(t, loader, res)
 		require.Len(t, prepared.responseCacheItems, 1)
-		require.True(t, prepared.responseCacheItems[0].SharedOnly)
-		require.Zero(t, prepared.responseCacheItems[0].ClientTTL)
+		require.False(t, prepared.responseCacheItems[0].SharedOnly)
+		require.Equal(t, 20*time.Second, prepared.responseCacheItems[0].ClientTTL)
 	})
 
 	t.Run("a silent part keeps the entry from being stored", func(t *testing.T) {
@@ -87,4 +126,74 @@ func TestResponseCacheParts(t *testing.T) {
 		require.Empty(t, prepared.responseCacheItems)
 		require.Equal(t, caching.StoreDecisionFetchFailed, res.responseCache.StoreDecision)
 	})
+}
+
+func TestResponseInfoFromParts(t *testing.T) {
+	part := http.Header{"Cache-Control": {"max-age=60"}}
+	res := &result{httpResponseContext: &httpclient.ResponseContext{
+		DecisionStatusCode: http.StatusOK,
+		ResponseParts:      []http.Header{part, {}},
+	}}
+	info := newResponseInfo(res)
+	require.Zero(t, info.StatusCode)
+	require.Equal(t, http.StatusOK, info.DecisionStatusCode)
+	require.Equal(t, []http.Header{part, {}}, info.ResponseHeaderParts)
+	info.ResponseHeaderParts[0].Set("Cache-Control", "no-store")
+	require.Equal(t, "max-age=60", part.Get("Cache-Control"), "a reader gets its own copy")
+}
+
+// partsDataSource answers as a source without HTTP answering in parts.
+type partsDataSource struct {
+	*blockingDataSource
+}
+
+func (d *partsDataSource) Load(ctx context.Context, headers http.Header, input []byte) ([]byte, error) {
+	d.waitForRelease()
+	if rc := httpclient.GetResponseContext(ctx); rc != nil {
+		rc.DecisionStatusCode = http.StatusOK
+		rc.ResponseParts = []http.Header{{"Cache-Control": {"max-age=60"}}, {"Cache-Control": {"public"}}}
+		rc.Response = &http.Response{Header: http.Header{"Cache-Control": {"max-age=60", "public"}}}
+	}
+	return d.data, nil
+}
+
+func (d *partsDataSource) LoadWithFiles(ctx context.Context, headers http.Header, input []byte, files []*httpclient.FileUpload) ([]byte, error) {
+	return d.Load(ctx, headers, input)
+}
+
+func TestResponseCachePartsSingleFlightFollower(t *testing.T) {
+	t.Parallel()
+	ds := &partsDataSource{blockingDataSource: newBlockingDataSource([]byte(`{"data":{"me":{"id":1}}}`))}
+	fetchItem := newFetchItem(&FetchInfo{DataSourceName: "accounts", OperationType: ast.OperationTypeQuery})
+	flight := NewSingleFlight(1)
+
+	load := func(ctx context.Context) (*httpclient.ResponseContext, error) {
+		loader := &Loader{ctx: NewContext(context.Background()), singleFlight: flight}
+		ctx, rc := httpclient.InjectResponseContext(ctx)
+		return rc, loader.loadByContext(ctx, ds, fetchItem, []byte(`{}`), &result{})
+	}
+
+	leaderDone := make(chan *httpclient.ResponseContext, 1)
+	go func() {
+		rc, err := load(context.Background())
+		require.NoError(t, err)
+		leaderDone <- rc
+	}()
+	<-ds.ready
+
+	joined := &joinedCtx{Context: context.Background(), joined: make(chan struct{})}
+	followerDone := make(chan *httpclient.ResponseContext, 1)
+	go func() {
+		rc, err := load(joined)
+		require.NoError(t, err)
+		followerDone <- rc
+	}()
+	<-joined.joined
+	close(ds.release)
+
+	leader, follower := <-leaderDone, <-followerDone
+	require.Equal(t, http.StatusOK, follower.DecisionStatusCode)
+	require.Equal(t, leader.ResponseParts, follower.ResponseParts)
+	follower.ResponseParts[0].Set("Cache-Control", "no-store")
+	require.Equal(t, "max-age=60", leader.ResponseParts[0].Get("Cache-Control"), "a follower gets its own copy")
 }

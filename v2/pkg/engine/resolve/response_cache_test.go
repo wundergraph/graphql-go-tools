@@ -63,7 +63,8 @@ func TestRootFetchCacheable(t *testing.T) {
 
 	t.Run("a root query fetch against a gRPC subgraph is cacheable", func(t *testing.T) {
 		fetch := queryFetch()
-		fetch.DataSourceIdentifier = grpcDataSourceIdentifier
+		// What the planner records for grpcdatasource.DataSource.
+		fetch.DataSourceIdentifier = []byte("grpcdatasource.DataSource")
 		require.True(t, rootFetchCacheable(rootItem(), fetch))
 	})
 

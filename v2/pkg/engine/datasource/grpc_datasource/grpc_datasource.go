@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/cespare/xxhash/v2"
@@ -150,7 +151,7 @@ func (d *DataSource) Load(ctx context.Context, headers http.Header, input []byte
 		ctx = metadata.AppendToOutgoingContext(ctx, pairs...)
 	}
 
-	var called []fetchResult
+	var called []*callMetadata
 	var ok bool
 	switch d.transport.(type) {
 	case *grpcTransport:
@@ -164,12 +165,13 @@ func (d *DataSource) Load(ctx context.Context, headers http.Header, input []byte
 
 // reportResponse gives the loader what an HTTP response would: request,
 // headers (per call when several), and a 200/500 for cache decisions only.
-func reportResponse(ctx context.Context, sent http.Header, called []fetchResult, ok bool) {
+func reportResponse(ctx context.Context, sent http.Header, called []*callMetadata, ok bool) {
 	rc := httpclient.GetResponseContext(ctx)
 	if rc == nil {
 		return
 	}
-	request := (&http.Request{Method: http.MethodPost, Header: sent.Clone()}).WithContext(ctx)
+	// No URL to report, but readers of a request expect one.
+	request := (&http.Request{Method: http.MethodPost, URL: &url.URL{}, Header: sent.Clone()}).WithContext(ctx)
 	if request.Header == nil {
 		request.Header = http.Header{}
 	}
@@ -180,22 +182,16 @@ func reportResponse(ctx context.Context, sent http.Header, called []fetchResult,
 	}
 	rc.DecisionStatusCode = http.StatusOK
 	parts := make([]http.Header, 0, len(called))
-	for _, r := range called {
-		if r.metadata != nil {
-			parts = append(parts, r.metadata.header)
-		}
+	for _, m := range called {
+		parts = append(parts, m.header)
 	}
 	if len(parts) > 1 {
 		rc.ResponseParts = parts
 	}
-	header := mergedHeaders(parts)
-	if header == nil {
-		header = http.Header{}
-	}
-	rc.Response = &http.Response{Header: header, Request: request}
+	rc.Response = &http.Response{Header: combinedHeaders(parts), Request: request}
 }
 
-func (d *DataSource) loadWithGRPC(ctx context.Context, input []byte) ([]byte, []fetchResult, bool, error) {
+func (d *DataSource) loadWithGRPC(ctx context.Context, input []byte) ([]byte, []*callMetadata, bool, error) {
 	builder := wireRequestBuilder
 	if d.useProtoReflect {
 		builder = messageRequestBuilder
@@ -208,15 +204,15 @@ func (d *DataSource) loadWithGRPC(ctx context.Context, input []byte) ([]byte, []
 // program stages (same as loadWithGRPC) but builds real protoref.Message values
 // instead of raw wire bytes, so transports that need proto.Marshal /
 // protojson.Marshal (e.g. the Connect client) can serialize them directly.
-func (d *DataSource) loadWithConnect(ctx context.Context, input []byte) ([]byte, []fetchResult, bool, error) {
+func (d *DataSource) loadWithConnect(ctx context.Context, input []byte) ([]byte, []*callMetadata, bool, error) {
 	return d.execute(ctx, input, messageRequestBuilder)
 }
 
 // execute walks the precompiled program stages, running each stage's fetches in
 // parallel via runFetch and merging their responses into a single result object.
 // The only thing that varies between transports is buildRequest.
-// Also returns the calls made and whether all succeeded.
-func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest requestBuilder) (data []byte, called []fetchResult, ok bool, err error) {
+// Also returns the metadata of the calls made and whether all succeeded.
+func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest requestBuilder) (data []byte, called []*callMetadata, ok bool, err error) {
 	var poolItems []*arena.PoolItem
 	defer func() {
 		d.pool.ReleaseMany(poolItems)
@@ -239,6 +235,8 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 
 	root := astjson.ObjectValue(nil)
 	callMap := make(map[int]fetchResult)
+	// Calls made, in program order, for their metadata.
+	var tagged []callTags
 
 	for _, stage := range d.program.stages {
 		results := make([]fetchResult, len(stage.fetches))
@@ -271,7 +269,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 		}
 
 		if err := errGrp.Wait(); err != nil {
-			return builder.writeErrorBytes(err), called, false, nil
+			return builder.writeErrorBytes(err), metadataOf(tagged), false, nil
 		}
 
 		// Populate callMap and merge into root serially — no concurrent map access.
@@ -281,25 +279,37 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 			if result.skipped {
 				continue
 			}
-			called = append(called, result)
 
+			var positions []int
 			switch result.kind {
 			case CallKindResolve, CallKindRequired:
-				err = builder.mergeWithPath(root, result.response, result.responsePath, result.entityIndexMap)
+				positions, err = builder.mergeWithPath(root, result.response, result.responsePath, result.entityIndexMap)
 			default:
 				root, err = builder.mergeValues(root, result)
+				if result.kind == CallKindEntity {
+					positions = result.entityIndexMap
+				}
 			}
+			tagged = append(tagged, callTags{metadata: result.metadata, positions: positions})
 			if err != nil {
-				return builder.writeErrorBytes(err), called, false, nil
+				return builder.writeErrorBytes(err), metadataOf(tagged), false, nil
 			}
 		}
 	}
 
 	resultValue := builder.toDataObject(root)
 	isEntityFetch := root.Get(entityPath) != nil
-	flat, perEntity := cacheTags(called, len(getRepresentations(astJsonVariables)), isEntityFetch)
+	flat, perEntity := cacheTags(tagged, len(getRepresentations(astJsonVariables)), isEntityFetch)
 	builder.setCacheTags(resultValue, flat, perEntity)
-	return resultValue.MarshalTo(nil), called, true, err
+	return resultValue.MarshalTo(nil), metadataOf(tagged), true, err
+}
+
+func metadataOf(calls []callTags) []*callMetadata {
+	out := make([]*callMetadata, len(calls))
+	for i, c := range calls {
+		out[i] = c.metadata
+	}
+	return out
 }
 
 // runFetch executes one fetch: build request → invoke transport → marshal response → validate entity.

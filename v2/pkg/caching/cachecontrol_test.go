@@ -346,11 +346,27 @@ func TestMostRestrictive(t *testing.T) {
 		assert.False(t, p.Public)
 	})
 
-	t.Run("a shared-only response gives clients no lifetime", func(t *testing.T) {
+	t.Run("clients get the lifetime of the responses that gave one, within the entry's", func(t *testing.T) {
 		shared := CachePolicy{Decision: StoreDecisionStored, TTL: 20 * time.Second, SharedOnly: true, Public: true}
 		p := MostRestrictive([]CachePolicy{shared, stored(time.Minute, time.Minute)})
-		assert.True(t, p.SharedOnly)
+		assert.False(t, p.SharedOnly)
 		assert.Equal(t, 20*time.Second, p.TTL)
+		assert.Equal(t, 20*time.Second, p.ClientTTL)
+	})
+
+	t.Run("only shared-only responses give clients no lifetime", func(t *testing.T) {
+		shared := CachePolicy{Decision: StoreDecisionStored, TTL: 20 * time.Second, SharedOnly: true, Public: true}
+		p := MostRestrictive([]CachePolicy{shared, shared})
+		assert.True(t, p.SharedOnly)
 		assert.Zero(t, p.ClientTTL)
+	})
+
+	t.Run("a private response with a shared-only one keeps the private one's client lifetime", func(t *testing.T) {
+		shared := CachePolicy{Decision: StoreDecisionStored, TTL: 20 * time.Second, SharedOnly: true}
+		private := CachePolicy{Decision: StoreDecisionStored, TTL: time.Minute, ClientTTL: time.Minute, Private: true}
+		p := MostRestrictive([]CachePolicy{shared, private})
+		assert.True(t, p.Private)
+		assert.False(t, p.SharedOnly)
+		assert.Equal(t, 20*time.Second, p.ClientTTL)
 	})
 }

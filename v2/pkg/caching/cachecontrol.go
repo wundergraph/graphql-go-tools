@@ -134,7 +134,8 @@ func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePol
 
 // MostRestrictive is one entry's policy from several responses, each read
 // by CachePolicyOf: not stored if any is not, for the earliest reason; else
-// the shortest lifetimes, private if any, public only if all.
+// the shortest lifetime, private if any, public only if all. Clients get the
+// shortest lifetime any response gave them, as across fetches.
 func MostRestrictive(policies []CachePolicy) CachePolicy {
 	if len(policies) == 0 {
 		return CachePolicy{Decision: StoreDecisionNoDirective}
@@ -150,14 +151,19 @@ func MostRestrictive(policies []CachePolicy) CachePolicy {
 	}
 	for _, p := range policies[1:] {
 		out.TTL = min(out.TTL, p.TTL)
-		out.ClientTTL = min(out.ClientTTL, p.ClientTTL)
 		out.Public = out.Public && p.Public
 		out.Private = out.Private || p.Private
-		out.SharedOnly = out.SharedOnly || p.SharedOnly
 	}
-	// A shared-only part gives clients no lifetime; a private one no sharing.
-	if out.SharedOnly {
-		out.ClientTTL = 0
+	// A shared-only response gives clients nothing to take the minimum of.
+	out.ClientTTL, out.SharedOnly = 0, true
+	for _, p := range policies {
+		if p.SharedOnly {
+			continue
+		}
+		if out.SharedOnly || p.ClientTTL < out.ClientTTL {
+			out.ClientTTL = p.ClientTTL
+		}
+		out.SharedOnly = false
 	}
 	if out.Private {
 		out.SharedOnly = false

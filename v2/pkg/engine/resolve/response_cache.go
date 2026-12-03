@@ -568,6 +568,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 	values, err := responseCacheValues(prepared, response)
 	if err != nil {
 		res.responseCache.StoreDecision = caching.StoreDecisionInvalidResponse
+		res.rejectResponseCacheParts(caching.StoreDecisionInvalidResponse)
 		return err
 	}
 
@@ -614,6 +615,9 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 	prepared.responseCacheCollectedAt = collectedAt
 	prepared.res.responseCacheSurrogateKeys = caching.MergeSurrogateKeys(nil, surrogateKeyLists...)
 	res.responseCache.StoreDecision = storeDecisionFor(items)
+	if res.responseCache.StoreDecision != caching.StoreDecisionStored {
+		res.rejectResponseCacheParts(res.responseCache.StoreDecision)
+	}
 	if res.responseCache.StoreDecision == caching.StoreDecisionStored {
 		res.responseCache.StoredTTL = policy.TTL
 	}
@@ -1149,6 +1153,10 @@ func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool
 			case policies[i].Private && !privateKeys:
 				outcome.StoreDecision = caching.StoreDecisionPrivateWithoutID
 			default:
+				if _, ok := responseCacheVary(header, res.sentHeaders, responseCacheWireHeaders(res)); !ok {
+					outcome.StoreDecision = caching.StoreDecisionUnusableVary
+					break
+				}
 				outcome.StoredTTL = policies[i].TTL
 			}
 			res.responseCache.Parts[i] = outcome
@@ -1156,6 +1164,14 @@ func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool
 		return caching.MostRestrictive(policies)
 	}
 	return caching.CachePolicyOf(responseCacheHeaders(res), res.sentHeaders, defaultTTL)
+}
+
+// rejectResponseCacheParts marks every part not stored, for a reason of the
+// whole response rather than one part's.
+func (r *result) rejectResponseCacheParts(decision caching.StoreDecision) {
+	for i := range r.responseCache.Parts {
+		r.responseCache.Parts[i] = ResponseCachePart{StoreDecision: decision}
+	}
 }
 
 // decisionStatusCode is the status cache decisions use: the real one, or the

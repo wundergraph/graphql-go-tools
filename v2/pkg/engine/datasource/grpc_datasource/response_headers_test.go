@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -103,6 +102,7 @@ func loadResponseContext(t *testing.T, conn *grpc.ClientConn, query string, sent
 	require.Zero(t, rc.StatusCode, "the reported status stays 0")
 	require.NotNil(t, rc.Response)
 	require.NotNil(t, rc.Response.Request)
+	require.NotNil(t, rc.Response.Request.URL, "readers of a request expect a URL")
 	return rc, string(out)
 }
 
@@ -159,6 +159,7 @@ func TestLoadReportsResponse(t *testing.T) {
 		}
 		require.ElementsMatch(t, []string{"private, max-age=30", "public, max-age=60", "public, max-age=90"}, got)
 		require.Equal(t, http.StatusOK, rc.DecisionStatusCode)
+		require.ElementsMatch(t, got, rc.Response.Header.Values("Cache-Control"), "the response header holds every call's lines")
 	})
 
 	t.Run("several RPCs where one sends no metadata report a part without headers", func(t *testing.T) {
@@ -170,94 +171,6 @@ func TestLoadReportsResponse(t *testing.T) {
 		got := []string{rc.ResponseParts[0].Get("Cache-Control"), rc.ResponseParts[1].Get("Cache-Control")}
 		require.ElementsMatch(t, []string{"max-age=30", ""}, got)
 	})
-}
-
-func TestMergeResponseHeaders(t *testing.T) {
-	h := func(kv ...string) http.Header {
-		out := http.Header{}
-		for i := 0; i < len(kv); i += 2 {
-			out.Add(kv[i], kv[i+1])
-		}
-		return out
-	}
-
-	tests := []struct {
-		name  string
-		calls []http.Header
-		want  http.Header
-	}{
-		{
-			name:  "no-store in any RPC makes the whole response no-store",
-			calls: []http.Header{h("Cache-Control", "max-age=60"), h("Cache-Control", "no-store")},
-			want:  h("Cache-Control", "no-store"),
-		},
-		{
-			name:  "unqualified no-cache in any RPC makes the whole response no-cache",
-			calls: []http.Header{h("Cache-Control", "max-age=60"), h("Cache-Control", "no-cache")},
-			want:  h("Cache-Control", "no-cache"),
-		},
-		{
-			name:  "an invalid Cache-Control in any RPC is reported as it came",
-			calls: []http.Header{h("Cache-Control", "max-age=60"), h("Cache-Control", "max-age=abc")},
-			want:  h("Cache-Control", "max-age=abc"),
-		},
-		{
-			name:  "an RPC without directives leaves the whole response without directives",
-			calls: []http.Header{h("Cache-Control", "max-age=60"), h()},
-			want:  nil,
-		},
-		{
-			name:  "public only when every RPC is public",
-			calls: []http.Header{h("Cache-Control", "public, max-age=60"), h("Cache-Control", "max-age=30")},
-			want:  h("Cache-Control", "max-age=30"),
-		},
-		{
-			name:  "public when every RPC is public",
-			calls: []http.Header{h("Cache-Control", "public, max-age=60"), h("Cache-Control", "public, max-age=30")},
-			want:  h("Cache-Control", "public, max-age=30"),
-		},
-		{
-			name:  "s-maxage is the shortest shared lifetime and max-age the shortest client lifetime",
-			calls: []http.Header{h("Cache-Control", "max-age=60, s-maxage=20"), h("Cache-Control", "max-age=30")},
-			want:  h("Cache-Control", "max-age=30, s-maxage=20"),
-		},
-		{
-			name:  "Age is subtracted from each RPC's lifetime",
-			calls: []http.Header{h("Cache-Control", "max-age=60", "Age", "50"), h("Cache-Control", "max-age=30")},
-			want:  h("Cache-Control", "max-age=10"),
-		},
-		{
-			name:  "an RPC with only a lifetimeless directive leaves the lifetime to the others",
-			calls: []http.Header{h("Cache-Control", "public"), h("Cache-Control", "max-age=30")},
-			want:  h("Cache-Control", "max-age=30"),
-		},
-		{
-			name:  "Expires counts as a lifetime",
-			calls: []http.Header{h("Expires", time.Now().Add(20*time.Second).UTC().Format(http.TimeFormat)), h("Cache-Control", "max-age=30")},
-			want:  h("Cache-Control", "max-age=19"),
-		},
-		{
-			name:  "must-revalidate in any RPC is kept",
-			calls: []http.Header{h("Cache-Control", "max-age=60, must-revalidate"), h("Cache-Control", "max-age=30")},
-			want:  h("Cache-Control", "max-age=30, must-revalidate"),
-		},
-		{
-			name:  "Vary * in any RPC makes the whole response vary on everything",
-			calls: []http.Header{h("Cache-Control", "max-age=60", "Vary", "x-a"), h("Cache-Control", "max-age=30", "Vary", "*")},
-			want:  h("Cache-Control", "max-age=30", "Vary", "*"),
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := mergeResponseHeaders(tt.calls)
-			if tt.want != nil && tt.want.Get("Expires") == "" && strings.Contains(tt.name, "Expires") {
-				// Expires is read against now; allow one second of drift.
-				require.Contains(t, []string{"max-age=19", "max-age=20"}, got.Get("Cache-Control"))
-				return
-			}
-			require.Equal(t, tt.want, got)
-		})
-	}
 }
 
 type loadedResponse struct {
@@ -327,14 +240,75 @@ func TestLoadDeclaresCacheTags(t *testing.T) {
 		require.ElementsMatch(t, []string{"user", "category", "count"}, resp.Extensions.RootTags)
 	})
 
-	t.Run("cache-tag in trailer metadata is declared, and vary in trailer metadata is ignored", func(t *testing.T) {
+	t.Run("trailer metadata is read as header metadata is, for tags and directives alike", func(t *testing.T) {
 		conn := setupMetadataGRPCServer(t,
 			map[string]metadata.MD{"QueryUsers": metadata.Pairs("cache-control", "max-age=60", "cache-tag", "header-tag")},
 			map[string]metadata.MD{"QueryUsers": metadata.Pairs("cache-tag", "trailer-tag", "vary", "x-late")},
 		)
 		resp, header := loadTagged(t, conn, `query { users { id } }`, `{}`, nil)
 		require.Equal(t, []string{"header-tag", "trailer-tag"}, resp.Extensions.RootTags)
-		require.Empty(t, header.Get("Vary"))
+		require.Equal(t, "x-late", header.Get("Vary"))
+	})
+
+	t.Run("cache-tag over the per call limit declares nothing for that call", func(t *testing.T) {
+		tags := make([]string, maxCacheTagsPerCall+1)
+		for i := range tags {
+			tags[i] = fmt.Sprintf("t%d", i)
+		}
+		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
+			"QueryUsers": metadata.Pairs("cache-tag", strings.Join(tags, ",")),
+		})
+		resp, _ := loadTagged(t, conn, `query { users { id } }`, `{}`, nil)
+		require.Nil(t, resp.Extensions)
+	})
+
+	t.Run("a field resolver below an entity's nested list tags the entity each item belongs to", func(t *testing.T) {
+		var contexts int
+		conn := setupInterceptedGRPCServer(t, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if r, ok := req.(*productv1.ResolveSubcategoryItemCountRequest); ok {
+				contexts = len(r.GetContext())
+				lists := make([][]string, contexts)
+				for i := range lists {
+					lists[i] = []string{fmt.Sprintf("sub-%d", i)}
+				}
+				encoded, err := json.Marshal(lists)
+				if err != nil {
+					return nil, err
+				}
+				if err := grpc.SetHeader(ctx, metadata.Pairs("cache-entity-tags", string(encoded))); err != nil {
+					return nil, err
+				}
+			}
+			return handler(ctx, req)
+		})
+		query := `query($representations: [_Any!]!, $maxPrice: Int!) { _entities(representations: $representations) { ...on Product { id recommendedCategory(maxPrice: $maxPrice) { id subcategories { id itemCount } } } } }`
+		body := `{"variables":{"maxPrice":1000,"representations":[{"__typename":"Product","id":"1"},{"__typename":"Product","id":"2"}]}}`
+		resp, _ := loadTagged(t, conn, query, body, plan.FederationFieldConfigurations{{TypeName: "Product", SelectionSet: "id"}})
+
+		var data struct {
+			Entities []struct {
+				RecommendedCategory *struct {
+					Subcategories []json.RawMessage `json:"subcategories"`
+				} `json:"recommendedCategory"`
+			} `json:"_entities"`
+		}
+		require.NoError(t, json.Unmarshal(resp.Data, &data))
+		// Items are answered in entity order, so each entity takes the next ones.
+		want := make([][]string, len(data.Entities))
+		next := 0
+		for i, e := range data.Entities {
+			want[i] = []string{}
+			if e.RecommendedCategory == nil {
+				continue
+			}
+			for range e.RecommendedCategory.Subcategories {
+				want[i] = append(want[i], fmt.Sprintf("sub-%d", next))
+				next++
+			}
+		}
+		require.Equal(t, contexts, next)
+		require.Greater(t, contexts, len(data.Entities), "more items than entities")
+		require.Equal(t, want, resp.Extensions.EntityTags)
 	})
 
 	t.Run("cache-entity-tags lands at each entity's _entities position across entity types", func(t *testing.T) {

@@ -413,7 +413,7 @@ func TestConnectTransport_Invoke_RecordsCacheMetadata(t *testing.T) {
 		// Connect unary sends trailers as prefixed headers.
 		w.Header().Set("Trailer-Cache-Tag", "c")
 		w.Header().Set("Trailer-Cache-Entity-Tags", `[["e:1"]]`)
-		w.Header().Set("Trailer-Vary", "x-ignored")
+		w.Header().Set("Trailer-Vary", "x-late")
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -426,7 +426,7 @@ func TestConnectTransport_Invoke_RecordsCacheMetadata(t *testing.T) {
 	ctx, m := withCallMetadata(context.Background())
 	require.NoError(t, transport.Invoke(ctx, "/productv1.ProductService/QueryCategory", inputMsg, outputMsg))
 	require.Equal(t, "max-age=60", m.header.Get("Cache-Control"))
-	require.Equal(t, []string{"x-tenant"}, m.header.Values("Vary"), "Vary comes from headers only")
+	require.Equal(t, []string{"x-tenant", "x-late"}, m.header.Values("Vary"), "trailers are read as headers are")
 	require.Empty(t, m.header.Get("Content-Type"))
 	require.Equal(t, []string{"a", "b", "c"}, m.tags, "tags come from headers and trailers")
 	require.True(t, m.entityTagsSet)
