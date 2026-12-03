@@ -12,7 +12,24 @@ import (
 // responseHeaderNames are the response metadata keys reported as headers:
 // every one cache decisions read. Others (content-type, grpc-*) are
 // transport details.
-var responseHeaderNames = []string{"Cache-Control", "Age", "Expires", "Date", "Last-Modified", "Vary"}
+var responseHeaderNames = [...]metadataName{
+	{"Cache-Control", "cache-control"},
+	{"Age", "age"},
+	{"Expires", "expires"},
+	{"Date", "date"},
+	{"Last-Modified", "last-modified"},
+	{"Vary", "vary"},
+}
+
+// metadataName is a header name and the lowercase key gRPC metadata uses.
+type metadataName struct {
+	canonical, lower string
+}
+
+var (
+	cacheTagName        = metadataName{"Cache-Tag", cacheTagKey}
+	cacheEntityTagsName = metadataName{"Cache-Entity-Tags", cacheEntityTagsKey}
+)
 
 const (
 	// cacheTagKey lists tags for everything one call returned, comma separated.
@@ -23,9 +40,11 @@ const (
 	// Per call, as the cache's per-entry limits: more is dropped, not truncated.
 	maxCacheTagsPerCall     = 10_000
 	maxCacheTagBytesPerCall = 256 * 1024
-	// maxCacheTagBytesPerFetch bounds the tags one fetch declares; beyond it
+	// maxCacheTagBytesPerFetch and maxCacheTagsPerFetch bound the tags one
+	// fetch declares, counting a call's tags once per entity; beyond either
 	// the fetch declares none. cache-entity-tags JSON is bounded per call.
 	maxCacheTagBytesPerFetch = 4 << 20
+	maxCacheTagsPerFetch     = 100_000
 )
 
 // callMetadata is what one call answered besides its message. Written by the
@@ -51,29 +70,31 @@ func callMetadataFrom(ctx context.Context) *callMetadata {
 	return m
 }
 
-// recordGRPC records gRPC header and trailer metadata.
+// recordGRPC records gRPC header and trailer metadata, whose keys are lowercase.
 func (m *callMetadata) recordGRPC(header, trailer metadata.MD) {
-	m.record(header.Get, trailer.Get)
+	m.record(func(n metadataName) []string { return header[n.lower] }, func(n metadataName) []string { return trailer[n.lower] })
 }
 
-// recordConnect records Connect response headers and trailers.
+// recordConnect records Connect response headers and trailers, whose keys are canonical.
 func (m *callMetadata) recordConnect(header, trailer http.Header) {
-	m.record(header.Values, trailer.Values)
+	m.record(func(n metadataName) []string { return header[n.canonical] }, func(n metadataName) []string { return trailer[n.canonical] })
 }
 
-func (m *callMetadata) record(header, trailer func(string) []string) {
-	m.header = make(http.Header)
-	sources := []func(string) []string{header, trailer}
+func (m *callMetadata) record(header, trailer func(metadataName) []string) {
+	if m.header == nil {
+		m.header = make(http.Header)
+	}
+	sources := [2]func(metadataName) []string{header, trailer}
 	for _, get := range sources {
 		for _, name := range responseHeaderNames {
-			for _, v := range get(name) {
-				m.header.Add(name, v)
+			if values := get(name); len(values) > 0 {
+				m.header[name.canonical] = append(m.header[name.canonical], values...)
 			}
 		}
 	}
-	m.tags = parseCacheTags(header(cacheTagKey), trailer(cacheTagKey))
+	m.tags = parseCacheTags(header(cacheTagName), trailer(cacheTagName))
 	for _, get := range sources {
-		values := get(cacheEntityTagsKey)
+		values := get(cacheEntityTagsName)
 		if len(values) == 0 {
 			continue
 		}
@@ -86,6 +107,11 @@ func (m *callMetadata) record(header, trailer func(string) []string) {
 		}
 		return
 	}
+}
+
+// declaresTags reports whether the call sent any cache tags.
+func (m *callMetadata) declaresTags() bool {
+	return m != nil && (len(m.tags) > 0 || m.entityTagsSet)
 }
 
 // parseCacheTags reads comma separated cache-tag values, nil past the per call limits.
@@ -151,15 +177,12 @@ func cacheTags(calls []callTags, entities int, isEntityFetch bool) (flat []strin
 	}
 
 	var sets []tagSet
-	total := 0
+	totalBytes, totalTags := 0, 0
 	declared := false
 	for _, c := range calls {
 		m := c.metadata
 		if len(m.tags) == 0 && !m.entityTagsSet {
 			continue
-		}
-		if sets == nil {
-			sets = make([]tagSet, entities)
 		}
 		positions := c.positions
 		if positions == nil {
@@ -168,25 +191,46 @@ func cacheTags(calls []callTags, entities int, isEntityFetch bool) (flat []strin
 				positions[i] = i
 			}
 		}
-		// Positional, as for a GraphQL subgraph: a count mismatch drops them.
-		perItem := m.entityTagsSet && len(m.entityTags) == len(positions)
 		// A resolver answers several items per entity: its cache-tag once each.
 		tagged := make([]bool, entities)
+		distinct := 0
+		for _, pos := range positions {
+			if pos >= 0 && pos < entities && !tagged[pos] {
+				tagged[pos] = true
+				distinct++
+			}
+		}
+		// Budget the call's cache-tag across its entities before copying it.
+		tagBytes := 0
+		for _, tag := range m.tags {
+			tagBytes += len(tag)
+		}
+		totalBytes += tagBytes * distinct
+		totalTags += len(m.tags) * distinct
+		if totalBytes > maxCacheTagBytesPerFetch || totalTags > maxCacheTagsPerFetch {
+			return nil, nil
+		}
+		if sets == nil {
+			sets = make([]tagSet, entities)
+		}
+		// Positional, as for a GraphQL subgraph: a count mismatch drops them.
+		perItem := m.entityTagsSet && len(m.entityTags) == len(positions)
 		for j, pos := range positions {
 			if pos < 0 || pos >= entities {
 				continue
 			}
-			before := sets[pos].bytes
-			if !tagged[pos] {
-				tagged[pos] = true
+			if tagged[pos] {
+				tagged[pos] = false
 				sets[pos].add(m.tags...)
 			}
 			if perItem {
+				before, beforeCount := sets[pos].bytes, len(sets[pos].list)
 				sets[pos].add(m.entityTags[j]...)
-			}
-			total += sets[pos].bytes - before
-			if total > maxCacheTagBytesPerFetch {
-				return nil, nil
+				totalBytes += sets[pos].bytes - before
+				totalTags += len(sets[pos].list) - beforeCount
+				if totalBytes > maxCacheTagBytesPerFetch || totalTags > maxCacheTagsPerFetch {
+					return nil, nil
+				}
 			}
 			declared = declared || len(sets[pos].list) > 0
 		}

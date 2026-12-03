@@ -119,7 +119,9 @@ type ResponseCacheInfo struct {
 	KeysRequested  int
 	KeysFound      int
 	LookupDuration time.Duration
-	// Parts is each response's own outcome, in ResponseHeaderParts order.
+	// Parts is each response's own outcome, in ResponseHeaderParts order. Nil
+	// when the fetch was rejected before its responses were judged, e.g. on
+	// failure or errors: the fetch's own outcome then holds for each.
 	Parts []ResponseCachePart
 }
 
@@ -127,6 +129,15 @@ type ResponseCacheInfo struct {
 type ResponseCachePart struct {
 	StoreDecision caching.StoreDecision
 	StoredTTL     time.Duration
+}
+
+// DecisionStatus is the status decisions read: StatusCode, or for a source
+// without HTTP its DecisionStatusCode.
+func (r *ResponseInfo) DecisionStatus() int {
+	if r.StatusCode == 0 {
+		return r.DecisionStatusCode
+	}
+	return r.StatusCode
 }
 
 func (r *ResponseInfo) GetResponseBody() string {

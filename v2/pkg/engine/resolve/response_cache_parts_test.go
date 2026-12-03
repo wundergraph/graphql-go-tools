@@ -123,6 +123,14 @@ func TestResponseCacheParts(t *testing.T) {
 		require.Equal(t, "pk", prepared.responseCacheItems[0].Key, "stored under the per-user key only")
 	})
 
+	t.Run("a part both varying on everything and private without a per-user key reports the Vary first, as a whole response does", func(t *testing.T) {
+		loader, res := partsLoader(t, http.Header{}, "private, max-age=30", "max-age=60")
+		res.httpResponseContext.ResponseHeaderParts[0].Set("Vary", "*")
+		prepared := &preparedFetch{res: res, responseCacheKeys: []string{"k"}}
+		require.NoError(t, loader.responseCacheCollect(prepared))
+		require.Equal(t, caching.StoreDecisionUnusableVary, res.responseCache.Parts[0].StoreDecision)
+	})
+
 	t.Run("a private part without a per-user key is not stored on its own", func(t *testing.T) {
 		loader, res := partsLoader(t, http.Header{}, "private, max-age=30", "max-age=60")
 		prepared := &preparedFetch{res: res, responseCacheKeys: []string{"k"}}
@@ -244,4 +252,29 @@ func TestHitLifetimesAnyPublic(t *testing.T) {
 	hitLifetimesOf([]caching.Item{{AnyPublic: true, TTL: time.Minute}}).report(res)
 	require.True(t, res.responseCache.AnyPublic)
 	require.False(t, res.responseCache.Public)
+}
+
+func TestResponseCachePolicySent(t *testing.T) {
+	wire := &http.Request{Header: http.Header{"Authorization": {"Bearer hook"}}}
+	t.Run("an HTTP response is judged by the headers the loader sent, not ones a hook added on the way out", func(t *testing.T) {
+		res := &result{sentHeaders: http.Header{}, httpResponseContext: &httpclient.ResponseContext{
+			StatusCode: http.StatusOK,
+			Response:   &http.Response{Request: wire},
+		}}
+		require.Empty(t, responseCachePolicySent(res).Get("Authorization"))
+	})
+
+	t.Run("a response from a source without HTTP is judged by the request it reports", func(t *testing.T) {
+		res := &result{sentHeaders: http.Header{}, httpResponseContext: &httpclient.ResponseContext{
+			DecisionStatusCode: http.StatusOK,
+			Response:           &http.Response{Request: wire},
+		}}
+		require.Equal(t, "Bearer hook", responseCachePolicySent(res).Get("Authorization"))
+	})
+}
+
+func TestResponseInfoDecisionStatus(t *testing.T) {
+	require.Equal(t, http.StatusNotFound, (&ResponseInfo{StatusCode: http.StatusNotFound, DecisionStatusCode: http.StatusOK}).DecisionStatus())
+	require.Equal(t, http.StatusOK, (&ResponseInfo{DecisionStatusCode: http.StatusOK}).DecisionStatus())
+	require.Zero(t, (&ResponseInfo{}).DecisionStatus())
 }

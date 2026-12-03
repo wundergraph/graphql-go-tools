@@ -1155,16 +1155,15 @@ func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool
 		for i, header := range res.httpResponseContext.ResponseHeaderParts {
 			policies[i] = caching.CachePolicyOf(header, sent, defaultTTL)
 			outcome := ResponseCachePart{StoreDecision: policies[i].Decision}
-			switch {
-			case outcome.StoreDecision != caching.StoreDecisionStored:
-			case policies[i].Private && !privateKeys:
-				outcome.StoreDecision = caching.StoreDecisionPrivateWithoutID
-			default:
+			// In the whole fetch's order: Vary, then private without an id.
+			if outcome.StoreDecision == caching.StoreDecisionStored {
 				if _, ok := responseCacheVary(header, res.sentHeaders, responseCacheWireHeaders(res)); !ok {
 					outcome.StoreDecision = caching.StoreDecisionUnusableVary
-					break
+				} else if policies[i].Private && !privateKeys {
+					outcome.StoreDecision = caching.StoreDecisionPrivateWithoutID
+				} else {
+					outcome.StoredTTL = policies[i].TTL
 				}
-				outcome.StoredTTL = policies[i].TTL
 			}
 			res.responseCache.Parts[i] = outcome
 		}

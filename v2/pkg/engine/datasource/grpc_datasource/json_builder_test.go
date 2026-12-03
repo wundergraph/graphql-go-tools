@@ -61,7 +61,7 @@ func TestJSONBuilder_MergeWithPath_NullParents(t *testing.T) {
 			resolved := astjson.MustParse(tt.resolved)
 
 			builder := newJSONBuilder(nil, nil)
-			_, err := builder.mergeWithPath(base, resolved, buildPath(tt.path), nil)
+			_, err := builder.mergeWithPath(base, resolved, buildPath(tt.path), nil, false)
 			require.NoError(t, err)
 			require.JSONEq(t, tt.expected, base.String())
 		})
@@ -79,7 +79,7 @@ func TestJSONBuilder_MergeWithPath_LengthMismatch(t *testing.T) {
 		base := astjson.MustParse(`{"parents":[{"id":"a"},{"id":"b"}]}`)
 		resolved := astjson.MustParse(`{"result":[]}`)
 
-		_, err := newJSONBuilder(nil, nil).mergeWithPath(base, resolved, buildPath("parents.value"), nil)
+		_, err := newJSONBuilder(nil, nil).mergeWithPath(base, resolved, buildPath("parents.value"), nil, false)
 		require.EqualError(t, err, "length of values doesn't match the length of the result array, expected 2, got 0")
 	})
 
@@ -89,7 +89,7 @@ func TestJSONBuilder_MergeWithPath_LengthMismatch(t *testing.T) {
 		base := astjson.MustParse(`{"parents":[{"id":"a"},{"id":"b"}]}`)
 		resolved := astjson.MustParse(`{"result":[{"value":1}]}`)
 
-		_, err := newJSONBuilder(nil, nil).mergeWithPath(base, resolved, buildPath("parents.value"), nil)
+		_, err := newJSONBuilder(nil, nil).mergeWithPath(base, resolved, buildPath("parents.value"), nil, false)
 		require.EqualError(t, err, "length of values doesn't match the length of the result array, expected 2, got 1")
 	})
 }
@@ -104,7 +104,7 @@ func TestJSONBuilder_MergeWithPath_MissingRootField(t *testing.T) {
 
 	var err error
 	require.NotPanics(t, func() {
-		_, err = newJSONBuilder(nil, nil).mergeWithPath(base, resolved, buildPath("parents.value"), nil)
+		_, err = newJSONBuilder(nil, nil).mergeWithPath(base, resolved, buildPath("parents.value"), nil, false)
 	})
 	require.EqualError(t, err, "field parents not found in object")
 }

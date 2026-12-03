@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/cespare/xxhash/v2"
@@ -174,7 +173,11 @@ func reportResponse(ctx context.Context, sent http.Header, called []*callMetadat
 		return
 	}
 	// No URL to report, but readers of a request expect one.
-	request := (&http.Request{Method: http.MethodPost, URL: &url.URL{}, Header: sentRequestHeaders(ctx, sent)}).WithContext(ctx)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "", nil)
+	if err != nil {
+		return
+	}
+	request.Header = sentRequestHeaders(ctx, sent)
 	if !ok {
 		rc.DecisionStatusCode = http.StatusInternalServerError
 		rc.Response = &http.Response{Header: http.Header{}, Request: request}
@@ -194,6 +197,7 @@ func reportResponse(ctx context.Context, sent http.Header, called []*callMetadat
 // sentRequestHeaders is what every call went out with: the outgoing metadata,
 // context metadata included. Transport interceptors' changes are not seen.
 func sentRequestHeaders(ctx context.Context, sent http.Header) http.Header {
+	// FromOutgoingContext returns a copy: its values are ours to keep.
 	md, ok := metadata.FromOutgoingContext(ctx)
 	if !ok {
 		if out := sent.Clone(); out != nil {
@@ -203,7 +207,7 @@ func sentRequestHeaders(ctx context.Context, sent http.Header) http.Header {
 	}
 	out := make(http.Header, len(md))
 	for name, values := range md {
-		out[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+		out[http.CanonicalHeaderKey(name)] = values
 	}
 	return out
 }
@@ -300,7 +304,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 			var positions []int
 			switch result.kind {
 			case CallKindResolve, CallKindRequired:
-				positions, err = builder.mergeWithPath(root, result.response, result.responsePath, result.entityIndexMap)
+				positions, err = builder.mergeWithPath(root, result.response, result.responsePath, result.entityIndexMap, result.metadata.declaresTags())
 			default:
 				root, err = builder.mergeValues(root, result)
 				if result.kind == CallKindEntity {

@@ -178,7 +178,8 @@ func TestLoadReportsResponse(t *testing.T) {
 		for i, part := range rc.ResponseHeaderParts {
 			got[i] = part.Get("Cache-Control")
 		}
-		require.ElementsMatch(t, []string{"private, max-age=30", "public, max-age=60", "public, max-age=90"}, got)
+		// Program order: the root calls in field order, then the resolver.
+		require.Equal(t, []string{"public, max-age=60", "private, max-age=30", "public, max-age=90"}, got)
 		require.Equal(t, http.StatusOK, rc.DecisionStatusCode)
 		require.ElementsMatch(t, got, rc.Response.Header.Values("Cache-Control"), "the response header holds every call's lines")
 	})
@@ -464,6 +465,18 @@ func TestCacheTags(t *testing.T) {
 		tags := []string{long + "1", long + "2"}
 		m := &callMetadata{tags: tags}
 		entities := maxCacheTagBytesPerFetch/(2*len(long)) + 1
+		flat, perEntity := cacheTags([]callTags{{metadata: m}}, entities, true)
+		require.Nil(t, flat)
+		require.Nil(t, perEntity)
+	})
+
+	t.Run("a call's short tags over the fetch's tag count across its entities declare none, before they are copied", func(t *testing.T) {
+		tags := make([]string, maxCacheTagsPerCall)
+		for i := range tags {
+			tags[i] = fmt.Sprintf("%x", i)
+		}
+		m := &callMetadata{tags: tags}
+		entities := maxCacheTagsPerFetch/len(tags) + 1
 		flat, perEntity := cacheTags([]callTags{{metadata: m}}, entities, true)
 		require.Nil(t, flat)
 		require.Nil(t, perEntity)

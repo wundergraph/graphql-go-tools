@@ -98,8 +98,8 @@ func (j *jsonBuilder) mergeEntities(left *astjson.Value, rightResult fetchResult
 
 // mergeWithPath merges a JSON value with a resolved value by its path.
 // If indexMap is set, only the items of the root array at these indexes are merged.
-// It returns the entity position of each resolved value when indexMap is set.
-func (j *jsonBuilder) mergeWithPath(base *astjson.Value, resolved *astjson.Value, path ast.Path, indexMap entityIndexMap) ([]int, error) {
+// With withPositions and indexMap set, it returns each resolved value's entity position.
+func (j *jsonBuilder) mergeWithPath(base *astjson.Value, resolved *astjson.Value, path ast.Path, indexMap entityIndexMap, withPositions bool) ([]int, error) {
 	if len(path) == 0 {
 		return nil, errors.New("path is empty")
 	}
@@ -121,7 +121,17 @@ func (j *jsonBuilder) mergeWithPath(base *astjson.Value, resolved *astjson.Value
 	switch next.Type() {
 	case astjson.TypeArray:
 		arr := next.GetArray()
-		if len(indexMap) == 0 {
+		if len(indexMap) == 0 || !withPositions {
+			if len(indexMap) > 0 {
+				indexed := make([]*astjson.Value, 0, len(indexMap))
+				for _, index := range indexMap {
+					if index < 0 || index >= len(arr) {
+						return nil, fmt.Errorf("index %d is out of bounds for array of length %d", index, len(arr))
+					}
+					indexed = append(indexed, arr[index])
+				}
+				arr = indexed
+			}
 			values, err := j.flattenList(arr, searchPath[1:])
 			if err != nil {
 				return nil, err
