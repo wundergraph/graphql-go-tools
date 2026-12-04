@@ -160,29 +160,12 @@ func (w *blockingWriter) String() string {
 	return w.buf.String()
 }
 
-// findAnyInflight iterates through all singleflight shards and returns
-// the first inflight request found. Used in tests to poll followerCount.
-func findAnyInflight(r *Resolver) *InflightRequest {
-	for i := range r.inboundRequestSingleFlight.shards {
-		var found *InflightRequest
-		r.inboundRequestSingleFlight.shards[i].m.Range(func(_, value any) bool {
-			found = value.(*InflightRequest)
-			return false
-		})
-		if found != nil {
-			return found
-		}
-	}
-	return nil
-}
-
-// waitForFollowerCount polls until the inflight request has at least count followers registered.
+// waitForFollowerCount polls until a flight has at least count followers registered.
 func waitForFollowerCount(t *testing.T, r *Resolver, count int32) {
 	t.Helper()
 	deadline := time.After(3 * time.Second)
 	for {
-		inflight := findAnyInflight(r)
-		if inflight != nil && inflight.followerCount.Load() >= count {
+		if r.inboundRequestSingleFlight.maxFollowers() >= int(count) {
 			return
 		}
 		select {
