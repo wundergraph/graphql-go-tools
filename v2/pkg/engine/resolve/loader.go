@@ -2215,6 +2215,10 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 		return l.loadByContextDirect(ctx, source, headers, input, res)
 	}
 
+	// A request whose ctx is done must not lead a flight: its followers would have to fetch again.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	item, shared := l.singleFlight.GetOrCreateItem(fetchItem, input, extraKey)
 	if res.singleFlightStats != nil {
 		res.singleFlightStats.used = true
