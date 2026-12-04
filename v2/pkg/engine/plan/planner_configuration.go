@@ -14,8 +14,9 @@ type plannerConfiguration[T any] struct {
 	dataSourceConfiguration  *dataSourceConfiguration[T]
 	objectFetchConfiguration *objectFetchConfiguration
 
-	requiredFields FederationFieldConfigurations
-	options        plannerConfigurationOptions
+	requiredFields   FederationFieldConfigurations
+	contextArguments map[int][]ContextArgumentPlan // field ref -> its @fromContext arguments
+	options          plannerConfigurationOptions
 }
 
 type plannerConfigurationOptions struct {
@@ -32,6 +33,7 @@ type PlannerConfiguration interface {
 	DeferID() int
 
 	RequiredFields() *FederationFieldConfigurations
+	AddContextArgument(fieldRef int, plan ContextArgumentPlan)
 
 	Debugger() (d DataSourceDebugger, ok bool)
 	Planner() any
@@ -40,11 +42,12 @@ type PlannerConfiguration interface {
 
 func (p *plannerConfiguration[T]) Register(visitor *Visitor) error {
 	dataSourcePlannerConfig := DataSourcePlannerConfiguration{
-		RequiredFields: p.requiredFields,
-		ParentPath:     p.parentPath,
-		PathType:       p.parentPathType,
-		IsNested:       p.IsNestedPlanner(),
-		Options:        p.options,
+		RequiredFields:   p.requiredFields,
+		ContextArguments: p.contextArguments,
+		ParentPath:       p.parentPath,
+		PathType:         p.parentPathType,
+		IsNested:         p.IsNestedPlanner(),
+		Options:          p.options,
 	}
 
 	return p.planner.Register(visitor, p.dataSourceConfiguration, dataSourcePlannerConfig)
@@ -73,6 +76,20 @@ func (p *plannerConfiguration[T]) DownstreamResponseFieldAlias(downstreamFieldRe
 
 func (p *plannerConfiguration[T]) RequiredFields() *FederationFieldConfigurations {
 	return &p.requiredFields
+}
+
+// AddContextArgument records a @fromContext argument of a field planned on this planner.
+// The same field can be added more than once, so an argument already recorded is skipped.
+func (p *plannerConfiguration[T]) AddContextArgument(fieldRef int, plan ContextArgumentPlan) {
+	if p.contextArguments == nil {
+		p.contextArguments = make(map[int][]ContextArgumentPlan)
+	}
+	for _, existing := range p.contextArguments[fieldRef] {
+		if existing.ArgumentName == plan.ArgumentName {
+			return
+		}
+	}
+	p.contextArguments[fieldRef] = append(p.contextArguments[fieldRef], plan)
 }
 
 func (p *plannerConfiguration[T]) DataSourceConfiguration() DataSource {
