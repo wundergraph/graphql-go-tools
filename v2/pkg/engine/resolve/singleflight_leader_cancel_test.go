@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
@@ -261,6 +263,60 @@ func TestInboundSingleFlight_LeaderCancelAfterLoadingShares(t *testing.T) {
 	require.EqualValues(t, 1, ds.loads.Load(), "the follower gets the leader's body")
 }
 
+// Each round, identical requests follow a leader whose client goes away during the fetch,
+// so they must join again.
+// Half of them time out at random times.
+func TestInboundSingleFlight_JoinLoopStress(t *testing.T) {
+	r := newResolver(t.Context())
+	for round := range 300 {
+		ds := newLeaderCancelDataSource(false)
+		response := nameQueryResponse(ds)
+		leaderParent, cancelLeader := context.WithCancel(t.Context())
+		leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, true), response)
+		<-ds.entered
+
+		// Small rounds leave lone followers, large rounds race.
+		waiters := 2 + rand.IntN(60)
+		var wg sync.WaitGroup
+		for i := range waiters {
+			live := i%2 == 0
+			timeout := time.Hour
+			if !live {
+				timeout = time.Duration(rand.IntN(2000)) * time.Microsecond
+			}
+			// Not t.Context(), so stuck requests stay stuck after the test fails.
+			reqCtx, cancel := context.WithTimeout(context.Background(), timeout)
+
+			wg.Go(func() {
+				defer cancel()
+				buf := &bytes.Buffer{}
+				_, err := r.ArenaResolveGraphQLResponse(newLeaderCancelRequest(reqCtx, true), response, buf)
+				switch {
+				case live:
+					assert.NoError(t, err)
+					assert.Equal(t, leaderCancelBody, buf.String())
+				case err != nil:
+					assert.ErrorIs(t, err, reqCtx.Err(), "a request may fail only with its own ctx error")
+				}
+			})
+		}
+
+		require.Eventually(t, func() bool {
+			return r.inboundRequestSingleFlight.maxFollowers() == waiters
+		}, 2*time.Second, 100*time.Microsecond, "round %d: not all requests follow the leader", round)
+		cancelLeader()
+		waitOutcome(t, leaderOut)
+
+		finished := make(chan struct{})
+		go func() { wg.Wait(); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d: requests are stuck", round)
+		}
+	}
+}
+
 // Inbound dedup is off here, so only the subgraph single flight joins the two requests.
 func TestSubgraphSingleFlight_LeaderCancel(t *testing.T) {
 	for _, tc := range []struct {
@@ -335,5 +391,59 @@ func TestSubgraphSingleFlight_CancelledFollowerDoesNotRefetch(t *testing.T) {
 		waitOutcome(t, resolveAsync(r, followerCtx, response))
 
 		require.EqualValues(t, 1, ds.loads.Load(), "a cancelled follower must not fetch again")
+	}
+}
+
+// Each round, three followers wait on the leader's fetch in the subgraph single flight.
+// One goes away while it waits, one as the leader is done, one stays.
+// Then the leader's client goes away, or its fetch times out while the leader is alive.
+func TestSubgraphSingleFlight_RefetchLoop(t *testing.T) {
+	const failedBody = `{"errors":[{"message":"Failed to fetch from Subgraph 'users' at Path 'query'."}],"data":null}`
+
+	for round := range 64 {
+		timeout := round%4 == 3
+		ds := newLeaderCancelDataSource(round%2 == 1)
+		r := newResolver(t.Context())
+		response := nameQueryResponse(ds)
+
+		leaderParent, cancelLeader := context.WithCancel(t.Context())
+		leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, false), response)
+		<-ds.entered
+
+		var waiting atomic.Int32
+		follow := func(parent context.Context, onWait func()) <-chan resolveOutcome {
+			ctx := newLeaderCancelRequest(parent, false)
+			ctx.LoaderHooks = &doneHookLoaderHooks{onDone: func() { waiting.Add(1); onWait() }}
+			return resolveAsync(r, ctx, response)
+		}
+		liveOut := follow(t.Context(), func() {})
+		earlyParent, cancelEarly := context.WithCancel(t.Context())
+		earlyOut := follow(earlyParent, func() {})
+		leaderDone := make(chan struct{})
+		lateParent, cancelLate := context.WithCancel(t.Context())
+		lateOut := follow(lateParent, func() { <-leaderDone; cancelLate() })
+		require.Eventually(t, func() bool { return waiting.Load() == 3 }, 2*time.Second, time.Millisecond)
+
+		cancelEarly()
+		require.Equal(t, failedBody, waitOutcome(t, earlyOut).body, "round %d: early", round)
+
+		if timeout {
+			close(ds.release)
+		} else {
+			cancelLeader()
+		}
+		waitOutcome(t, leaderOut)
+		close(leaderDone)
+		require.Equal(t, failedBody, waitOutcome(t, lateOut).body, "round %d: late", round)
+
+		want := leaderCancelBody
+		if timeout {
+			want = failedBody
+			require.EqualValues(t, 1, ds.loads.Load(), "round %d: a real failure is shared", round)
+		}
+		live := waitOutcome(t, liveOut)
+		require.NoError(t, live.err)
+		require.Equal(t, want, live.body, "round %d: live", round)
+		cancelLeader()
 	}
 }

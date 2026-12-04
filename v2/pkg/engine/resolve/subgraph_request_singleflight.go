@@ -112,6 +112,7 @@ func (s *SubgraphRequestSingleFlight) GetOrCreateItem(fetchItem *FetchItem, inpu
 // and to update the size estimates
 func (s *SubgraphRequestSingleFlight) Finish(item *SingleFlightItem) {
 	shard := s.shardFor(item.SFKey)
+	// Delete before close: a woken follower must not find this item again.
 	shard.items.Delete(item.SFKey)
 	close(item.loaded)
 
