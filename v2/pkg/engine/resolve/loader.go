@@ -2216,6 +2216,10 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	}
 
 	item, shared := l.singleFlight.GetOrCreateItem(fetchItem, input, extraKey)
+	if res.singleFlightStats != nil {
+		res.singleFlightStats.used = true
+		res.singleFlightStats.shared = shared
+	}
 	for shared {
 		select {
 		case <-item.loaded:
@@ -2230,10 +2234,9 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 			return err
 		}
 		item, shared = l.singleFlight.GetOrCreateItem(fetchItem, input, extraKey)
-	}
-	if res.singleFlightStats != nil {
-		res.singleFlightStats.used = true
-		res.singleFlightStats.shared = shared
+		if res.singleFlightStats != nil {
+			res.singleFlightStats.shared = shared
+		}
 	}
 
 	if shared {
