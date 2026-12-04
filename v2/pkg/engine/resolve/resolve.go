@@ -454,7 +454,8 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 				panic(p)
 			}
 			if ctx.ctx.Err() != nil {
-				// The leader's client went away, so its failure is not the followers'.
+				// The leader's ctx is done (cancel or deadline) before it published:
+				// its result is not the followers', so they join again.
 				lead.abort(errDeduplicatedLeaderCancelled)
 				return
 			}
@@ -537,7 +538,9 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	// Publish before the response buffer is released: the body lives in it.
 	// This runs after the leader has fully resolved and written its response, so all
 	// subgraph response headers have been accumulated on the leader's context.
-	// A cancel after loading does not change the body: rendering does not watch ctx.
+	// A cancel after loading does not change the body: the engine renders without ctx.
+	// A custom FieldValueRenderer gets ctx: if it renders differently on a cancel,
+	// followers get that body.
 	if lead != nil && !loadedWhileCancelled {
 		sfResult := inboundResult{body: buf.Bytes()}
 		if ctx.GetDeduplicationData != nil {
