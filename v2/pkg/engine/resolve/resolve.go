@@ -464,7 +464,12 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	}
 
 	start := time.Now()
-	<-r.maxConcurrency
+	select {
+	case <-r.maxConcurrency:
+	case <-ctx.ctx.Done():
+		// A leader's followers join again at once, not after this request got a slot.
+		return nil, ctx.ctx.Err()
+	}
 	resp.ResolveAcquireWaitTime = time.Since(start)
 	defer func() {
 		r.maxConcurrency <- struct{}{}
