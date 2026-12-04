@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"runtime"
 	"testing"
 	"time"
 
@@ -103,6 +104,43 @@ func TestInboundSingleFlight_LeaderPanicReleasesFlight(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("request after the panic is wedged on the stale flight")
 	}
+}
+
+// testGoExitHooks ends the leader's goroutine with runtime.Goexit once release is closed.
+type testGoExitHooks struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *testGoExitHooks) OnLoad(ctx context.Context, _ DataSourceInfo) context.Context {
+	close(h.entered)
+	<-h.release
+	runtime.Goexit()
+	return ctx
+}
+
+func (h *testGoExitHooks) OnFinished(context.Context, DataSourceInfo, *ResponseInfo) {}
+
+// A leader that ends with runtime.Goexit has no result and no error.
+// Its followers get errDeduplicatedLeaderNoResult.
+func TestInboundSingleFlight_LeaderGoexitReleasesFollowers(t *testing.T) {
+	r := newResolver(t.Context())
+	response := nameQueryResponse(&countingDataSource{})
+
+	hooks := &testGoExitHooks{entered: make(chan struct{}), release: make(chan struct{})}
+	leaderCtx := newLeaderCancelRequest(t.Context(), true)
+	leaderCtx.LoaderHooks = hooks
+	resolveAsync(r, leaderCtx, response) // no outcome: its goroutine ends in the hook
+	<-hooks.entered
+
+	followerOut := resolveAsync(r, newLeaderCancelRequest(t.Context(), true), response)
+	require.Eventually(t, func() bool {
+		return r.inboundRequestSingleFlight.maxFollowers() > 0
+	}, 3*time.Second, time.Millisecond)
+
+	close(hooks.release)
+	gotErr := waitOutcome(t, followerOut).err
+	require.ErrorIs(t, gotErr, errDeduplicatedLeaderNoResult)
 }
 
 // blockingFailRateLimiter fails once release is closed.

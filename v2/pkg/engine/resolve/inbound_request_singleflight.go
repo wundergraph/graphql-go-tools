@@ -46,7 +46,6 @@ const defaultRequestSingleFlightShardCount = 8
 var errDeduplicatedLeaderNoResult = errors.New("deduplicated request failed: leader request ended without a response")
 
 // errDeduplicatedLeaderCancelled tells followers that their leader's own request was cancelled.
-// Its failure is not theirs, so they join again. join never returns it.
 var errDeduplicatedLeaderCancelled = errors.New("deduplicated request: the leader request was cancelled")
 
 // NewRequestSingleFlight creates a InboundRequestSingleFlight with the provided number of shards.
@@ -103,7 +102,7 @@ type inboundFlight struct {
 // The first request gets the flight to lead.
 // A later one waits and gets the leader's result, or an error when the leader
 // failed or ctx is done.
-// When the leader's own request was canceled, the later one joins again.
+// When the leader's own request was cancelled, the later one joins again.
 // All results are nil when the request is not eligible for deduplication.
 func (r *InboundRequestSingleFlight) join(ctx *Context, response *GraphQLResponse) (lead *inboundFlight, shared *inboundResult, err error) {
 	if ctx.ExecutionOptions.DisableInboundRequestDeduplication || !response.SingleFlightAllowed() {
@@ -142,8 +141,8 @@ func (r *InboundRequestSingleFlight) join(ctx *Context, response *GraphQLRespons
 		switch {
 		case errors.Is(flight.result.err, errDeduplicatedLeaderCancelled):
 			// select picks at random when ctx is done too: do not join again then.
-			if err := ctx.ctx.Err(); err != nil {
-				return nil, nil, err
+			if ctxErr := ctx.ctx.Err(); ctxErr != nil {
+				return nil, nil, ctxErr
 			}
 			continue
 		case flight.result.err != nil:
