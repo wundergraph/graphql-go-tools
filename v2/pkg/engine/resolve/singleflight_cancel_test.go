@@ -528,6 +528,18 @@ func TestSubgraphSingleFlight_CancelledFollowerDoesNotRefetch(t *testing.T) {
 	}
 }
 
+// A request whose client went away before its subgraph fetch does not fetch.
+// So it never leads a flight that others join and then must fetch again.
+func TestSubgraphSingleFlight_CancelledRequestDoesNotLead(t *testing.T) {
+	ds := &countingDataSource{}
+	parent, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	waitOutcome(t, resolveAsync(newResolver(t.Context()), newSubgraphDedupRequest(parent), nameQueryResponse(ds)))
+
+	require.Zero(t, ds.loads.Load(), "a cancelled request must not fetch")
+}
+
 // The fetch trace of a follower in the subgraph single flight says it used the single flight,
 // and whether it still followed when its fetch ended.
 func TestSubgraphSingleFlight_FollowerTrace(t *testing.T) {
