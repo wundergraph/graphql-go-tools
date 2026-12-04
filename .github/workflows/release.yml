@@ -4,6 +4,13 @@ on:
       - main
       - master
 
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published graphql-go-tools v2 tag to sync to Cosmo
+        required: true
+        type: string
+
 permissions:
   contents: write
   pull-requests: write
@@ -12,6 +19,11 @@ name: release-please
 
 jobs:
   release:
+    if: github.event_name == 'push'
+    outputs:
+      created: ${{ steps.release.outputs['v2--release_created'] }}
+      tag: ${{ steps.release.outputs['v2--tag_name'] }}
+      sha: ${{ steps.release.outputs['v2--sha'] }}
     runs-on: ubuntu-latest
     steps:
       - name: Authenticate
@@ -27,8 +39,60 @@ jobs:
           permission-pull-requests: write
           permission-workflows: write
 
-      - uses: googleapis/release-please-action@v4
+      - id: release
+        uses: googleapis/release-please-action@v4
         with:
           token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: release-please-manifest.json
+
+  bump-cosmo:
+    needs: release
+    if: >-
+      ${{ !cancelled() && (needs.release.outputs.created == 'true' ||
+          github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: cosmo-graphql-go-tools-bump
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Authenticate to Cosmo
+        id: cosmo-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: wundergraph
+          repositories: cosmo
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@v4
+        with:
+          repository: wundergraph/cosmo
+          token: ${{ steps.cosmo-token.outputs.token }}
+          path: cosmo
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cosmo/router/go.mod
+          cache-dependency-path: |
+            cosmo/router/go.sum
+            cosmo/router-tests/go.sum
+
+      - name: Sync Cosmo bump PR
+        env:
+          GOWORK: "off"
+          GH_TOKEN: ${{ github.token }}
+          COSMO_TOKEN: ${{ steps.cosmo-token.outputs.token }}
+          RELEASE_TAG: ${{ inputs.tag || needs.release.outputs.tag }}
+          RELEASE_SHA: ${{ needs.release.outputs.sha }}
+        run: python3 .github/scripts/bump_cosmo.py
