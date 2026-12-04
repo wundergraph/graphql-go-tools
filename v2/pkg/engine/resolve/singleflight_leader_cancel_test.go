@@ -467,6 +467,55 @@ func TestSubgraphSingleFlight_CancelledFollowerDoesNotRefetch(t *testing.T) {
 	}
 }
 
+// The fetch trace of a follower in the subgraph single flight says it used the single flight,
+// and whether it still followed when its fetch ended.
+func TestSubgraphSingleFlight_FollowerTrace(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancelLeader bool // else the follower's own client goes away
+		want         string
+	}{
+		{
+			name: "the follower's client goes away while it waits",
+			want: `"single_flight_used":true,"single_flight_shared_response":true`,
+		},
+		{
+			name:         "the follower fetches again when the leader's client goes away",
+			cancelLeader: true,
+			want:         `"single_flight_used":true,"single_flight_shared_response":false`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := newLeaderCancelDataSource(false)
+			r := newResolver(t.Context())
+			response := nameQueryResponse(ds)
+
+			leaderParent, cancelLeader := context.WithCancel(t.Context())
+			defer cancelLeader()
+			leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, false), response)
+			<-ds.entered
+
+			followerParent, cancelFollower := context.WithCancel(t.Context())
+			defer cancelFollower()
+			followerCtx := newLeaderCancelRequest(followerParent, false)
+			followerCtx.TracingOptions.DisableAll()
+			followerCtx.TracingOptions.Enable = true
+			followerCtx.TracingOptions.IncludeTraceOutputInResponseExtensions = true
+			// One client goes away when the follower starts to wait.
+			end := cancelFollower
+			if tc.cancelLeader {
+				end = cancelLeader
+			}
+			followerCtx.LoaderHooks = &doneHookLoaderHooks{onDone: end}
+			got := waitOutcome(t, resolveAsync(r, followerCtx, response))
+			cancelLeader()
+			waitOutcome(t, leaderOut)
+
+			require.Contains(t, got.body, tc.want)
+		})
+	}
+}
+
 // Two followers wait on the leader's fetch in the subgraph single flight,
 // and the leader's client goes away.
 // One fetches again and leads, the other must wait on that new fetch.
