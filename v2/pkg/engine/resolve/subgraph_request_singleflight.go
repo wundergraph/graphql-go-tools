@@ -40,6 +40,7 @@ type SingleFlightItem struct {
 	// err is non nil if the leader produced an error while doing the work
 	err error
 	// leaderCancelled is true when the leader's own request was cancelled during the fetch.
+	// A deadline does not count: a timeout is shared.
 	// Then response and err are not the followers', and they fetch again.
 	leaderCancelled bool
 	// sizeHint keeps track of the last 50 responses per fetchKey to give an estimate on the size

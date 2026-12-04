@@ -128,12 +128,12 @@ func TestInboundSingleFlight_LeaderGoexitReleasesFollowers(t *testing.T) {
 	response := nameQueryResponse(&countingDataSource{})
 
 	hooks := &testGoExitHooks{entered: make(chan struct{}), release: make(chan struct{})}
-	leaderCtx := newLeaderCancelRequest(t.Context(), true)
+	leaderCtx := newDedupRequest(t.Context())
 	leaderCtx.LoaderHooks = hooks
 	resolveAsync(r, leaderCtx, response) // no outcome: its goroutine ends in the hook
 	<-hooks.entered
 
-	followerOut := resolveAsync(r, newLeaderCancelRequest(t.Context(), true), response)
+	followerOut := resolveAsync(r, newDedupRequest(t.Context()), response)
 	require.Eventually(t, func() bool {
 		return r.inboundRequestSingleFlight.maxFollowers() > 0
 	}, 3*time.Second, time.Millisecond)
