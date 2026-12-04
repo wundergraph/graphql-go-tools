@@ -3,7 +3,9 @@ package resolve
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -103,41 +105,54 @@ func TestInboundSingleFlight_LeaderPanicReleasesFlight(t *testing.T) {
 	}
 }
 
-// blockingFailAuthorizer fails once release is closed.
-type blockingFailAuthorizer struct {
+// blockingFailRateLimiter fails once release is closed.
+type blockingFailRateLimiter struct {
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (a *blockingFailAuthorizer) AuthorizeFields(*Context, []GraphCoordinate) ([]AuthorizationDecision, error) {
-	close(a.entered)
-	<-a.release
-	return nil, errors.New("authorizer failed")
+func (l *blockingFailRateLimiter) RateLimitPreFetch(*Context, *FetchInfo, json.RawMessage) (*RateLimitDeny, error) {
+	close(l.entered)
+	<-l.release
+	return nil, errors.New("rate limiter failed")
+}
+
+func (l *blockingFailRateLimiter) RenderResponseExtension(*Context, io.Writer) error {
+	return nil
 }
 
 func TestInboundSingleFlight_LeaderErrorReleasesFollowers(t *testing.T) {
 	// This test guards the deferred lead.abort(err) in ArenaResolveGraphQLResponse.
+	// The leader fails in the rate limiter.
+	ctrl := gomock.NewController(t)
+	ds := NewMockDataSource(ctrl)
+	ds.EXPECT().Load(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return([]byte(`{"data":{"name":"Jens"}}`), nil).AnyTimes()
+
 	response := &GraphQLResponse{
-		Info: &GraphQLResponseInfo{
-			OperationType: ast.OperationTypeQuery,
-			AuthorizationCoordinates: []AuthorizationCoordinate{
-				{DataSourceID: "users", Coordinate: GraphCoordinate{TypeName: "Query", FieldName: "name"}},
+		Info: &GraphQLResponseInfo{OperationType: ast.OperationTypeQuery},
+		Fetches: SingleWithPath(&SingleFetch{
+			FetchConfiguration: FetchConfiguration{
+				DataSource:     ds,
+				PostProcessing: PostProcessingConfiguration{SelectResponseDataPath: []string{"data"}},
 			},
-		},
+			Info: &FetchInfo{DataSourceID: "users", DataSourceName: "users"},
+		}, "query"),
 		Data: &Object{Fields: []*Field{{Name: []byte("name"), Value: &String{Path: []string{"name"}}}}},
 	}
 
 	r := newResolver(t.Context())
-	auth := &blockingFailAuthorizer{entered: make(chan struct{}), release: make(chan struct{})}
+	limiter := &blockingFailRateLimiter{entered: make(chan struct{}), release: make(chan struct{})}
 	leaderErr := make(chan error, 1)
 	go func() {
 		ctx := NewContext(t.Context())
 		ctx.Request.ID = 43
-		ctx.SetPreFetchFieldAuthorizer(auth)
+		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
+		ctx.SetRateLimiter(limiter)
 		_, err := r.ArenaResolveGraphQLResponse(ctx, response, &bytes.Buffer{})
 		leaderErr <- err
 	}()
-	<-auth.entered
+	<-limiter.entered
 
 	followerErr := make(chan error, 1)
 	go func() {
@@ -150,11 +165,11 @@ func TestInboundSingleFlight_LeaderErrorReleasesFollowers(t *testing.T) {
 		return r.inboundRequestSingleFlight.maxFollowers() > 0
 	}, 3*time.Second, 5*time.Millisecond)
 
-	close(auth.release)
-	require.EqualError(t, <-leaderErr, "authorizer failed")
+	close(limiter.release)
+	require.EqualError(t, <-leaderErr, "rate limiter failed")
 	select {
 	case err := <-followerErr:
-		require.EqualError(t, err, "authorizer failed")
+		require.EqualError(t, err, "rate limiter failed")
 	case <-time.After(3 * time.Second):
 		t.Fatal("follower still waiting on the failed leader")
 	}

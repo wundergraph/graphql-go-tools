@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
@@ -29,6 +30,20 @@ func (r *InboundRequestSingleFlight) maxFollowers() int {
 		shard.mu.Unlock()
 	}
 	return most
+}
+
+func TestInboundSingleFlight_PlanEligibility(t *testing.T) {
+	response := &GraphQLResponse{Info: &GraphQLResponseInfo{
+		OperationType: ast.OperationTypeQuery,
+		AuthorizationCoordinates: []AuthorizationCoordinate{
+			{Coordinate: GraphCoordinate{TypeName: "Query", FieldName: "name"}},
+		},
+	}}
+	sf := NewRequestSingleFlight(1)
+	lead, shared, err := sf.join(NewContext(t.Context()), response)
+	require.NoError(t, err)
+	assert.Nil(t, lead, "expected the request to run independently")
+	assert.Nil(t, shared, "expected the request to run independently")
 }
 
 // TestInboundSingleFlight_ConcurrentFollowerTimeout exercises the scenario where
