@@ -279,6 +279,21 @@ func TestInboundSingleFlight_LeaderCancelInRateLimiter(t *testing.T) {
 	require.EqualValues(t, 1, ds.loads.Load(), "the follower runs the operation itself")
 }
 
+// A leader whose client goes away while it waits for a resolver slot stops waiting.
+// Then its followers join again at once, not after it got a slot.
+func TestInboundSingleFlight_LeaderCancelWhileWaitingForSlot(t *testing.T) {
+	r := New(t.Context(), ResolverOptions{MaxConcurrency: 1})
+	// The test holds the only slot.
+	<-r.maxConcurrency
+
+	parent, cancel := context.WithCancel(t.Context())
+	out := resolveAsync(r, newDedupRequest(parent), nameQueryResponse(&countingDataSource{}))
+	cancel()
+
+	require.ErrorIs(t, waitOutcome(t, out).err, context.Canceled)
+	require.Zero(t, len(r.maxConcurrency), "a request without a slot must not give one back")
+}
+
 // Two followers wait on a leader whose client goes away.
 // They join again: one leads, the other follows it, so the operation runs once more.
 // Subgraph dedup is off, so only inbound dedup joins them.
