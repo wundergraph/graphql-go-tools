@@ -19,48 +19,51 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 )
 
-// ROUTER-1010: when the leader's client goes away, requests that waited on it
-// must not get its failure. They run the work again instead.
+// When the leader's client goes away, requests that waited on it must not get its failure.
+// They run the work again instead.
 
-const leaderCancelBody = `{"data":{"name":"Jens"}}`
+const successBody = `{"data":{"name":"Jens"}}`
 
 // leaderCancelDataSource blocks its first load until the caller's ctx is done.
-// It reports the cancel like an HTTP subgraph (an error),
-// or with grpcStyle like the gRPC data source (an error body and no error).
-// Closing release ends the first load with a timeout instead,
-// like a per-subgraph client timeout while the request is alive.
-// Later loads return the body at once.
-// When holdSecond is not nil, the second load waits until it is closed.
+// Later loads return successBody at once.
 type leaderCancelDataSource struct {
-	grpcStyle  bool
-	entered    chan struct{}
-	release    chan struct{}
+	// grpcStyle reports the cancel like the gRPC data source: an error body and no error.
+	// Without it, the cancel is an error, like from an HTTP subgraph.
+	grpcStyle bool
+	// entered is closed when the first load starts.
+	entered chan struct{}
+	// Closing timeout ends the first load with a timeout,
+	// like a per-subgraph client timeout while the request is alive.
+	timeout chan struct{}
+	// When holdSecond is not nil, the second load waits until it is closed.
 	holdSecond chan struct{}
-	loads      atomic.Int32
+	// loads counts the Load calls.
+	loads atomic.Int32
 }
 
 func newLeaderCancelDataSource(grpcStyle bool) *leaderCancelDataSource {
-	return &leaderCancelDataSource{grpcStyle: grpcStyle, entered: make(chan struct{}), release: make(chan struct{})}
+	return &leaderCancelDataSource{grpcStyle: grpcStyle, entered: make(chan struct{}), timeout: make(chan struct{})}
 }
 
 func (d *leaderCancelDataSource) Load(ctx context.Context, _ http.Header, _ []byte) ([]byte, error) {
-	n := d.loads.Add(1)
-	if n == 2 && d.holdSecond != nil {
-		<-d.holdSecond
+	switch d.loads.Add(1) {
+	case 1: // the leader's load
+		close(d.entered)
+		select {
+		case <-ctx.Done():
+		case <-d.timeout:
+			return nil, context.DeadlineExceeded
+		}
+		if d.grpcStyle {
+			return []byte(`{"errors":[{"message":"rpc error: code = Canceled desc = context canceled"}]}`), nil
+		}
+		return nil, ctx.Err()
+	case 2:
+		if d.holdSecond != nil {
+			<-d.holdSecond
+		}
 	}
-	if n > 1 {
-		return []byte(leaderCancelBody), nil
-	}
-	close(d.entered)
-	select {
-	case <-ctx.Done():
-	case <-d.release:
-		return nil, context.DeadlineExceeded
-	}
-	if d.grpcStyle {
-		return []byte(`{"errors":[{"message":"rpc error: code = Canceled desc = context canceled"}]}`), nil
-	}
-	return nil, ctx.Err()
+	return []byte(successBody), nil
 }
 
 func (d *leaderCancelDataSource) LoadWithFiles(ctx context.Context, h http.Header, in []byte, _ []*httpclient.FileUpload) ([]byte, error) {
@@ -83,76 +86,96 @@ func (l *cancelledRateLimiter) RenderResponseExtension(*Context, io.Writer) erro
 	return nil
 }
 
-// doneHookCtx runs onDone once, on its first Done call.
-type doneHookCtx struct {
+// expiringCtx ends with context.DeadlineExceeded when done is closed,
+// like a ctx whose deadline passes.
+type expiringCtx struct {
+	context.Context
+
+	done chan struct{}
+}
+
+func (c *expiringCtx) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *expiringCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// A follower in join or loadByContext calls ctx.Done when it starts to wait.
+// The ctx wrappers below hook that call, so a test knows when a follower waits.
+
+// firstWaitCtx runs onWait once, on its first Done call.
+type firstWaitCtx struct {
 	context.Context
 
 	once   sync.Once
-	onDone func()
+	onWait func()
 }
 
-func (c *doneHookCtx) Done() <-chan struct{} {
-	c.once.Do(c.onDone)
+func (c *firstWaitCtx) Done() <-chan struct{} {
+	c.once.Do(c.onWait)
 	return c.Context.Done()
 }
 
-// doneHookLoaderHooks gives each fetch a doneHookCtx.
-// In loadByContext, the first Done call is a follower's wait in the subgraph single flight.
-type doneHookLoaderHooks struct {
-	onDone func()
+// firstWaitHooks gives each fetch a firstWaitCtx.
+type firstWaitHooks struct {
+	onWait func()
 }
 
-func (h *doneHookLoaderHooks) OnLoad(ctx context.Context, _ DataSourceInfo) context.Context {
-	return &doneHookCtx{Context: ctx, onDone: h.onDone}
+func (h *firstWaitHooks) OnLoad(ctx context.Context, _ DataSourceInfo) context.Context {
+	return &firstWaitCtx{Context: ctx, onWait: h.onWait}
 }
 
-func (h *doneHookLoaderHooks) OnFinished(context.Context, DataSourceInfo, *ResponseInfo) {}
+func (h *firstWaitHooks) OnFinished(context.Context, DataSourceInfo, *ResponseInfo) {}
 
-// doneCountCtx counts its Done calls.
-type doneCountCtx struct {
+// waitCountCtx counts its Done calls.
+type waitCountCtx struct {
 	context.Context
 
 	calls *atomic.Int32
 }
 
-func (c doneCountCtx) Done() <-chan struct{} {
+func (c waitCountCtx) Done() <-chan struct{} {
 	c.calls.Add(1)
 	return c.Context.Done()
 }
 
-// waitCountLoaderHooks counts the waits of all requests that share it.
-// In loadByContext, each Done call is one wait of a follower in the subgraph single flight.
+// waitCountLoaderHooks gives each fetch a waitCountCtx that counts into waits,
+// so waits counts the follower waits of all requests that share it.
 type waitCountLoaderHooks struct {
 	waits atomic.Int32
 }
 
 func (h *waitCountLoaderHooks) OnLoad(ctx context.Context, _ DataSourceInfo) context.Context {
-	return doneCountCtx{Context: ctx, calls: &h.waits}
+	return waitCountCtx{Context: ctx, calls: &h.waits}
 }
 
 func (h *waitCountLoaderHooks) OnFinished(context.Context, DataSourceInfo, *ResponseInfo) {}
 
-func nameQueryResponse(ds DataSource) *GraphQLResponse {
-	return &GraphQLResponse{
-		Info: &GraphQLResponseInfo{OperationType: ast.OperationTypeQuery},
-		Fetches: SingleWithPath(&SingleFetch{
-			FetchConfiguration: FetchConfiguration{
-				DataSource: ds,
-				PostProcessing: PostProcessingConfiguration{
-					SelectResponseDataPath:   []string{"data"},
-					SelectResponseErrorsPath: []string{"errors"},
-				},
-			},
-			Info: &FetchInfo{DataSourceID: "users", DataSourceName: "users", OperationType: ast.OperationTypeQuery},
-		}, "query"),
-		Data: &Object{Fields: []*Field{{Name: []byte("name"), Value: &String{Path: []string{"name"}}}}},
-	}
-}
-
-func newLeaderCancelRequest(parent context.Context, inboundDedup bool) *Context {
+// newDedupRequest makes a request with inbound and subgraph dedup on.
+func newDedupRequest(parent context.Context) *Context {
 	ctx := NewContext(parent)
 	ctx.Request.ID = 1010
-	ctx.ExecutionOptions.DisableInboundRequestDeduplication = !inboundDedup
+	return ctx
+}
+
+// newInboundDedupRequest makes a request with only inbound dedup on.
+func newInboundDedupRequest(parent context.Context) *Context {
+	ctx := newDedupRequest(parent)
+	ctx.ExecutionOptions.DisableSubgraphRequestDeduplication = true
+	return ctx
+}
+
+// newSubgraphDedupRequest makes a request with only subgraph dedup on.
+func newSubgraphDedupRequest(parent context.Context) *Context {
+	ctx := newDedupRequest(parent)
+	ctx.ExecutionOptions.DisableInboundRequestDeduplication = true
 	return ctx
 }
 
@@ -182,20 +205,37 @@ func waitOutcome(t *testing.T, out <-chan resolveOutcome) resolveOutcome {
 	}
 }
 
+func nameQueryResponse(ds DataSource) *GraphQLResponse {
+	return &GraphQLResponse{
+		Info: &GraphQLResponseInfo{OperationType: ast.OperationTypeQuery},
+		Fetches: SingleWithPath(&SingleFetch{
+			FetchConfiguration: FetchConfiguration{
+				DataSource: ds,
+				PostProcessing: PostProcessingConfiguration{
+					SelectResponseDataPath:   []string{"data"},
+					SelectResponseErrorsPath: []string{"errors"},
+				},
+			},
+			Info: &FetchInfo{DataSourceID: "users", DataSourceName: "users", OperationType: ast.OperationTypeQuery},
+		}, "query"),
+		Data: &Object{Fields: []*Field{{Name: []byte("name"), Value: &String{Path: []string{"name"}}}}},
+	}
+}
+
 // cancelInboundLeader starts a leader and waits until it blocks in entered.
 // Then it adds one follower, cancels the leader and returns the follower's outcome.
 func cancelInboundLeader(t *testing.T, r *Resolver, response *GraphQLResponse, entered <-chan struct{}, setupLeader func(*Context)) resolveOutcome {
 	t.Helper()
 	leaderParent, cancelLeader := context.WithCancel(t.Context())
 	defer cancelLeader()
-	leaderCtx := newLeaderCancelRequest(leaderParent, true)
+	leaderCtx := newDedupRequest(leaderParent)
 	if setupLeader != nil {
 		setupLeader(leaderCtx)
 	}
 	leaderOut := resolveAsync(r, leaderCtx, response)
 	<-entered
 
-	followerOut := resolveAsync(r, newLeaderCancelRequest(t.Context(), true), response)
+	followerOut := resolveAsync(r, newDedupRequest(t.Context()), response)
 	require.Eventually(t, func() bool {
 		return r.inboundRequestSingleFlight.maxFollowers() > 0
 	}, 3*time.Second, time.Millisecond)
@@ -218,12 +258,14 @@ func TestInboundSingleFlight_LeaderCancelDuringFetch(t *testing.T) {
 			got := cancelInboundLeader(t, newResolver(t.Context()), nameQueryResponse(ds), ds.entered, nil)
 
 			require.NoError(t, got.err)
-			require.Equal(t, leaderCancelBody, got.body)
+			require.Equal(t, successBody, got.body)
 			require.EqualValues(t, 2, ds.loads.Load(), "the follower runs the operation itself")
 		})
 	}
 }
 
+// The leader's client goes away while the leader waits in the rate limiter, before it loads.
+// The follower runs the operation itself, so the subgraph is loaded only once.
 func TestInboundSingleFlight_LeaderCancelInRateLimiter(t *testing.T) {
 	ds := &countingDataSource{}
 	limiter := &cancelledRateLimiter{entered: make(chan struct{})}
@@ -233,7 +275,7 @@ func TestInboundSingleFlight_LeaderCancelInRateLimiter(t *testing.T) {
 	})
 
 	require.NoError(t, got.err)
-	require.Equal(t, leaderCancelBody, got.body)
+	require.Equal(t, successBody, got.body)
 	require.EqualValues(t, 1, ds.loads.Load(), "the follower runs the operation itself")
 }
 
@@ -245,20 +287,15 @@ func TestInboundSingleFlight_RejoinersFollowNewLeader(t *testing.T) {
 	ds.holdSecond = make(chan struct{})
 	r := newResolver(t.Context())
 	response := nameQueryResponse(ds)
-	newRequest := func(parent context.Context) *Context {
-		ctx := newLeaderCancelRequest(parent, true)
-		ctx.ExecutionOptions.DisableSubgraphRequestDeduplication = true
-		return ctx
-	}
 
 	leaderParent, cancelLeader := context.WithCancel(t.Context())
 	defer cancelLeader()
-	leaderOut := resolveAsync(r, newRequest(leaderParent), response)
+	leaderOut := resolveAsync(r, newInboundDedupRequest(leaderParent), response)
 	<-ds.entered
 
 	followers := []<-chan resolveOutcome{
-		resolveAsync(r, newRequest(t.Context()), response),
-		resolveAsync(r, newRequest(t.Context()), response),
+		resolveAsync(r, newInboundDedupRequest(t.Context()), response),
+		resolveAsync(r, newInboundDedupRequest(t.Context()), response),
 	}
 	require.Eventually(t, func() bool {
 		return r.inboundRequestSingleFlight.maxFollowers() == 2
@@ -275,7 +312,7 @@ func TestInboundSingleFlight_RejoinersFollowNewLeader(t *testing.T) {
 	for _, out := range followers {
 		got := waitOutcome(t, out)
 		require.NoError(t, got.err)
-		require.Equal(t, leaderCancelBody, got.body)
+		require.Equal(t, successBody, got.body)
 	}
 	require.EqualValues(t, 2, ds.loads.Load(), "the operation runs once more")
 }
@@ -286,17 +323,17 @@ func TestInboundSingleFlight_CancelledFollowerDoesNotRejoin(t *testing.T) {
 	response := &GraphQLResponse{Info: &GraphQLResponseInfo{OperationType: ast.OperationTypeQuery}}
 	for range 64 {
 		sf := NewRequestSingleFlight(1)
-		lead, _, err := sf.join(newLeaderCancelRequest(t.Context(), true), response)
+		lead, _, err := sf.join(newDedupRequest(t.Context()), response)
 		require.NoError(t, err)
 		require.NotNil(t, lead)
 
 		followerParent, cancelFollower := context.WithCancel(t.Context())
 		// join calls Done first in its wait, after the follower is counted.
-		follower := &doneHookCtx{Context: followerParent, onDone: func() {
+		follower := &firstWaitCtx{Context: followerParent, onWait: func() {
 			cancelFollower()
 			lead.abort(errDeduplicatedLeaderCancelled)
 		}}
-		gotLead, shared, err := sf.join(newLeaderCancelRequest(follower, true), response)
+		gotLead, shared, err := sf.join(newDedupRequest(follower), response)
 
 		require.ErrorIs(t, err, context.Canceled)
 		require.Nil(t, gotLead, "a cancelled follower must not lead a new flight")
@@ -316,12 +353,12 @@ func TestInboundSingleFlight_LeaderCancelAfterLoadingShares(t *testing.T) {
 	writer := newBlockingWriter()
 	leaderErr := make(chan error, 1)
 	go func() {
-		_, err := r.ArenaResolveGraphQLResponse(newLeaderCancelRequest(leaderParent, true), response, writer)
+		_, err := r.ArenaResolveGraphQLResponse(newDedupRequest(leaderParent), response, writer)
 		leaderErr <- err
 	}()
 	<-writer.Ready()
 
-	followerOut := resolveAsync(r, newLeaderCancelRequest(t.Context(), true), response)
+	followerOut := resolveAsync(r, newDedupRequest(t.Context()), response)
 	require.Eventually(t, func() bool {
 		return r.inboundRequestSingleFlight.maxFollowers() > 0
 	}, 3*time.Second, time.Millisecond)
@@ -332,7 +369,7 @@ func TestInboundSingleFlight_LeaderCancelAfterLoadingShares(t *testing.T) {
 	got := waitOutcome(t, followerOut)
 
 	require.NoError(t, got.err)
-	require.Equal(t, leaderCancelBody, got.body)
+	require.Equal(t, successBody, got.body)
 	require.EqualValues(t, 1, ds.loads.Load(), "the follower gets the leader's body")
 }
 
@@ -345,7 +382,7 @@ func TestInboundSingleFlight_JoinLoopStress(t *testing.T) {
 		ds := newLeaderCancelDataSource(false)
 		response := nameQueryResponse(ds)
 		leaderParent, cancelLeader := context.WithCancel(t.Context())
-		leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, true), response)
+		leaderOut := resolveAsync(r, newDedupRequest(leaderParent), response)
 		<-ds.entered
 
 		// Small rounds leave lone followers, large rounds race.
@@ -363,11 +400,11 @@ func TestInboundSingleFlight_JoinLoopStress(t *testing.T) {
 			wg.Go(func() {
 				defer cancel()
 				buf := &bytes.Buffer{}
-				_, err := r.ArenaResolveGraphQLResponse(newLeaderCancelRequest(reqCtx, true), response, buf)
+				_, err := r.ArenaResolveGraphQLResponse(newDedupRequest(reqCtx), response, buf)
 				switch {
 				case live:
 					assert.NoError(t, err)
-					assert.Equal(t, leaderCancelBody, buf.String())
+					assert.Equal(t, successBody, buf.String())
 				case err != nil:
 					assert.ErrorIs(t, err, reqCtx.Err(), "a request may fail only with its own ctx error")
 				}
@@ -390,6 +427,8 @@ func TestInboundSingleFlight_JoinLoopStress(t *testing.T) {
 	}
 }
 
+// When the leader's client goes away, the follower fetches again.
+// When the fetch times out while the leader is alive, the follower shares the failure.
 // Inbound dedup is off here, so only the subgraph single flight joins the two requests.
 func TestSubgraphSingleFlight_LeaderCancel(t *testing.T) {
 	for _, tc := range []struct {
@@ -399,8 +438,8 @@ func TestSubgraphSingleFlight_LeaderCancel(t *testing.T) {
 		wantBody  string
 		wantLoads int32
 	}{
-		{name: "fetch returns an error", wantBody: leaderCancelBody, wantLoads: 2},
-		{name: "fetch returns an error body", grpcStyle: true, wantBody: leaderCancelBody, wantLoads: 2},
+		{name: "fetch returns an error", wantBody: successBody, wantLoads: 2},
+		{name: "fetch returns an error body", grpcStyle: true, wantBody: successBody, wantLoads: 2},
 		{
 			// A real failure is still shared, even one that looks like a leader's own deadline.
 			name:      "fetch times out while the leader is alive",
@@ -416,17 +455,17 @@ func TestSubgraphSingleFlight_LeaderCancel(t *testing.T) {
 
 			leaderParent, cancelLeader := context.WithCancel(t.Context())
 			defer cancelLeader()
-			leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, false), response)
+			leaderOut := resolveAsync(r, newSubgraphDedupRequest(leaderParent), response)
 			<-ds.entered
 
 			waiting := make(chan struct{})
-			followerCtx := newLeaderCancelRequest(t.Context(), false)
-			followerCtx.LoaderHooks = &doneHookLoaderHooks{onDone: func() { close(waiting) }}
+			followerCtx := newSubgraphDedupRequest(t.Context())
+			followerCtx.LoaderHooks = &firstWaitHooks{onWait: func() { close(waiting) }}
 			followerOut := resolveAsync(r, followerCtx, response)
 			<-waiting
 
 			if tc.timeout {
-				close(ds.release)
+				close(ds.timeout)
 			} else {
 				cancelLeader()
 			}
@@ -440,6 +479,28 @@ func TestSubgraphSingleFlight_LeaderCancel(t *testing.T) {
 	}
 }
 
+// When the leader's ctx deadline passes during the fetch, the follower shares the timeout.
+// It would hit the same deadline, like all subscribers of one event with the subscription fetch timeout.
+func TestSubgraphSingleFlight_LeaderDeadlineIsShared(t *testing.T) {
+	ds := newLeaderCancelDataSource(false)
+	r := newResolver(t.Context())
+	response := nameQueryResponse(ds)
+
+	leaderCtx := &expiringCtx{Context: t.Context(), done: make(chan struct{})}
+	leaderOut := resolveAsync(r, newSubgraphDedupRequest(leaderCtx), response)
+	<-ds.entered
+
+	followerCtx := newSubgraphDedupRequest(t.Context())
+	// The leader's deadline passes when the follower starts to wait.
+	followerCtx.LoaderHooks = &firstWaitHooks{onWait: func() { close(leaderCtx.done) }}
+	got := waitOutcome(t, resolveAsync(r, followerCtx, response))
+	waitOutcome(t, leaderOut)
+
+	require.NoError(t, got.err)
+	require.Equal(t, `{"errors":[{"message":"Failed to fetch from Subgraph 'users' at Path 'query'."}],"data":null}`, got.body)
+	require.EqualValues(t, 1, ds.loads.Load(), "the follower must not fetch again")
+}
+
 // A follower whose own ctx is done does not fetch again when its leader is cancelled.
 // Its wait picks at random when both channels are ready, so the test repeats.
 func TestSubgraphSingleFlight_CancelledFollowerDoesNotRefetch(t *testing.T) {
@@ -449,14 +510,14 @@ func TestSubgraphSingleFlight_CancelledFollowerDoesNotRefetch(t *testing.T) {
 		response := nameQueryResponse(ds)
 
 		leaderParent, cancelLeader := context.WithCancel(t.Context())
-		leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, false), response)
+		leaderOut := resolveAsync(r, newSubgraphDedupRequest(leaderParent), response)
 		<-ds.entered
 
 		followerParent, cancelFollower := context.WithCancel(t.Context())
-		followerCtx := newLeaderCancelRequest(followerParent, false)
+		followerCtx := newSubgraphDedupRequest(followerParent)
 		// When the follower starts to wait, end both requests and let the leader finish,
 		// so the wait sees both its own cancel and the leader's result.
-		followerCtx.LoaderHooks = &doneHookLoaderHooks{onDone: func() {
+		followerCtx.LoaderHooks = &firstWaitHooks{onWait: func() {
 			cancelFollower()
 			cancelLeader()
 			<-leaderOut
@@ -492,12 +553,12 @@ func TestSubgraphSingleFlight_FollowerTrace(t *testing.T) {
 
 			leaderParent, cancelLeader := context.WithCancel(t.Context())
 			defer cancelLeader()
-			leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, false), response)
+			leaderOut := resolveAsync(r, newSubgraphDedupRequest(leaderParent), response)
 			<-ds.entered
 
 			followerParent, cancelFollower := context.WithCancel(t.Context())
 			defer cancelFollower()
-			followerCtx := newLeaderCancelRequest(followerParent, false)
+			followerCtx := newSubgraphDedupRequest(followerParent)
 			followerCtx.TracingOptions.DisableAll()
 			followerCtx.TracingOptions.Enable = true
 			followerCtx.TracingOptions.IncludeTraceOutputInResponseExtensions = true
@@ -506,7 +567,7 @@ func TestSubgraphSingleFlight_FollowerTrace(t *testing.T) {
 			if tc.cancelLeader {
 				end = cancelLeader
 			}
-			followerCtx.LoaderHooks = &doneHookLoaderHooks{onDone: end}
+			followerCtx.LoaderHooks = &firstWaitHooks{onWait: end}
 			got := waitOutcome(t, resolveAsync(r, followerCtx, response))
 			cancelLeader()
 			waitOutcome(t, leaderOut)
@@ -528,13 +589,13 @@ func TestSubgraphSingleFlight_RefetchersFollowNewLeader(t *testing.T) {
 
 	leaderParent, cancelLeader := context.WithCancel(t.Context())
 	defer cancelLeader()
-	leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, false), response)
+	leaderOut := resolveAsync(r, newSubgraphDedupRequest(leaderParent), response)
 	<-ds.entered
 
 	hooks := &waitCountLoaderHooks{}
 	var followers []<-chan resolveOutcome
 	for range 2 {
-		ctx := newLeaderCancelRequest(t.Context(), false)
+		ctx := newSubgraphDedupRequest(t.Context())
 		ctx.LoaderHooks = hooks
 		followers = append(followers, resolveAsync(r, ctx, response))
 	}
@@ -551,7 +612,7 @@ func TestSubgraphSingleFlight_RefetchersFollowNewLeader(t *testing.T) {
 	for _, out := range followers {
 		got := waitOutcome(t, out)
 		require.NoError(t, got.err)
-		require.Equal(t, leaderCancelBody, got.body)
+		require.Equal(t, successBody, got.body)
 	}
 	require.EqualValues(t, 2, ds.loads.Load(), "the subgraph is fetched once more")
 }
@@ -563,19 +624,20 @@ func TestSubgraphSingleFlight_RefetchLoop(t *testing.T) {
 	const failedBody = `{"errors":[{"message":"Failed to fetch from Subgraph 'users' at Path 'query'."}],"data":null}`
 
 	for round := range 64 {
-		timeout := round%4 == 3
-		ds := newLeaderCancelDataSource(round%2 == 1)
+		realTimeout := round%4 == 3
+		grpcStyle := round%2 == 1
+		ds := newLeaderCancelDataSource(grpcStyle)
 		r := newResolver(t.Context())
 		response := nameQueryResponse(ds)
 
 		leaderParent, cancelLeader := context.WithCancel(t.Context())
-		leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, false), response)
+		leaderOut := resolveAsync(r, newSubgraphDedupRequest(leaderParent), response)
 		<-ds.entered
 
 		var waiting atomic.Int32
 		follow := func(parent context.Context, onWait func()) <-chan resolveOutcome {
-			ctx := newLeaderCancelRequest(parent, false)
-			ctx.LoaderHooks = &doneHookLoaderHooks{onDone: func() { waiting.Add(1); onWait() }}
+			ctx := newSubgraphDedupRequest(parent)
+			ctx.LoaderHooks = &firstWaitHooks{onWait: func() { waiting.Add(1); onWait() }}
 			return resolveAsync(r, ctx, response)
 		}
 		liveOut := follow(t.Context(), func() {})
@@ -589,8 +651,8 @@ func TestSubgraphSingleFlight_RefetchLoop(t *testing.T) {
 		cancelEarly()
 		require.Equal(t, failedBody, waitOutcome(t, earlyOut).body, "round %d: early", round)
 
-		if timeout {
-			close(ds.release)
+		if realTimeout {
+			close(ds.timeout)
 		} else {
 			cancelLeader()
 		}
@@ -598,8 +660,8 @@ func TestSubgraphSingleFlight_RefetchLoop(t *testing.T) {
 		close(leaderDone)
 		require.Equal(t, failedBody, waitOutcome(t, lateOut).body, "round %d: late", round)
 
-		want := leaderCancelBody
-		if timeout {
+		want := successBody
+		if realTimeout {
 			want = failedBody
 			require.EqualValues(t, 1, ds.loads.Load(), "round %d: a real failure is shared", round)
 		}
