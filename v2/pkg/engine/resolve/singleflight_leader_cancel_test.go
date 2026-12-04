@@ -30,11 +30,13 @@ const leaderCancelBody = `{"data":{"name":"Jens"}}`
 // Closing release ends the first load with a timeout instead,
 // like a per-subgraph client timeout while the request is alive.
 // Later loads return the body at once.
+// When holdSecond is not nil, the second load waits until it is closed.
 type leaderCancelDataSource struct {
-	grpcStyle bool
-	entered   chan struct{}
-	release   chan struct{}
-	loads     atomic.Int32
+	grpcStyle  bool
+	entered    chan struct{}
+	release    chan struct{}
+	holdSecond chan struct{}
+	loads      atomic.Int32
 }
 
 func newLeaderCancelDataSource(grpcStyle bool) *leaderCancelDataSource {
@@ -42,7 +44,11 @@ func newLeaderCancelDataSource(grpcStyle bool) *leaderCancelDataSource {
 }
 
 func (d *leaderCancelDataSource) Load(ctx context.Context, _ http.Header, _ []byte) ([]byte, error) {
-	if d.loads.Add(1) > 1 {
+	n := d.loads.Add(1)
+	if n == 2 && d.holdSecond != nil {
+		<-d.holdSecond
+	}
+	if n > 1 {
 		return []byte(leaderCancelBody), nil
 	}
 	close(d.entered)
@@ -101,6 +107,30 @@ func (h *doneHookLoaderHooks) OnLoad(ctx context.Context, _ DataSourceInfo) cont
 }
 
 func (h *doneHookLoaderHooks) OnFinished(context.Context, DataSourceInfo, *ResponseInfo) {}
+
+// doneCountCtx counts its Done calls.
+type doneCountCtx struct {
+	context.Context
+
+	calls *atomic.Int32
+}
+
+func (c doneCountCtx) Done() <-chan struct{} {
+	c.calls.Add(1)
+	return c.Context.Done()
+}
+
+// waitCountLoaderHooks counts the waits of all requests that share it.
+// In loadByContext, each Done call is one wait of a follower in the subgraph single flight.
+type waitCountLoaderHooks struct {
+	waits atomic.Int32
+}
+
+func (h *waitCountLoaderHooks) OnLoad(ctx context.Context, _ DataSourceInfo) context.Context {
+	return doneCountCtx{Context: ctx, calls: &h.waits}
+}
+
+func (h *waitCountLoaderHooks) OnFinished(context.Context, DataSourceInfo, *ResponseInfo) {}
 
 func nameQueryResponse(ds DataSource) *GraphQLResponse {
 	return &GraphQLResponse{
@@ -207,6 +237,49 @@ func TestInboundSingleFlight_LeaderCancelInRateLimiter(t *testing.T) {
 	require.EqualValues(t, 1, ds.loads.Load(), "the follower runs the operation itself")
 }
 
+// Two followers wait on a leader whose client goes away.
+// They join again: one leads, the other follows it, so the operation runs once more.
+// Subgraph dedup is off, so only inbound dedup joins them.
+func TestInboundSingleFlight_RejoinersFollowNewLeader(t *testing.T) {
+	ds := newLeaderCancelDataSource(false)
+	ds.holdSecond = make(chan struct{})
+	r := newResolver(t.Context())
+	response := nameQueryResponse(ds)
+	newRequest := func(parent context.Context) *Context {
+		ctx := newLeaderCancelRequest(parent, true)
+		ctx.ExecutionOptions.DisableSubgraphRequestDeduplication = true
+		return ctx
+	}
+
+	leaderParent, cancelLeader := context.WithCancel(t.Context())
+	defer cancelLeader()
+	leaderOut := resolveAsync(r, newRequest(leaderParent), response)
+	<-ds.entered
+
+	followers := []<-chan resolveOutcome{
+		resolveAsync(r, newRequest(t.Context()), response),
+		resolveAsync(r, newRequest(t.Context()), response),
+	}
+	require.Eventually(t, func() bool {
+		return r.inboundRequestSingleFlight.maxFollowers() == 2
+	}, 3*time.Second, time.Millisecond)
+
+	cancelLeader()
+	waitOutcome(t, leaderOut)
+	// The old flight is gone. The new leader holds in its load until the other request follows it.
+	require.Eventually(t, func() bool {
+		return r.inboundRequestSingleFlight.maxFollowers() == 1
+	}, 3*time.Second, time.Millisecond, "a rejoining request must follow the new leader")
+	close(ds.holdSecond)
+
+	for _, out := range followers {
+		got := waitOutcome(t, out)
+		require.NoError(t, got.err)
+		require.Equal(t, leaderCancelBody, got.body)
+	}
+	require.EqualValues(t, 2, ds.loads.Load(), "the operation runs once more")
+}
+
 // A follower whose own ctx is done does not join again when its leader is cancelled.
 // join's select picks at random when both channels are ready, so the test repeats.
 func TestInboundSingleFlight_CancelledFollowerDoesNotRejoin(t *testing.T) {
@@ -231,7 +304,7 @@ func TestInboundSingleFlight_CancelledFollowerDoesNotRejoin(t *testing.T) {
 	}
 }
 
-// Rendering does not watch ctx, so the body is complete once loading is done.
+// The engine renders without ctx, so the body is complete once loading is done.
 // A cancel after loading still shares it, and the follower does not run the operation.
 func TestInboundSingleFlight_LeaderCancelAfterLoadingShares(t *testing.T) {
 	ds := &countingDataSource{}
@@ -392,6 +465,46 @@ func TestSubgraphSingleFlight_CancelledFollowerDoesNotRefetch(t *testing.T) {
 
 		require.EqualValues(t, 1, ds.loads.Load(), "a cancelled follower must not fetch again")
 	}
+}
+
+// Two followers wait on the leader's fetch in the subgraph single flight,
+// and the leader's client goes away.
+// One fetches again and leads, the other must wait on that new fetch.
+// Inbound dedup is off, so only the subgraph single flight joins them.
+func TestSubgraphSingleFlight_RefetchersFollowNewLeader(t *testing.T) {
+	ds := newLeaderCancelDataSource(false)
+	ds.holdSecond = make(chan struct{})
+	r := newResolver(t.Context())
+	response := nameQueryResponse(ds)
+
+	leaderParent, cancelLeader := context.WithCancel(t.Context())
+	defer cancelLeader()
+	leaderOut := resolveAsync(r, newLeaderCancelRequest(leaderParent, false), response)
+	<-ds.entered
+
+	hooks := &waitCountLoaderHooks{}
+	var followers []<-chan resolveOutcome
+	for range 2 {
+		ctx := newLeaderCancelRequest(t.Context(), false)
+		ctx.LoaderHooks = hooks
+		followers = append(followers, resolveAsync(r, ctx, response))
+	}
+	require.Eventually(t, func() bool { return hooks.waits.Load() == 2 }, 3*time.Second, time.Millisecond)
+
+	cancelLeader()
+	waitOutcome(t, leaderOut)
+	// The new leader holds in its fetch, so the other request waits a second time.
+	require.Eventually(t, func() bool {
+		return hooks.waits.Load() == 3
+	}, 3*time.Second, time.Millisecond, "a refetching request must follow the new leader")
+	close(ds.holdSecond)
+
+	for _, out := range followers {
+		got := waitOutcome(t, out)
+		require.NoError(t, got.err)
+		require.Equal(t, leaderCancelBody, got.body)
+	}
+	require.EqualValues(t, 2, ds.loads.Load(), "the subgraph is fetched once more")
 }
 
 // Each round, three followers wait on the leader's fetch in the subgraph single flight.
