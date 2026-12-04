@@ -72,7 +72,7 @@ func (d *createConcreteSingleFetchTypes) createEntityBatchFetch(fetch *resolve.S
 		Input: resolve.BatchInput{
 			Header: resolve.InputTemplate{
 				Segments:                              fetch.InputTemplate.Segments[:representationsVariableIndex],
-				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
+				SetTemplateOutputToNullOnVariableNull: headerAndFooterOutputToNullOnVariableNull(fetch),
 			},
 			Items: []resolve.InputTemplate{
 				{
@@ -93,11 +93,12 @@ func (d *createConcreteSingleFetchTypes) createEntityBatchFetch(fetch *resolve.S
 			},
 			Footer: resolve.InputTemplate{
 				Segments:                              fetch.InputTemplate.Segments[representationsVariableIndex+1:],
-				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
+				SetTemplateOutputToNullOnVariableNull: headerAndFooterOutputToNullOnVariableNull(fetch),
 			},
 		},
-		DataSource:     fetch.DataSource,
-		PostProcessing: fetch.PostProcessing,
+		DataSource:       fetch.DataSource,
+		PostProcessing:   fetch.PostProcessing,
+		ContextArguments: fetch.ContextArguments,
 	}
 }
 
@@ -117,7 +118,7 @@ func (d *createConcreteSingleFetchTypes) createEntityFetch(fetch *resolve.Single
 		Input: resolve.EntityInput{
 			Header: resolve.InputTemplate{
 				Segments:                              fetch.InputTemplate.Segments[:representationsVariableIndex],
-				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
+				SetTemplateOutputToNullOnVariableNull: headerAndFooterOutputToNullOnVariableNull(fetch),
 			},
 			Item: resolve.InputTemplate{
 				Segments:                              []resolve.TemplateSegment{fetch.InputTemplate.Segments[representationsVariableIndex]},
@@ -126,10 +127,21 @@ func (d *createConcreteSingleFetchTypes) createEntityFetch(fetch *resolve.Single
 			SkipErrItem: true,
 			Footer: resolve.InputTemplate{
 				Segments:                              fetch.InputTemplate.Segments[representationsVariableIndex+1:],
-				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
+				SetTemplateOutputToNullOnVariableNull: headerAndFooterOutputToNullOnVariableNull(fetch),
 			},
 		},
-		DataSource:     fetch.DataSource,
-		PostProcessing: fetch.PostProcessing,
+		DataSource:       fetch.DataSource,
+		PostProcessing:   fetch.PostProcessing,
+		ContextArguments: fetch.ContextArguments,
 	}
+}
+
+// headerAndFooterOutputToNullOnVariableNull keeps the template flag for the header and footer,
+// except for a fetch with @fromContext arguments. Their variables are in the header or footer,
+// and a missing context value must be sent as null, not turn the whole request body into null.
+func headerAndFooterOutputToNullOnVariableNull(fetch *resolve.SingleFetch) bool {
+	if len(fetch.ContextArguments) > 0 {
+		return false
+	}
+	return fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull
 }

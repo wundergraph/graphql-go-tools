@@ -462,12 +462,20 @@ func (l *Loader) preparePhase(item *FetchItem) (*preparedFetch, error) {
 		return nil, nil
 	}
 
-	items := l.selectItemsForPath(item.FetchPath)
+	// all items at the path, no context provider
+	return l.prepareItems(item, l.selectItemsForPath(item.FetchPath), nil)
+}
+
+// prepareItems fills item's request template for the given items (the old body of preparePhase).
+// contextProvider is the object the header and footer are rendered from; nil for every fetch without @fromContext.
+// The caller holds the data lock.
+func (l *Loader) prepareItems(item *FetchItem, items []*astjson.Value, contextProvider *astjson.Value) (*preparedFetch, error) {
 	res := &result{}
 	prepared := &preparedFetch{
-		item:  item,
-		items: items,
-		res:   res,
+		item:            item,
+		items:           items,
+		res:             res,
+		contextProvider: contextProvider,
 	}
 	switch fetch := item.Fetch.(type) {
 	case *SingleFetch:
@@ -559,6 +567,10 @@ func (l *Loader) resolveSingle(ctx context.Context, item *FetchItem) error {
 	if item == nil {
 		return nil
 	}
+	if arguments := contextArgumentsOf(item.Fetch); len(arguments) > 0 {
+		// sent once per distinct context value
+		return l.resolveSingleByContextValue(ctx, item, arguments)
+	}
 	prepared, err := l.preparePhase(item)
 	if prepared != nil {
 		defer func() {
@@ -592,6 +604,10 @@ type preparedFetch struct {
 	trace      *DataSourceLoadTrace
 	skipLoad   bool
 	batchFetch bool
+
+	// contextProvider is the object the header and footer are rendered from,
+	// so @fromContext variables get their value; nil for every other fetch.
+	contextProvider *astjson.Value
 
 	responseCacheKeys []string
 
@@ -1803,7 +1819,7 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 
 	var undefinedVariables []string
 
-	err := fetch.Input.Header.RenderAndCollectUndefinedVariables(l.ctx, nil, preparedInput, &undefinedVariables)
+	err := fetch.Input.Header.RenderAndCollectUndefinedVariables(l.ctx, prepared.contextProvider, preparedInput, &undefinedVariables)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1848,7 +1864,7 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 
 	responseCacheFooterStart := preparedInput.Len()
 
-	err = fetch.Input.Footer.RenderAndCollectUndefinedVariables(l.ctx, nil, preparedInput, &undefinedVariables)
+	err = fetch.Input.Footer.RenderAndCollectUndefinedVariables(l.ctx, prepared.contextProvider, preparedInput, &undefinedVariables)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1970,7 +1986,7 @@ func (l *Loader) prepareBatchEntityFetch(fetchItem *FetchItem, fetch *BatchEntit
 	// I tried using arena here, but it only worsened the situation
 	var undefinedVariables []string
 
-	err := fetch.Input.Header.RenderAndCollectUndefinedVariables(l.ctx, nil, preparedInput, &undefinedVariables)
+	err := fetch.Input.Header.RenderAndCollectUndefinedVariables(l.ctx, prepared.contextProvider, preparedInput, &undefinedVariables)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -2048,7 +2064,7 @@ WithNextItem:
 
 	responseCacheFooterStart := preparedInput.Len()
 
-	err = fetch.Input.Footer.RenderAndCollectUndefinedVariables(l.ctx, nil, preparedInput, &undefinedVariables)
+	err = fetch.Input.Footer.RenderAndCollectUndefinedVariables(l.ctx, prepared.contextProvider, preparedInput, &undefinedVariables)
 	if err != nil {
 		return errors.WithStack(err)
 	}
