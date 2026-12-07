@@ -287,7 +287,16 @@ func TestInboundSingleFlight_LeaderCancelWhileWaitingForSlot(t *testing.T) {
 	<-r.maxConcurrency
 
 	parent, cancel := context.WithCancel(t.Context())
-	out := resolveAsync(r, newDedupRequest(parent), nameQueryResponse(&countingDataSource{}))
+	defer cancel()
+	// A leader calls ctx.Done first in its slot wait.
+	waiting := make(chan struct{})
+	leaderCtx := newDedupRequest(&firstWaitCtx{Context: parent, onWait: func() { close(waiting) }})
+	out := resolveAsync(r, leaderCtx, nameQueryResponse(&countingDataSource{}))
+	select {
+	case <-waiting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the leader never waited for the slot")
+	}
 	cancel()
 
 	require.ErrorIs(t, waitOutcome(t, out).err, context.Canceled)
