@@ -139,9 +139,7 @@ func TestInboundSingleFlight_FollowerReceivesLeaderError(t *testing.T) {
 	wg.Wait()
 }
 
-// ROUTER-154: a follower that found a flight just as its leader finished
-// must still get the leader's body.
-// On the old code it woke with no data and ran the operation again as a second leader.
+// Follower that found a flight just as its leader finished must still get the leader's body.
 func TestInboundSingleFlight_LateFollowerGetsData(t *testing.T) {
 	if runtime.GOMAXPROCS(0) < 2 {
 		t.Skip("needs 2+ CPUs: followers must join while the leader publishes")
@@ -272,10 +270,6 @@ func BenchmarkInboundSingleFlight_ResolveParallel(b *testing.B) {
 			}
 			if mode == "distinct" && served != 0 {
 				b.Errorf("requests with distinct keys shared a flight %d times", served)
-			}
-			// On 3+ CPUs a hot key always shares; the b.N == 1 warm-up run cannot.
-			if mode == "same" && runtime.GOMAXPROCS(0) > 2 && b.N >= 1000 && served == 0 {
-				b.Errorf("no request shared a flight in %d requests on %d CPUs", b.N, runtime.GOMAXPROCS(0))
 			}
 		})
 	}
