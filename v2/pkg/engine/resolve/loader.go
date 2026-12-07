@@ -2275,8 +2275,8 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 
 	// Perform the actual load
 	err := l.loadByContextDirect(ctx, source, headers, input, res)
-	// A data source may report a cancel as an error body and no error (gRPC),
-	// so only the leader's ctx tells whether the result is the followers' too.
+	// Followers fetch again when the ctx this fetch ran with was cancelled.
+	// Check ctx, not err: a data source may report a cancel as an error body and no error (gRPC).
 	// Only a cancel counts. A timeout is still shared: a subgraph client timeout does not end ctx,
 	// and a ctx deadline (e.g. the subscription fetch timeout) would hit the followers too.
 	item.leaderCancelled = goerrors.Is(ctx.Err(), context.Canceled)
