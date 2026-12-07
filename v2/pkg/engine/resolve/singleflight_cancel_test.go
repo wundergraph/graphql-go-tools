@@ -588,14 +588,29 @@ func TestSubgraphSingleFlight_CancelledFollowerDoesNotRefetch(t *testing.T) {
 	}
 }
 
-// A request whose client went away before its subgraph fetch does not fetch.
+// cancelOnLoadHooks ends the request in OnLoad, right before its subgraph fetch.
+type cancelOnLoadHooks struct {
+	cancel context.CancelFunc
+}
+
+func (h cancelOnLoadHooks) OnLoad(ctx context.Context, _ DataSourceInfo) context.Context {
+	h.cancel()
+	return ctx
+}
+
+func (h cancelOnLoadHooks) OnFinished(context.Context, DataSourceInfo, *ResponseInfo) {}
+
+// A request whose client goes away right before its subgraph fetch does not fetch.
 // So it never leads a flight that others join and then must fetch again.
 func TestSubgraphSingleFlight_CancelledRequestDoesNotLead(t *testing.T) {
 	ds := &countingDataSource{}
 	parent, cancel := context.WithCancel(t.Context())
-	cancel()
+	defer cancel()
+	// The request gets its slot, then its client goes away.
+	ctx := newSubgraphDedupRequest(parent)
+	ctx.LoaderHooks = cancelOnLoadHooks{cancel: cancel}
 
-	waitOutcome(t, resolveAsync(newResolver(t.Context()), newSubgraphDedupRequest(parent), nameQueryResponse(ds)))
+	waitOutcome(t, resolveAsync(newResolver(t.Context()), ctx, nameQueryResponse(ds)))
 
 	require.Zero(t, ds.loads.Load(), "a cancelled request must not fetch")
 }
