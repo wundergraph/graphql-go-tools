@@ -388,6 +388,51 @@ func TestInboundSingleFlight_LeaderCancelAfterLoadingShares(t *testing.T) {
 	require.EqualValues(t, 1, ds.loads.Load(), "the follower gets the leader's body")
 }
 
+// A leader whose client goes away during the fetch publishes nothing.
+// Its follower does not wait for the leader to resolve the response: it runs the operation again at once.
+func TestInboundSingleFlight_FollowerDoesNotWaitForCancelledLeaderToResolve(t *testing.T) {
+	ds := newBlockingDataSource([]byte(successBody))
+	// The data source ignores ctx: release it so a failed test does not leave the leader stuck.
+	defer ds.Release()
+	r := newResolver(t.Context())
+	response := nameQueryResponse(ds)
+	// The field renderer reads the field info.
+	response.Data.Fields[0].Info = &FieldInfo{Name: "name", NamedType: "String", ExactParentTypeName: "Query"}
+
+	// The leader's field renderer holds it in resolve until releaseResolve.
+	resolveHeld := make(chan struct{})
+	releaseResolve := sync.OnceFunc(func() { close(resolveHeld) })
+	defer releaseResolve()
+	leaderParent, cancelLeader := context.WithCancel(t.Context())
+	defer cancelLeader()
+	leaderCtx := newInboundDedupRequest(leaderParent)
+	leaderCtx.SetFieldValueRenderer(createTestFieldValueRenderer(func(_ *Context, value FieldValue, out io.Writer) error {
+		<-resolveHeld
+		_, err := out.Write(value.Data)
+		return err
+	}))
+	leaderOut := resolveAsync(r, leaderCtx, response)
+	<-ds.Ready()
+
+	followerOut := resolveAsync(r, newInboundDedupRequest(t.Context()), response)
+	require.Eventually(t, func() bool {
+		return r.inboundRequestSingleFlight.maxFollowers() > 0
+	}, 3*time.Second, time.Millisecond)
+
+	// The leader's load ends after its client went away.
+	cancelLeader()
+	ds.Release()
+	got := waitOutcome(t, followerOut)
+
+	require.NoError(t, got.err)
+	require.Equal(t, successBody, got.body)
+
+	releaseResolve()
+	leader := waitOutcome(t, leaderOut)
+	require.NoError(t, leader.err)
+	require.Equal(t, successBody, leader.body, "the leader still answers its own client")
+}
+
 // Each round, identical requests follow a leader whose client goes away during the fetch,
 // so they must join again.
 // Half of them time out at random times.
