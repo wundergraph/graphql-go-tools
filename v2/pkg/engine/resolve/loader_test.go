@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/wundergraph/astjson"
+	"github.com/wundergraph/go-arena"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/caching"
@@ -2914,4 +2915,69 @@ func (t *testCache) SetMany(ctx context.Context, items []caching.Item) error {
 		t.items[item.Key] = item
 	}
 	return nil
+}
+
+func TestSelectItems_NestedArrays(t *testing.T) {
+	mustParse := func(t *testing.T, a arena.Arena, raw string) *astjson.Value {
+		t.Helper()
+		v, err := astjson.ParseBytesWithArena(a, []byte(raw))
+		require.NoError(t, err)
+		return v
+	}
+
+	t.Run("single root item flattens 2D and 3D arrays with empty and null entries", func(t *testing.T) {
+		a := arena.NewMonotonicArena(arena.WithMinBufferSize(1024))
+		defer a.Release()
+
+		root := mustParse(t, a, `{
+			"matrix": [
+				[{"id":"1"}, {"id":"2"}],
+				[],
+				null,
+				[{"id":"3"}]
+			],
+			"cube": [
+				[[{"id":"a"}], []],
+				[[{"id":"b"}, {"id":"c"}]]
+			]
+		}`)
+
+		got2D := selectItems(a, []*astjson.Value{root}, ArrayPath("matrix"))
+		require.Len(t, got2D, 4)
+		assert.Equal(t, "1", string(got2D[0].GetStringBytes("id")))
+		assert.Equal(t, "2", string(got2D[1].GetStringBytes("id")))
+		assert.Equal(t, astjson.TypeNull, got2D[2].Type())
+		assert.Equal(t, "3", string(got2D[3].GetStringBytes("id")))
+
+		got3D := selectItems(a, []*astjson.Value{root}, ArrayPath("cube"))
+		require.Len(t, got3D, 3)
+		assert.Equal(t, "a", string(got3D[0].GetStringBytes("id")))
+		assert.Equal(t, "b", string(got3D[1].GetStringBytes("id")))
+		assert.Equal(t, "c", string(got3D[2].GetStringBytes("id")))
+	})
+
+	t.Run("multi item selection flattens nested child arrays and respects TypeNames", func(t *testing.T) {
+		a := arena.NewMonotonicArena(arena.WithMinBufferSize(1024))
+		defer a.Release()
+
+		p1 := mustParse(t, a, `{"__typename":"Container","grid":[[{"id":"x1"}],[{"id":"x2"}]]}`)
+		p2 := mustParse(t, a, `{"__typename":"Ignored","grid":[[{"id":"skip"}]]}`)
+		p3 := mustParse(t, a, `{"__typename":"Container","grid":[[{"id":"x3"}, {"id":"x4"}]]}`)
+
+		elem := PathElementWithTypeNames(ArrayPath("grid"), []string{"Container"})
+		got := selectItems(a, []*astjson.Value{p1, p2, p3}, elem)
+		require.Len(t, got, 4)
+		assert.Equal(t, "x1", string(got[0].GetStringBytes("id")))
+		assert.Equal(t, "x2", string(got[1].GetStringBytes("id")))
+		assert.Equal(t, "x3", string(got[2].GetStringBytes("id")))
+		assert.Equal(t, "x4", string(got[3].GetStringBytes("id")))
+	})
+
+	t.Run("nil arena falls back cleanly on nested arrays", func(t *testing.T) {
+		root := mustParse(t, nil, `{"matrix":[[{"id":"n1"}],[{"id":"n2"}]]}`)
+		got := selectItems(nil, []*astjson.Value{root}, ArrayPath("matrix"))
+		require.Len(t, got, 2)
+		assert.Equal(t, "n1", string(got[0].GetStringBytes("id")))
+		assert.Equal(t, "n2", string(got[1].GetStringBytes("id")))
+	})
 }
