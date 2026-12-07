@@ -466,14 +466,18 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	start := time.Now()
 	select {
 	case <-r.maxConcurrency:
+		defer func() {
+			r.maxConcurrency <- struct{}{}
+		}()
+		// select picks at random when ctx is done too
+		if err := ctx.ctx.Err(); err != nil {
+			return nil, err
+		}
 	case <-ctx.ctx.Done():
 		// A leader's followers join again at once, not after this request got a slot.
 		return nil, ctx.ctx.Err()
 	}
 	resp.ResolveAcquireWaitTime = time.Since(start)
-	defer func() {
-		r.maxConcurrency <- struct{}{}
-	}()
 
 	resolveArena := r.resolveArenaPool.Acquire(ctx.Request.ID)
 	// we're intentionally not using defer Release to have more control over the timing (see below)
