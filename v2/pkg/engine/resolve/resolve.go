@@ -517,6 +517,10 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 		resolvable.subgraphExtensions = loader.subgraphExtensions
 		resolvable.skipValueCompletion = loader.skipValueCompletion
 	}
+	if lead != nil && loadedWhileCancelled {
+		// Nothing will be published: release the followers before render and write.
+		lead.abort(errDeduplicatedLeaderCancelled)
+	}
 
 	// only when loading is done, acquire an arena for the response buffer
 	responseArena := r.responseBufferPool.Acquire(ctx.Request.ID)
