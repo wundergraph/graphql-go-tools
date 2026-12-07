@@ -13,13 +13,15 @@ import (
 // asked for and fall out on their own TTL.
 // 2: tiered surrogate keys, which a reader of 1 cannot decode.
 // 3: orphans entries written under 2.
+// 4: orphans entries written under 3, so a store can change its own entry
+// layout (the Redis adapter's expiry header) without reading the old one.
 //
 // Layout: version ':' entity ':' selection, plus ':' privateID for an entry
 // that belongs to one user, each a Digest in hex. The segment count keeps the
 // two forms apart, so a private key never reads as a public one. Either form
 // may carry '+' vary for a variant of a response that varies by request
 // header; the separator differs so a variant never reads as a private key.
-const keyFormatVersion = "3"
+const keyFormatVersion = "4"
 
 const (
 	digestHex     = 2 * sha256.Size
