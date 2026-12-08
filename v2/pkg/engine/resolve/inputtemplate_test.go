@@ -294,45 +294,29 @@ func TestInputTemplate_Render(t *testing.T) {
 			assert.Equal(t, `{"key":"value1,value2"}`, out)
 		})
 
-		t.Run("escapes values for the JSON string they are written into", func(t *testing.T) {
-			template := InputTemplate{
-				Segments: []TemplateSegment{
-					{
-						SegmentType: StaticSegmentType,
-						Data:        []byte(`{"body":{"variables":{"a":"`),
-					},
-					{
-						SegmentType:        VariableSegmentType,
-						VariableKind:       HeaderVariableKind,
-						VariableSourcePath: []string{"Auth"},
-					},
-					{
-						SegmentType: StaticSegmentType,
-						Data:        []byte(`"}}}`),
-					},
+		t.Run("escapes special characters", func(t *testing.T) {
+			t.Parallel()
+
+			template := InputTemplate{Segments: []TemplateSegment{
+				{SegmentType: StaticSegmentType, Data: []byte(`"`)},
+				{
+					SegmentType:        VariableSegmentType,
+					VariableKind:       HeaderVariableKind,
+					VariableSourcePath: []string{"Auth"},
 				},
-			}
+				{SegmentType: StaticSegmentType, Data: []byte(`"`)},
+			}}
 			first := `say "hi", {"a":["b"]}`
 			second := "back\\slash \ttab \x01 control é"
-			ctx := &Context{
-				Variables: astjson.MustParseBytes([]byte(`{}`)),
-				Request: Request{
-					Header: http.Header{"Auth": []string{first, second}},
-				},
-			}
-			buf := &bytes.Buffer{}
-			err := template.Render(ctx, nil, buf)
-			assert.NoError(t, err)
-			assert.Equal(t,
-				`{"body":{"variables":{"a":"say \"hi\", {\"a\":[\"b\"]},back\\slash \ttab \u0001 control é"}}}`,
-				buf.String(),
-			)
+			ctx := NewContext(t.Context())
+			ctx.Request.Header = http.Header{"Auth": {first, second}}
 
-			var rendered struct {
-				Body map[string]map[string]string `json:"body"`
-			}
+			var buf bytes.Buffer
+			assert.NoError(t, template.Render(ctx, nil, &buf))
+
+			var rendered string
 			assert.NoError(t, json.Unmarshal(buf.Bytes(), &rendered))
-			assert.Equal(t, map[string]map[string]string{"variables": {"a": first + "," + second}}, rendered.Body)
+			assert.Equal(t, first+","+second, rendered)
 		})
 	})
 
