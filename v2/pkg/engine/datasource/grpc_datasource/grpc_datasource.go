@@ -165,33 +165,21 @@ func (d *DataSource) Load(ctx context.Context, headers http.Header, input []byte
 	return data, err
 }
 
-// reportResponse gives the loader what an HTTP response would: request,
-// headers (per call when several), and a 200/500 for cache decisions only.
+// reportResponse gives the loader each call's headers, the metadata sent, and
+// whether every call succeeded.
 func reportResponse(ctx context.Context, sent http.Header, called []*callMetadata, ok bool) {
 	rc := httpclient.GetResponseContext(ctx)
 	if rc == nil {
 		return
 	}
-	// No URL to report, but readers of a request expect one.
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "", nil)
-	if err != nil {
-		return
+	g := &httpclient.GRPCResponse{OK: ok, Sent: sentRequestHeaders(ctx, sent)}
+	if ok {
+		g.Calls = make([]http.Header, 0, len(called))
+		for _, m := range called {
+			g.Calls = append(g.Calls, m.header)
+		}
 	}
-	request.Header = sentRequestHeaders(ctx, sent)
-	if !ok {
-		rc.DecisionStatusCode = http.StatusInternalServerError
-		rc.Response = &http.Response{Header: http.Header{}, Request: request}
-		return
-	}
-	rc.DecisionStatusCode = http.StatusOK
-	parts := make([]http.Header, 0, len(called))
-	for _, m := range called {
-		parts = append(parts, m.header)
-	}
-	if len(parts) > 1 {
-		rc.ResponseHeaderParts = parts
-	}
-	rc.Response = &http.Response{Header: combinedHeaders(parts), Request: request}
+	rc.GRPC = g
 }
 
 // sentRequestHeaders is what every call went out with: the outgoing metadata,

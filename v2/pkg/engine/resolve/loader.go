@@ -61,13 +61,9 @@ type ResponseInfo struct {
 	Request *http.Request
 	// ResponseHeaders contains a clone of the headers of the response from the subgraph.
 	ResponseHeaders http.Header
-	// DecisionStatusCode replaces a zero StatusCode in decisions that read a
-	// status: the response cache and Cache-Control rules. It is never the
-	// status reported for the fetch.
-	DecisionStatusCode int
-	// ResponseHeaderParts are one header set per response when the fetch had
-	// several, e.g. one per gRPC call.
-	ResponseHeaderParts []http.Header
+	// GRPC is set for a gRPC fetch, which has no Request; ResponseHeaders are
+	// then its calls' headers combined.
+	GRPC *httpclient.GRPCResponse
 	// ResponseCacheHit reports the fetch was served from the response cache rather than the subgraph.
 	ResponseCacheHit bool
 	// ResponseCacheTTL is the lowest lifetime left on the entries the fetch was served from. Non-negative TTLs are considered.
@@ -120,7 +116,7 @@ type ResponseCacheInfo struct {
 	KeysFound      int
 	LookupDuration time.Duration
 	// Parts is what each response alone would have been stored with, in
-	// ResponseHeaderParts order: not what was written, which StoreDecision
+	// GRPC.Calls order: not what was written, which StoreDecision
 	// says. Nil when the fetch failed before its responses were judged.
 	Parts []ResponseCachePart
 }
@@ -129,15 +125,6 @@ type ResponseCacheInfo struct {
 type ResponseCachePart struct {
 	StoreDecision caching.StoreDecision
 	StoredTTL     time.Duration
-}
-
-// DecisionStatus is the status decisions read: StatusCode, or for a source
-// without HTTP its DecisionStatusCode.
-func (r *ResponseInfo) DecisionStatus() int {
-	if r.StatusCode == 0 {
-		return r.DecisionStatusCode
-	}
-	return r.StatusCode
 }
 
 func (r *ResponseInfo) GetResponseBody() string {
@@ -167,9 +154,9 @@ func newResponseInfo(res *result) *ResponseInfo {
 				responseInfo.ResponseHeaders = res.httpResponseContext.Response.Header.Clone()
 			}
 		}
-		responseInfo.DecisionStatusCode = res.httpResponseContext.DecisionStatusCode
-		for _, part := range res.httpResponseContext.ResponseHeaderParts {
-			responseInfo.ResponseHeaderParts = append(responseInfo.ResponseHeaderParts, part.Clone())
+		if g := res.httpResponseContext.GRPC; g != nil {
+			responseInfo.GRPC = g.Clone()
+			responseInfo.ResponseHeaders = g.Header()
 		}
 
 		if responseInfo.Request == nil {
@@ -694,7 +681,12 @@ func (l *Loader) recordErroredFetchIDLocked(item *FetchItem) {
 
 func (l *Loader) callOnFinished(res *result) {
 	if l.ctx.LoaderHooks != nil && res.loaderHookContext != nil {
-		l.ctx.LoaderHooks.OnFinished(res.loaderHookContext, res.ds, newResponseInfo(res))
+		ctx := res.loaderHookContext
+		// gRPC has no http.Request; hooks read the operation type from here.
+		if res.grpcResponse() != nil {
+			ctx = l.withOperationType(ctx)
+		}
+		l.ctx.LoaderHooks.OnFinished(ctx, res.ds, newResponseInfo(res))
 	}
 }
 
@@ -2185,6 +2177,14 @@ const (
 	operationTypeContextKey loaderContextKey = "operationType"
 )
 
+// withOperationType adds the operation type for GetOperationTypeFromContext.
+func (l *Loader) withOperationType(ctx context.Context) context.Context {
+	if l.info == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, operationTypeContextKey, l.info.OperationType)
+}
+
 // GetOperationTypeFromContext can be used, e.g. by the transport, to check if the operation is a Mutation
 func GetOperationTypeFromContext(ctx context.Context) ast.OperationType {
 	if ctx == nil {
@@ -2235,9 +2235,7 @@ func (l *Loader) singleFlightAllowed(fetchItem *FetchItem) bool {
 
 func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem *FetchItem, input []byte, res *result) error {
 
-	if l.info != nil {
-		ctx = context.WithValue(ctx, operationTypeContextKey, l.info.OperationType)
-	}
+	ctx = l.withOperationType(ctx)
 
 	headers, extraKey := l.headersForSubgraphRequest(fetchItem)
 	res.sentHeaders = headers
@@ -2271,10 +2269,7 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 		// fields will be set correctly even though no HTTP call was made.
 		if rc := httpclient.GetResponseContext(ctx); rc != nil {
 			rc.StatusCode = item.statusCode
-			rc.DecisionStatusCode = item.decisionStatusCode
-			for _, part := range item.responseParts {
-				rc.ResponseHeaderParts = append(rc.ResponseHeaderParts, part.Clone())
-			}
+			rc.GRPC = item.grpc.Clone()
 			if item.responseHeaders != nil {
 				// Minimal synthetic http.Response carrying only status and headers.
 				// Clone headers so each concurrent follower gets an independent copy.
@@ -2305,10 +2300,7 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	// The data source populated the ResponseContext during loadByContextDirect.
 	if rc := httpclient.GetResponseContext(ctx); rc != nil {
 		item.statusCode = rc.StatusCode
-		item.decisionStatusCode = rc.DecisionStatusCode
-		for _, part := range rc.ResponseHeaderParts {
-			item.responseParts = append(item.responseParts, part.Clone())
-		}
+		item.grpc = rc.GRPC.Clone()
 		if rc.Response != nil && rc.Response.Header != nil {
 			item.responseHeaders = rc.Response.Header.Clone()
 		}

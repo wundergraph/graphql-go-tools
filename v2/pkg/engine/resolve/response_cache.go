@@ -13,6 +13,7 @@ import (
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/caching"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 )
 
 // responseCacheEnabled reports whether this request was handed a cache. Whether
@@ -421,6 +422,9 @@ func responseCacheHookableNames(names []string) []string {
 
 // responseCacheWireHeaders is the request the subgraph actually received.
 func responseCacheWireHeaders(res *result) http.Header {
+	if g := res.grpcResponse(); g != nil {
+		return g.Sent
+	}
 	if res.sharedWireHeaders != nil {
 		return res.sharedWireHeaders
 	}
@@ -1129,11 +1133,14 @@ func responseCacheHeaders(res *result) http.Header {
 	if res.httpResponseContext == nil {
 		return nil
 	}
-	if parts := res.httpResponseContext.ResponseHeaderParts; len(parts) > 0 {
-		// Only Vary is read from it: every part's names count.
+	if g := res.httpResponseContext.GRPC; g != nil {
+		if len(g.Calls) == 1 {
+			return g.Calls[0]
+		}
+		// Several calls: only Vary is read from it, and every call's names count.
 		vary := http.Header{}
-		for _, part := range parts {
-			for _, v := range part.Values("Vary") {
+		for _, call := range g.Calls {
+			for _, v := range call.Values("Vary") {
 				vary.Add("Vary", v)
 			}
 		}
@@ -1145,14 +1152,15 @@ func responseCacheHeaders(res *result) http.Header {
 	return res.httpResponseContext.Response.Header
 }
 
-// responseCachePolicy is what the response allows; with several responses,
-// the most restrictive of each alone, each also kept in responseCache.Parts.
+// responseCachePolicy is what the response allows; for a gRPC fetch of
+// several calls, the most restrictive of each alone, each kept in
+// responseCache.Parts.
 func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool) caching.CachePolicy {
 	sent := responseCachePolicySent(res)
-	if res.httpResponseContext != nil && len(res.httpResponseContext.ResponseHeaderParts) > 0 {
-		policies := make([]caching.CachePolicy, len(res.httpResponseContext.ResponseHeaderParts))
+	if g := res.grpcResponse(); g != nil && len(g.Calls) > 1 {
+		policies := make([]caching.CachePolicy, len(g.Calls))
 		res.responseCache.Parts = make([]ResponseCachePart, len(policies))
-		for i, header := range res.httpResponseContext.ResponseHeaderParts {
+		for i, header := range g.Calls {
 			policies[i] = caching.CachePolicyOf(header, sent, defaultTTL)
 			outcome := ResponseCachePart{StoreDecision: policies[i].Decision}
 			// In the whole fetch's order: Vary, then private without an id.
@@ -1173,19 +1181,11 @@ func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool
 }
 
 // responseCachePolicySent is the request a response answered, for its privacy:
-// what the loader sent, or for a source without HTTP what it reports sending,
-// metadata from the context included.
+// what the loader sent, or for gRPC the metadata sent, context metadata
+// included (a single flight follower's is the leader's).
 func responseCachePolicySent(res *result) http.Header {
-	rc := res.httpResponseContext
-	if rc == nil || rc.DecisionStatusCode == 0 {
-		return res.sentHeaders
-	}
-	if rc.Response != nil && rc.Response.Request != nil {
-		return rc.Response.Request.Header
-	}
-	// A single flight follower: the leader's request.
-	if res.sharedWireHeaders != nil {
-		return res.sharedWireHeaders
+	if g := res.grpcResponse(); g != nil {
+		return g.Sent
 	}
 	return res.sentHeaders
 }
@@ -1198,11 +1198,19 @@ func (r *result) rejectResponseCacheParts(decision caching.StoreDecision) {
 	}
 }
 
-// decisionStatusCode is the status cache decisions use: the real one, or the
-// stand-in of a source without HTTP.
+// grpcResponse is the fetch's gRPC response; nil for any other source.
+func (r *result) grpcResponse() *httpclient.GRPCResponse {
+	if r.httpResponseContext == nil {
+		return nil
+	}
+	return r.httpResponseContext.GRPC
+}
+
+// decisionStatusCode is the status cache decisions use: the real one, or a
+// gRPC fetch's 200/500 stand-in.
 func (r *result) decisionStatusCode() int {
-	if r.statusCode == 0 && r.httpResponseContext != nil {
-		return r.httpResponseContext.DecisionStatusCode
+	if g := r.grpcResponse(); r.statusCode == 0 && g != nil {
+		return g.DecisionStatus()
 	}
 	return r.statusCode
 }

@@ -13,20 +13,20 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 )
 
-// partsLoader is a fetch answered by several responses, one per part, as a
-// gRPC fetch of several calls is, with a 0 status and a 200 stand-in.
+// partsLoader is a gRPC fetch of several calls, one per part, all succeeded.
 func partsLoader(t *testing.T, sent http.Header, parts ...string) (*Loader, *result) {
 	t.Helper()
 	ctx := NewContext(context.Background())
 	ctx.SetResponseCache(ResponseCacheOptions{Store: newTestCache(), DefaultTTL: 30 * time.Second, PrivateID: "u1"})
-	rc := &httpclient.ResponseContext{DecisionStatusCode: http.StatusOK, Response: &http.Response{Header: http.Header{}}}
+	g := &httpclient.GRPCResponse{OK: true, Sent: sent}
 	for _, cc := range parts {
 		h := http.Header{}
 		if cc != "" {
 			h.Set("Cache-Control", cc)
 		}
-		rc.ResponseHeaderParts = append(rc.ResponseHeaderParts, h)
+		g.Calls = append(g.Calls, h)
 	}
+	rc := &httpclient.ResponseContext{GRPC: g}
 	res := &result{
 		out:                 []byte(`{"data":{"_entities":[{"__typename":"User","id":1}]}}`),
 		httpResponseContext: rc,
@@ -87,7 +87,7 @@ func TestResponseCacheParts(t *testing.T) {
 
 	t.Run("a part varying on everything is not stored on its own", func(t *testing.T) {
 		loader, res := partsLoader(t, http.Header{}, "public", "max-age=60")
-		res.httpResponseContext.ResponseHeaderParts[1].Set("Vary", "*")
+		res.httpResponseContext.GRPC.Calls[1].Set("Vary", "*")
 		collect(t, loader, res)
 		require.Equal(t, caching.StoreDecisionStored, res.responseCache.Parts[0].StoreDecision)
 		require.Equal(t, caching.StoreDecisionUnusableVary, res.responseCache.Parts[1].StoreDecision)
@@ -115,9 +115,9 @@ func TestResponseCacheParts(t *testing.T) {
 		}, res.responseCache.Parts)
 	})
 
-	t.Run("Authorization a source without HTTP reports sending makes a part private, though the loader did not send it", func(t *testing.T) {
+	t.Run("Authorization in the gRPC metadata sent makes a part private, though the loader did not send it", func(t *testing.T) {
 		loader, res := partsLoader(t, http.Header{}, "s-maxage=20", "max-age=60")
-		res.httpResponseContext.Response.Request = &http.Request{Header: http.Header{"Authorization": {"Bearer x"}}}
+		res.httpResponseContext.GRPC.Sent = http.Header{"Authorization": {"Bearer x"}}
 		prepared := collect(t, loader, res)
 		require.Len(t, prepared.responseCacheItems, 1)
 		require.Equal(t, "pk", prepared.responseCacheItems[0].Key, "stored under the per-user key only")
@@ -125,7 +125,7 @@ func TestResponseCacheParts(t *testing.T) {
 
 	t.Run("a part both varying on everything and private without a per-user key reports the Vary first, as a whole response does", func(t *testing.T) {
 		loader, res := partsLoader(t, http.Header{}, "private, max-age=30", "max-age=60")
-		res.httpResponseContext.ResponseHeaderParts[0].Set("Vary", "*")
+		res.httpResponseContext.GRPC.Calls[0].Set("Vary", "*")
 		prepared := &preparedFetch{res: res, responseCacheKeys: []string{"k"}}
 		require.NoError(t, loader.responseCacheCollect(prepared))
 		require.Equal(t, caching.StoreDecisionUnusableVary, res.responseCache.Parts[0].StoreDecision)
@@ -154,30 +154,32 @@ func TestResponseCacheParts(t *testing.T) {
 		require.Equal(t, caching.StoreDecisionNoDirective, res.responseCache.StoreDecision)
 	})
 
-	t.Run("a 500 stand-in fails the fetch for the cache", func(t *testing.T) {
+	t.Run("a failed gRPC fetch is not cached", func(t *testing.T) {
 		loader, res := partsLoader(t, http.Header{}, "max-age=60")
-		res.httpResponseContext.DecisionStatusCode = http.StatusInternalServerError
+		res.httpResponseContext.GRPC.OK = false
 		prepared := collect(t, loader, res)
 		require.Empty(t, prepared.responseCacheItems)
 		require.Equal(t, caching.StoreDecisionFetchFailed, res.responseCache.StoreDecision)
 	})
 }
 
-func TestResponseInfoFromParts(t *testing.T) {
+func TestResponseInfoFromGRPC(t *testing.T) {
 	part := http.Header{"Cache-Control": {"max-age=60"}}
-	res := &result{httpResponseContext: &httpclient.ResponseContext{
-		DecisionStatusCode:  http.StatusOK,
-		ResponseHeaderParts: []http.Header{part, {}},
-	}}
+	res := &result{httpResponseContext: &httpclient.ResponseContext{GRPC: &httpclient.GRPCResponse{
+		OK:    true,
+		Sent:  http.Header{"Authorization": {"Bearer x"}},
+		Calls: []http.Header{part, {"Cache-Control": {"public"}}},
+	}}}
 	info := newResponseInfo(res)
 	require.Zero(t, info.StatusCode)
-	require.Equal(t, http.StatusOK, info.DecisionStatusCode)
-	require.Equal(t, []http.Header{part, {}}, info.ResponseHeaderParts)
-	info.ResponseHeaderParts[0].Set("Cache-Control", "no-store")
+	require.Nil(t, info.Request, "gRPC has no HTTP request")
+	require.Equal(t, http.StatusOK, info.GRPC.DecisionStatus())
+	require.Equal(t, []string{"max-age=60", "public"}, info.ResponseHeaders.Values("Cache-Control"), "every call's lines")
+	info.GRPC.Calls[0].Set("Cache-Control", "no-store")
 	require.Equal(t, "max-age=60", part.Get("Cache-Control"), "a reader gets its own copy")
 }
 
-// partsDataSource answers as a source without HTTP answering in parts.
+// partsDataSource answers as a gRPC source of two calls.
 type partsDataSource struct {
 	*blockingDataSource
 }
@@ -185,11 +187,10 @@ type partsDataSource struct {
 func (d *partsDataSource) Load(ctx context.Context, headers http.Header, input []byte) ([]byte, error) {
 	d.waitForRelease()
 	if rc := httpclient.GetResponseContext(ctx); rc != nil {
-		rc.DecisionStatusCode = http.StatusOK
-		rc.ResponseHeaderParts = []http.Header{{"Cache-Control": {"max-age=60"}}, {"Cache-Control": {"public"}}}
-		rc.Response = &http.Response{
-			Header:  http.Header{"Cache-Control": {"max-age=60", "public"}},
-			Request: &http.Request{Header: http.Header{"Authorization": {"Bearer ctx"}}},
+		rc.GRPC = &httpclient.GRPCResponse{
+			OK:    true,
+			Sent:  http.Header{"Authorization": {"Bearer ctx"}},
+			Calls: []http.Header{{"Cache-Control": {"max-age=60"}}, {"Cache-Control": {"public"}}},
 		}
 	}
 	return d.data, nil
@@ -237,10 +238,9 @@ func TestResponseCachePartsSingleFlightFollower(t *testing.T) {
 	require.Equal(t, "Bearer ctx", responseCachePolicySent(leaderRes).Get("Authorization"))
 	require.Equal(t, "Bearer ctx", responseCachePolicySent(followerRes).Get("Authorization"),
 		"a follower judges privacy by the leader's request, as the leader does")
-	require.Equal(t, http.StatusOK, follower.DecisionStatusCode)
-	require.Equal(t, leader.ResponseHeaderParts, follower.ResponseHeaderParts)
-	follower.ResponseHeaderParts[0].Set("Cache-Control", "no-store")
-	require.Equal(t, "max-age=60", leader.ResponseHeaderParts[0].Get("Cache-Control"), "a follower gets its own copy")
+	require.Equal(t, leader.GRPC, follower.GRPC)
+	follower.GRPC.Calls[0].Set("Cache-Control", "no-store")
+	require.Equal(t, "max-age=60", leader.GRPC.Calls[0].Get("Cache-Control"), "a follower gets its own copy")
 }
 
 func TestHitLifetimesAnyPublic(t *testing.T) {
@@ -264,17 +264,32 @@ func TestResponseCachePolicySent(t *testing.T) {
 		require.Empty(t, responseCachePolicySent(res).Get("Authorization"))
 	})
 
-	t.Run("a response from a source without HTTP is judged by the request it reports", func(t *testing.T) {
+	t.Run("a gRPC response is judged by the metadata sent", func(t *testing.T) {
 		res := &result{sentHeaders: http.Header{}, httpResponseContext: &httpclient.ResponseContext{
-			DecisionStatusCode: http.StatusOK,
-			Response:           &http.Response{Request: wire},
+			GRPC: &httpclient.GRPCResponse{OK: true, Sent: wire.Header},
 		}}
 		require.Equal(t, "Bearer hook", responseCachePolicySent(res).Get("Authorization"))
 	})
 }
 
-func TestResponseInfoDecisionStatus(t *testing.T) {
-	require.Equal(t, http.StatusNotFound, (&ResponseInfo{StatusCode: http.StatusNotFound, DecisionStatusCode: http.StatusOK}).DecisionStatus())
-	require.Equal(t, http.StatusOK, (&ResponseInfo{DecisionStatusCode: http.StatusOK}).DecisionStatus())
-	require.Zero(t, (&ResponseInfo{}).DecisionStatus())
+func TestGRPCResponseDecisionStatus(t *testing.T) {
+	require.Equal(t, http.StatusOK, (&httpclient.GRPCResponse{OK: true}).DecisionStatus())
+	require.Equal(t, http.StatusInternalServerError, (&httpclient.GRPCResponse{}).DecisionStatus())
+	require.Nil(t, (*httpclient.GRPCResponse)(nil).Clone())
+}
+
+func TestOnFinishedOperationTypeOnlyForGRPC(t *testing.T) {
+	run := func(rc *httpclient.ResponseContext) ast.OperationType {
+		var got ast.OperationType
+		ctx := NewContext(context.Background())
+		ctx.LoaderHooks = &spyLoaderHooks{onFinished: func(ctx context.Context, _ DataSourceInfo, _ *ResponseInfo) {
+			got = GetOperationTypeFromContext(ctx)
+		}}
+		l := &Loader{ctx: ctx, info: &GraphQLResponseInfo{OperationType: ast.OperationTypeMutation}}
+		l.callOnFinished(&result{loaderHookContext: context.Background(), httpResponseContext: rc})
+		return got
+	}
+	require.Equal(t, ast.OperationTypeMutation, run(&httpclient.ResponseContext{GRPC: &httpclient.GRPCResponse{OK: true}}))
+	require.Equal(t, ast.OperationTypeQuery, run(&httpclient.ResponseContext{}), "non-gRPC unchanged")
+	require.Equal(t, ast.OperationTypeQuery, run(nil), "non-gRPC unchanged")
 }

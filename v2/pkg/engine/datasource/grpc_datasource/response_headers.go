@@ -256,15 +256,3 @@ func cacheTags(calls []callTags, entities int, isEntityFetch bool) (flat []strin
 	}
 	return nil, perEntity
 }
-
-// combinedHeaders is every call's headers in one set, as an HTTP response
-// with repeated lines. Cache decisions read the calls' own headers.
-func combinedHeaders(calls []http.Header) http.Header {
-	out := make(http.Header)
-	for _, h := range calls {
-		for name, values := range h {
-			out[name] = append(out[name], values...)
-		}
-	}
-	return out
-}

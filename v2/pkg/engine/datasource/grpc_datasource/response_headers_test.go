@@ -78,7 +78,7 @@ func setupInterceptedGRPCServer(t *testing.T, interceptor grpc.UnaryServerInterc
 }
 
 // loadResponseContext runs query with sent as the request headers and returns
-// what the loader reads in place of an HTTP subgraph's response.
+// what the loader reads: the gRPC response, with no HTTP response or request.
 func loadResponseContext(t *testing.T, conn *grpc.ClientConn, query string, sent http.Header) (*httpclient.ResponseContext, string) {
 	t.Helper()
 	schemaDoc := grpctest.MustGraphQLSchema(t)
@@ -100,14 +100,14 @@ func loadResponseContext(t *testing.T, conn *grpc.ClientConn, query string, sent
 	out, err := ds.Load(ctx, sent, fmt.Appendf(nil, `{"query":%q,"body":{}}`, query))
 	require.NoError(t, err)
 	require.Zero(t, rc.StatusCode, "the reported status stays 0")
-	require.NotNil(t, rc.Response)
-	require.NotNil(t, rc.Response.Request)
-	require.NotNil(t, rc.Response.Request.URL, "readers of a request expect a URL")
+	require.Nil(t, rc.Response, "no HTTP response is made up")
+	require.Nil(t, rc.Request)
+	require.NotNil(t, rc.GRPC)
 	return rc, string(out)
 }
 
 func TestLoadReportsResponse(t *testing.T) {
-	t.Run("one RPC's cache metadata is the response's headers, without transport metadata", func(t *testing.T) {
+	t.Run("one RPC's cache metadata is its call's headers, without transport metadata", func(t *testing.T) {
 		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
 			"QueryUsers": metadata.Pairs("cache-control", "max-age=60", "vary", "x-tenant", "last-modified", "Wed, 01 Jan 2025 00:00:00 GMT", "x-other", "1"),
 		})
@@ -116,37 +116,36 @@ func TestLoadReportsResponse(t *testing.T) {
 			"Cache-Control": {"max-age=60"},
 			"Vary":          {"x-tenant"},
 			"Last-Modified": {"Wed, 01 Jan 2025 00:00:00 GMT"},
-		}, rc.Response.Header)
-		require.Nil(t, rc.ResponseHeaderParts, "one RPC is one response")
+		}, rc.GRPC.Calls[0])
+		require.Len(t, rc.GRPC.Calls, 1, "one RPC is one call")
 	})
 
-	t.Run("a successful fetch counts as 200 for cache decisions", func(t *testing.T) {
+	t.Run("a successful fetch is OK", func(t *testing.T) {
 		conn := setupHeaderGRPCServer(t, nil)
 		rc, _ := loadResponseContext(t, conn, `query { users { id } }`, nil)
-		require.Equal(t, http.StatusOK, rc.DecisionStatusCode)
-		require.Empty(t, rc.Response.Header, "an RPC without metadata is a response without headers")
+		require.True(t, rc.GRPC.OK)
+		require.Empty(t, rc.GRPC.Header(), "an RPC without metadata is a call without headers")
 	})
 
-	t.Run("a failed RPC counts as 500 for cache decisions", func(t *testing.T) {
+	t.Run("a failed RPC is not OK and reports no headers", func(t *testing.T) {
 		conn := setupInterceptedGRPCServer(t, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 			_ = grpc.SetHeader(ctx, metadata.Pairs("cache-control", "max-age=60"))
 			return nil, status.Error(codes.Unavailable, "down")
 		})
 		rc, out := loadResponseContext(t, conn, `query { users { id } }`, nil)
 		require.Contains(t, out, `"errors"`)
-		require.Equal(t, http.StatusInternalServerError, rc.DecisionStatusCode)
-		require.Empty(t, rc.Response.Header)
+		require.False(t, rc.GRPC.OK)
+		require.Empty(t, rc.GRPC.Calls)
 	})
 
-	t.Run("the request the response answers carries the headers sent", func(t *testing.T) {
+	t.Run("the metadata sent is reported", func(t *testing.T) {
 		conn := setupHeaderGRPCServer(t, nil)
 		sent := http.Header{"Authorization": {"Bearer x"}, "Cache-Control": {"no-cache"}}
 		rc, _ := loadResponseContext(t, conn, `query { users { id } }`, sent)
-		require.Equal(t, sent, rc.Response.Request.Header)
-		require.Equal(t, http.MethodPost, rc.Response.Request.Method)
+		require.Equal(t, sent, rc.GRPC.Sent)
 	})
 
-	t.Run("the request carries metadata the context already had, as it was sent", func(t *testing.T) {
+	t.Run("the metadata sent includes what the context already had", func(t *testing.T) {
 		conn := setupHeaderGRPCServer(t, nil)
 		schemaDoc := grpctest.MustGraphQLSchema(t)
 		query := `query { users { id } }`
@@ -163,34 +162,34 @@ func TestLoadReportsResponse(t *testing.T) {
 		ctx, rc := httpclient.InjectResponseContext(ctx)
 		_, err = ds.Load(ctx, http.Header{"X-Tenant": {"a"}}, fmt.Appendf(nil, `{"query":%q,"body":{}}`, query))
 		require.NoError(t, err)
-		require.Equal(t, "Bearer ctx", rc.Response.Request.Header.Get("Authorization"))
-		require.Equal(t, "a", rc.Response.Request.Header.Get("X-Tenant"))
+		require.Equal(t, "Bearer ctx", rc.GRPC.Sent.Get("Authorization"))
+		require.Equal(t, "a", rc.GRPC.Sent.Get("X-Tenant"))
 	})
 
-	t.Run("several RPCs are each reported as their own response", func(t *testing.T) {
+	t.Run("several RPCs are each reported as their own call", func(t *testing.T) {
 		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
 			"QueryUsers":                  metadata.Pairs("cache-control", "private, max-age=30", "vary", "x-user"),
 			"QueryCategories":             metadata.Pairs("cache-control", "public, max-age=60", "vary", "x-tenant"),
 			"ResolveCategoryProductCount": metadata.Pairs("cache-control", "public, max-age=90"),
 		})
 		rc, _ := loadResponseContext(t, conn, `query { categories { id productCount } users { id } }`, nil)
-		got := make([]string, len(rc.ResponseHeaderParts))
-		for i, part := range rc.ResponseHeaderParts {
+		got := make([]string, len(rc.GRPC.Calls))
+		for i, part := range rc.GRPC.Calls {
 			got[i] = part.Get("Cache-Control")
 		}
 		// Program order: the root calls in field order, then the resolver.
 		require.Equal(t, []string{"public, max-age=60", "private, max-age=30", "public, max-age=90"}, got)
-		require.Equal(t, http.StatusOK, rc.DecisionStatusCode)
-		require.ElementsMatch(t, got, rc.Response.Header.Values("Cache-Control"), "the response header holds every call's lines")
+		require.True(t, rc.GRPC.OK)
+		require.ElementsMatch(t, got, rc.GRPC.Header().Values("Cache-Control"), "the combined header holds every call's lines")
 	})
 
-	t.Run("several RPCs where one sends no metadata report a part without headers", func(t *testing.T) {
+	t.Run("several RPCs where one sends no metadata report a call without headers", func(t *testing.T) {
 		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
 			"QueryUsers": metadata.Pairs("cache-control", "max-age=30"),
 		})
 		rc, _ := loadResponseContext(t, conn, `query { categories { id } users { id } }`, nil)
-		require.Len(t, rc.ResponseHeaderParts, 2)
-		got := []string{rc.ResponseHeaderParts[0].Get("Cache-Control"), rc.ResponseHeaderParts[1].Get("Cache-Control")}
+		require.Len(t, rc.GRPC.Calls, 2)
+		got := []string{rc.GRPC.Calls[0].Get("Cache-Control"), rc.GRPC.Calls[1].Get("Cache-Control")}
 		require.ElementsMatch(t, []string{"max-age=30", ""}, got)
 	})
 }
@@ -229,8 +228,8 @@ func loadTagged(t *testing.T, conn *grpc.ClientConn, query, body string, federat
 	require.NoError(t, json.Unmarshal(out, &resp), string(out))
 	require.Empty(t, resp.Errors, string(out))
 	var header http.Header
-	if rc.Response != nil {
-		header = rc.Response.Header
+	if rc.GRPC != nil {
+		header = rc.GRPC.Header()
 	}
 	return resp, header
 }
@@ -521,7 +520,7 @@ func TestReportResponseOfFailedLoad(t *testing.T) {
 	ctx, rc := httpclient.InjectResponseContext(ctx)
 	_, err = ds.Load(ctx, http.Header{"X-Tenant": {"a"}}, []byte(`{}`))
 	require.NoError(t, err)
-	require.Equal(t, http.StatusInternalServerError, rc.DecisionStatusCode)
-	require.Equal(t, "Bearer ctx", rc.Response.Request.Header.Get("Authorization"))
-	require.Equal(t, "a", rc.Response.Request.Header.Get("X-Tenant"), "the forwarded headers, though nothing was sent")
+	require.False(t, rc.GRPC.OK)
+	require.Equal(t, "Bearer ctx", rc.GRPC.Sent.Get("Authorization"))
+	require.Equal(t, "a", rc.GRPC.Sent.Get("X-Tenant"), "the forwarded headers, though nothing was sent")
 }
