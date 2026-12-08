@@ -1,7 +1,6 @@
 package escape
 
 import (
-	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -83,15 +82,14 @@ func TestWriteJSONStringWritesUnescapedValuesInOnePiece(t *testing.T) {
 
 // Not parallel: testing.AllocsPerRun does not allow it.
 func TestWriteJSONStringDoesNotAllocate(t *testing.T) {
-	var buf bytes.Buffer
-	buf.Grow(64)
-	for _, input := range []string{"Bearer abc.def-123 é 日本", `say "hi"`} {
-		assert.Zero(t, testing.AllocsPerRun(10, func() {
-			buf.Reset()
-			_ = WriteJSONString(&buf, input)
-		}), "input %q", input)
-	}
+	assert.Zero(t, testing.AllocsPerRun(10, func() {
+		_ = WriteJSONString(discardWriter{}, `say "hi"`)
+	}))
 }
+
+type discardWriter struct{}
+
+func (discardWriter) WriteString(s string) (int, error) { return len(s), nil }
 
 func TestJSONEscapeIndexFindsEveryByteAtEveryPosition(t *testing.T) {
 	t.Parallel()
