@@ -215,6 +215,26 @@ func TestHttpClientDo(t *testing.T) {
 	})
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestMakeHTTPRequestDecodesHeaderValues(t *testing.T) {
+	var values []string
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		values = req.Header.Values("Authorization")
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	headers := []byte(`{"Authorization":["plain","part\\name","say \"hi\""]}`)
+
+	_, err := makeHTTPRequest(client, t.Context(), nil, []byte("http://example.test"),
+		[]byte(http.MethodGet), headers, nil, nil, false, ContentTypeJSON, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"plain", `part\name`, `say "hi"`}, values)
+}
+
 func TestAssembleGraphQLRequestInput(t *testing.T) {
 	variables := []byte(`{"representations":[$$0$$]}`)
 	query := []byte(`query{me{id}}`)

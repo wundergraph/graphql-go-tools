@@ -174,16 +174,27 @@ func makeHTTPRequest(client *http.Client, ctx context.Context, baseHeaders http.
 
 	if headers != nil {
 		err = jsonparser.ObjectEach(headers, func(key []byte, value []byte, dataType jsonparser.ValueType, offset int) error {
+			var decodeErr error
 			_, err := jsonparser.ArrayEach(value, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
-				if err != nil {
+				if err != nil || decodeErr != nil || len(value) == 0 {
 					return
 				}
-				if len(value) == 0 {
-					return
+
+				var headerValue string
+				if dataType == jsonparser.String {
+					headerValue, decodeErr = jsonparser.ParseString(value)
+					if decodeErr != nil {
+						return
+					}
+				} else {
+					headerValue = string(value)
 				}
-				request.Header.Add(string(key), string(value))
+				request.Header.Add(string(key), headerValue)
 			})
-			return err
+			if err != nil {
+				return err
+			}
+			return decodeErr
 		})
 		if err != nil {
 			return nil, err
