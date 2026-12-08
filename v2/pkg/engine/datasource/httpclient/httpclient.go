@@ -11,7 +11,7 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
-	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/quotes"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 )
 
@@ -94,7 +94,9 @@ func wrapQuotesIfString(b []byte) []byte {
 			return b
 		}
 	}
-	return quotes.WrapBytes(b)
+	quoted := make([]byte, 1, len(b)+2)
+	quoted[0] = '"'
+	return append(escape.JSONString(quoted, string(b)), '"')
 }
 
 func SetInputURL(input, url []byte) []byte {
@@ -218,35 +220,48 @@ func SetInputPath(input, path []byte) []byte {
 	return out
 }
 
-func requestInputParams(input []byte) (url, method, body, headers, queryParams []byte, trace bool) {
-	jsonparser.EachKey(input, func(i int, bytes []byte, valueType jsonparser.ValueType, err error) {
+func requestInputParams(input []byte) (url, method string, body, headers, queryParams []byte, trace bool, err error) {
+	jsonparser.EachKey(input, func(i int, value []byte, valueType jsonparser.ValueType, fieldErr error) {
+		if err != nil {
+			return
+		}
+		if fieldErr != nil {
+			err = fieldErr
+			return
+		}
 		switch i {
 		case 0:
-			url = bytes
+			url, err = escape.JSONValueString(value, valueType)
 		case 1:
-			method = bytes
+			method, err = escape.JSONValueString(value, valueType)
 		case 2:
-			body = bytes
+			body, err = escape.JSONValueBytes(value, valueType)
 		case 3:
-			headers = bytes
+			headers = value
 		case 4:
-			queryParams = bytes
+			queryParams = value
 		case 5:
-			trace = bytes[0] == 't'
+			trace = len(value) != 0 && value[0] == 't'
 		}
 	}, inputPaths...)
 	return
 }
 
 func GetSubscriptionInput(input []byte) (url, header, body []byte) {
-	jsonparser.EachKey(input, func(i int, bytes []byte, valueType jsonparser.ValueType, err error) {
+	jsonparser.EachKey(input, func(i int, value []byte, valueType jsonparser.ValueType, _ error) {
+		if i == 0 || i == 2 {
+			// This accessor has no error return. Preserve the input on a decoding error.
+			if decoded, err := escape.JSONValueBytes(value, valueType); err == nil {
+				value = decoded
+			}
+		}
 		switch i {
 		case 0:
-			url = bytes
+			url = value
 		case 1:
-			header = bytes
+			header = value
 		case 2:
-			body = bytes
+			body = value
 		}
 	}, subscriptionInputPaths...)
 	return

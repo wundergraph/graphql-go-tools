@@ -1,11 +1,30 @@
-// Package escape writes a value so that it keeps its meaning in the format it
-// is written into. Each function names that format.
+// Package escape encodes and decodes escaped content.
 package escape
 
 import (
 	"io"
 	"math/bits"
+
+	"github.com/buger/jsonparser"
 )
+
+// JSONValueString decodes string content returned by jsonparser and preserves
+// the text of other JSON values.
+func JSONValueString(value []byte, valueType jsonparser.ValueType) (string, error) {
+	if valueType == jsonparser.String {
+		return jsonparser.ParseString(value)
+	}
+	return string(value), nil
+}
+
+// JSONValueBytes is like JSONValueString but can reuse the input bytes when
+// there are no escapes to decode.
+func JSONValueBytes(value []byte, valueType jsonparser.ValueType) ([]byte, error) {
+	if valueType == jsonparser.String {
+		return jsonparser.Unescape(value, nil)
+	}
+	return value, nil
+}
 
 // jsonEscapes holds, for each byte that cannot stand for itself inside a JSON
 // string, the sequence to write in its place. The other entries are empty.

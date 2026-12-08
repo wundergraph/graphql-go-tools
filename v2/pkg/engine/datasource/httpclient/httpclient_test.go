@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -231,10 +232,93 @@ func TestMakeHTTPRequestDecodesHeaderValues(t *testing.T) {
 	})}
 	headers := []byte(`{"Authorization":["plain","part\\name","say \"hi\""]}`)
 
-	_, err := makeHTTPRequest(client, t.Context(), nil, []byte("http://example.test"),
-		[]byte(http.MethodGet), headers, nil, nil, false, ContentTypeJSON, 0)
+	_, err := makeHTTPRequest(client, t.Context(), nil, "http://example.test",
+		http.MethodGet, headers, nil, nil, false, ContentTypeJSON, 0)
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"plain", `part\name`, `say "hi"`}, values)
+}
+
+func TestDoDecodesRequestStrings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("URL", func(t *testing.T) {
+		t.Parallel()
+		var value string
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			value = req.URL.Query().Get("value")
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}
+		_, err := Do(client, t.Context(), nil, []byte(`{"url":"http://example.test/?value=part\\name"}`))
+		assert.NoError(t, err)
+		assert.Equal(t, `part\name`, value)
+	})
+
+	t.Run("method and body", func(t *testing.T) {
+		t.Parallel()
+		var method string
+		var body []byte
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			method = req.Method
+			var err error
+			body, err = io.ReadAll(req.Body)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, err
+		})}
+		input := []byte(`{"url":"http://example.test","method":"\u0050OST","body":"say \"hi\"\n"}`)
+		_, err := Do(client, t.Context(), nil, input)
+		assert.NoError(t, err)
+		assert.Equal(t, http.MethodPost, method)
+		assert.Equal(t, "say \"hi\"\n", string(body))
+	})
+}
+
+func TestDoDecodesQueryParams(t *testing.T) {
+	t.Parallel()
+
+	var query url.Values
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		query = req.URL.Query()
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	input := []byte(`{"url":"http://example.test","query_params":[
+		{"name":"filter\u005bname\u005d","value":"part\\name"},
+		{"name":"tag","value":["say \"hi\"",23]},
+		{"name":"text","value":"[123]"}
+	]}`)
+	_, err := Do(client, t.Context(), nil, input)
+	assert.NoError(t, err)
+	assert.Equal(t, url.Values{
+		"filter[name]": {`part\name`},
+		"tag":          {`say "hi"`, "23"},
+		"text":         {"[123]"},
+	}, query)
+}
+
+func TestDoRejectsInvalidQueryEscape(t *testing.T) {
+	t.Parallel()
+
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("request was sent with an invalid query parameter")
+		return nil, nil
+	})}
+	input := []byte(`{"url":"http://example.test","query_params":[{"name":"tag","value":["bad\q","valid"]}]}`)
+	_, err := Do(client, t.Context(), nil, input)
+	assert.Error(t, err)
+}
+
+func TestSetInputURLEscapesLiteral(t *testing.T) {
+	t.Parallel()
+
+	input := SetInputURL(nil, []byte(`http://example.test/?value=part\name`))
+	assert.Equal(t, `{"url":"http://example.test/?value=part\\name"}`, string(input))
+}
+
+func TestGetSubscriptionInputDecodesStrings(t *testing.T) {
+	t.Parallel()
+
+	url, header, body := GetSubscriptionInput([]byte(`{"url":"http:\/\/example.test","header":{"X-Example":["a\\b"]},"body":"say \"hi\""}`))
+	assert.Equal(t, "http://example.test", string(url))
+	assert.Equal(t, `{"X-Example":["a\\b"]}`, string(header))
+	assert.Equal(t, `say "hi"`, string(body))
 }
 
 func TestAssembleGraphQLRequestInput(t *testing.T) {
