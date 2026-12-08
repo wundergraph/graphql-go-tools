@@ -222,6 +222,8 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestMakeHTTPRequestDecodesHeaderValues(t *testing.T) {
+	t.Parallel()
+
 	var values []string
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		values = req.Header.Values("Authorization")
