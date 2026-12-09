@@ -248,20 +248,14 @@ func requestInputParams(input []byte) (url, method string, body, headers, queryP
 }
 
 func GetSubscriptionInput(input []byte) (url, header, body []byte) {
-	jsonparser.EachKey(input, func(i int, value []byte, valueType jsonparser.ValueType, _ error) {
-		if i == 0 || i == 2 {
-			// This accessor has no error return. Preserve the input on a decoding error.
-			if decoded, err := escape.JSONValueBytes(value, valueType); err == nil {
-				value = decoded
-			}
-		}
+	jsonparser.EachKey(input, func(i int, bytes []byte, valueType jsonparser.ValueType, err error) {
 		switch i {
 		case 0:
-			url = value
+			url = bytes
 		case 1:
-			header = value
+			header = bytes
 		case 2:
-			body = value
+			body = bytes
 		}
 	}, subscriptionInputPaths...)
 	return

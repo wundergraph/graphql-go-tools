@@ -312,15 +312,6 @@ func TestSetInputURLEscapesLiteral(t *testing.T) {
 	assert.Equal(t, `{"url":"http://example.test/?value=part\\name"}`, string(input))
 }
 
-func TestGetSubscriptionInputDecodesStrings(t *testing.T) {
-	t.Parallel()
-
-	url, header, body := GetSubscriptionInput([]byte(`{"url":"http:\/\/example.test","header":{"X-Example":["a\\b"]},"body":"say \"hi\""}`))
-	assert.Equal(t, "http://example.test", string(url))
-	assert.Equal(t, `{"X-Example":["a\\b"]}`, string(header))
-	assert.Equal(t, `say "hi"`, string(body))
-}
-
 func TestAssembleGraphQLRequestInput(t *testing.T) {
 	variables := []byte(`{"representations":[$$0$$]}`)
 	query := []byte(`query{me{id}}`)
