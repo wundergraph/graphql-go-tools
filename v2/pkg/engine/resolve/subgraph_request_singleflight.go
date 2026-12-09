@@ -7,6 +7,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/pool"
 )
 
@@ -33,6 +34,8 @@ type SingleFlightItem struct {
 	response []byte
 	// responseHeaders contains the cloned subgraph response headers from the leader's HTTP call
 	responseHeaders http.Header
+	// grpc is the leader's gRPC response, see httpclient.ResponseContext.
+	grpc *httpclient.GRPCResponse
 	// requestHeaders are the leader's wire request headers
 	requestHeaders http.Header
 	// statusCode is the HTTP status code from the leader's subgraph response

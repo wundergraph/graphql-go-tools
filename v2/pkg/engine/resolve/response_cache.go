@@ -13,6 +13,7 @@ import (
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/caching"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 )
 
 // responseCacheEnabled reports whether this request was handed a cache. Whether
@@ -1118,6 +1119,14 @@ func responseCacheHeaders(res *result) http.Header {
 		return nil
 	}
 	return res.httpResponseContext.Response.Header
+}
+
+// grpcResponse is the fetch's gRPC response; nil for any other source.
+func (r *result) grpcResponse() *httpclient.GRPCResponse {
+	if r.httpResponseContext == nil {
+		return nil
+	}
+	return r.httpResponseContext.GRPC
 }
 
 const (

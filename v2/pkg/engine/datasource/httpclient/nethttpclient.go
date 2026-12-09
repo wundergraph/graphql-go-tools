@@ -74,6 +74,8 @@ type ResponseContext struct {
 	StatusCode int
 	Request    *http.Request
 	Response   *http.Response
+	// GRPC is set by a gRPC source instead of Request and Response.
+	GRPC *GRPCResponse
 }
 
 func InjectResponseContext(ctx context.Context) (context.Context, *ResponseContext) {
