@@ -403,6 +403,9 @@ func (i *introspectionVisitor) deprecationReason(directiveRef int) (reason *stri
 	argValue, exists := i.definition.DirectiveArgumentValueByName(directiveRef, []byte(DeprecationReasonArgName))
 	if exists {
 		reasonContent := i.definition.ValueContentString(argValue)
+		if argValue.Kind == ast.ValueKindString && !i.definition.StringValueIsBlockString(argValue.Ref) {
+			reasonContent = i.definition.StringValueAsString(argValue.Ref)
+		}
 		return &reasonContent
 	}
 

@@ -63,6 +63,53 @@ func TestJSONConverter_GraphQLDocument(t *testing.T) {
 	}
 }
 
+func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
+	t.Parallel()
+
+	reasons := func(sdl []byte) []string {
+		definition, report := astparser.ParseGraphqlDocumentBytes(sdl)
+		require.False(t, report.HasErrors(), report.Error())
+		var data Data
+		NewGenerator().Generate(&definition, &report, &data)
+		require.False(t, report.HasErrors(), report.Error())
+
+		var reasons []string
+		for _, fullType := range data.Schema.Types {
+			for _, field := range fullType.Fields {
+				if field.DeprecationReason != nil {
+					reasons = append(reasons, *field.DeprecationReason)
+				}
+			}
+		}
+		return reasons
+	}
+
+	data := Data{Schema: Schema{
+		QueryType: FullType{Name: "Query"},
+		Types: []*FullType{{
+			Kind: OBJECT,
+			Name: "Query",
+			Fields: []Field{
+				{Name: "a", Type: TypeRef{Kind: SCALAR, Name: new("String")}, IsDeprecated: true, DeprecationReason: new(`use "b" or \ instead`)},
+				{Name: "c", Type: TypeRef{Kind: SCALAR, Name: new("String")}, IsDeprecated: true, DeprecationReason: new("use\n\"d\" instead")},
+			},
+		}, {
+			Kind: SCALAR,
+			Name: "String",
+		}},
+	}}
+	introspected, err := json.Marshal(data)
+	require.NoError(t, err)
+
+	converter := JsonConverter{}
+	doc, err := converter.GraphQLDocument(bytes.NewReader(introspected))
+	require.NoError(t, err)
+	sdl := &bytes.Buffer{}
+	require.NoError(t, astprinter.PrintIndent(doc, []byte("  "), sdl))
+
+	assert.Equal(t, []string{`use "b" or \ instead`, "use\n\"d\" instead"}, reasons(sdl.Bytes()), sdl.String())
+}
+
 func BenchmarkJsonConverter_GraphQLDocument(b *testing.B) {
 	introspectedBytes, err := os.ReadFile("./testdata/swapi_introspection_response.json")
 	require.NoError(b, err)

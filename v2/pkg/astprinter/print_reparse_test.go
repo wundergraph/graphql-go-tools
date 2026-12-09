@@ -58,3 +58,34 @@ func FuzzPrintedDocumentParsesAsTheSameDocument(f *testing.F) {
 		require.Equal(t, printed, printedAgain, "%q", input)
 	})
 }
+
+func TestAddedStringArgumentReadsBackAsItsValue(t *testing.T) {
+	t.Parallel()
+
+	values := []string{
+		`plain`,
+		`a "quoted" word`,
+		`a \ backslash`,
+		`ends with a backslash \`,
+		"two\nlines\r\n",
+		`\n is not a line break`,
+	}
+	for _, value := range values {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+
+			doc, report := astparser.ParseGraphqlDocumentString(`{ a }`)
+			require.False(t, report.HasErrors(), report.Error())
+			doc.AddArgumentToField(0, doc.AddStringArgument("b", value))
+
+			printed, err := PrintString(&doc)
+			require.NoError(t, err)
+			reparsed, report := astparser.ParseGraphqlDocumentString(printed)
+			require.False(t, report.HasErrors(), "%q: %s", printed, report.Error())
+
+			require.Len(t, reparsed.Arguments, 1, printed)
+			require.Len(t, reparsed.StringValues, 1, printed)
+			require.Equal(t, value, reparsed.StringValueAsString(0))
+		})
+	}
+}

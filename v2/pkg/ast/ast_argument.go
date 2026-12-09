@@ -213,9 +213,11 @@ func (d *Document) ImportVariableValueArgument(argName, variableName ByteSlice) 
 	return
 }
 
+// AddStringArgument adds an argument with a string value. Backslashes, quotes
+// and line breaks in value are escaped.
 func (d *Document) AddStringArgument(name, value string) int {
 	strValueRef := d.AddStringValue(StringValue{
-		Content: d.Input.AppendInputString(value),
+		Content: d.Input.AppendInputString(stringContentEscaper.Replace(value)),
 	})
 
 	arg := Argument{

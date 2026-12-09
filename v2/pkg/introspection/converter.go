@@ -261,14 +261,19 @@ func (j *JsonConverter) importDefaultValue(defaultValue *string) (out ast.Defaul
 
 func (j *JsonConverter) importDeprecatedDirective(reason *string) (ref int) {
 	var args []int
-	if reason != nil {
-		valueRef := j.doc.ImportStringValue([]byte(*reason), strings.Contains(*reason, "\n"))
+	switch {
+	case reason == nil:
+	case strings.Contains(*reason, "\n"):
+		// A reason with several lines is written as a block string.
+		content := strings.ReplaceAll(*reason, `"""`, `\"""`)
 		value := ast.Value{
 			Kind: ast.ValueKindString,
-			Ref:  valueRef,
+			Ref:  j.doc.ImportStringValue([]byte(content), true),
 		}
 		j.doc.AddValue(value)
 		args = append(args, j.doc.ImportArgument(DeprecationReasonArgName, value))
+	default:
+		args = append(args, j.doc.AddStringArgument(DeprecationReasonArgName, *reason))
 	}
 
 	return j.doc.ImportDirective(DeprecatedDirectiveName, args)

@@ -3,6 +3,7 @@ package ast
 import (
 	"bytes"
 	"slices"
+	"strings"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 )
@@ -32,6 +33,22 @@ func (d *Document) StringValueContentBytes(ref int) ByteSlice {
 
 func (d *Document) StringValueContentString(ref int) string {
 	return unsafebytes.BytesToString(d.StringValueContentBytes(ref))
+}
+
+// Escaping for the content of a regular string.
+var (
+	stringContentEscaper   = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`)
+	stringContentUnescaper = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\n`, "\n", `\r`, "\r")
+)
+
+// StringValueAsString returns the string that a string value holds: its content
+// with the escape sequences \\, \", \n and \r replaced.
+func (d *Document) StringValueAsString(ref int) string {
+	content := d.StringValueContentString(ref)
+	if strings.IndexByte(content, '\\') == -1 {
+		return content
+	}
+	return stringContentUnescaper.Replace(content)
 }
 
 func (d *Document) StringValueIsBlockString(ref int) bool {
