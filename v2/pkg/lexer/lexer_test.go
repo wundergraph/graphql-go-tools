@@ -245,6 +245,18 @@ func TestLexer_Peek_Read(t *testing.T) {
 	t.Run("complex block string with carriage return", func(t *testing.T) {
 		run("\"\"\"block string uses \\\"\"\"\r\n\"\"\"", mustRead(keyword.BLOCKSTRING, "block string uses \\\"\"\""))
 	})
+	t.Run("block string with a final backslash", func(t *testing.T) {
+		run(`"""foo\  """`, mustRead(keyword.BLOCKSTRING, `foo\`))
+	})
+	t.Run("block string with a final quote", func(t *testing.T) {
+		run(`"""foo " """`, mustRead(keyword.BLOCKSTRING, `foo "`))
+	})
+	t.Run("block string with backslashes", func(t *testing.T) {
+		run(`"""\foo\\"bar"""`, mustRead(keyword.BLOCKSTRING, `\foo\\"bar`))
+	})
+	t.Run("string with a null byte", func(t *testing.T) {
+		run("\"foo\x00bar\"", mustRead(keyword.STRING, "foo\x00bar"))
+	})
 	t.Run("read block string with leading/trailing whitespace combination", func(t *testing.T) {
 		run(`	"""	 	 
 						foo

@@ -2,6 +2,8 @@
 package lexer
 
 import (
+	"bytes"
+
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/keyword"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/runes"
@@ -333,60 +335,47 @@ func (l *Lexer) byteIsWhitespace(r byte) bool {
 	}
 }
 
+// readBlockString reads a block string after its opening quotes, see
+// https://spec.graphql.org/draft/#BlockString. The literal is the text without
+// the whitespace around it.
 func (l *Lexer) readBlockString(tok *token.Token) {
 	tok.Keyword = keyword.BLOCKSTRING
 
 	tok.SetStart(l.input.InputPosition, l.input.TextPosition)
 	tok.TextPosition.CharStart -= 3
 
-	escaped := false
 	quoteCount := 0
-	whitespaceCount := 0
-	reachedFirstNonWhitespace := false
-	leadingWhitespaceToken := 0
+	closed := false
 
-	for {
-		next := l.readRune()
-		switch next {
-		case runes.SPACE, runes.TAB, runes.CARRIAGERETURN, runes.LINETERMINATOR:
-			escaped = false
-			quoteCount = 0
-			whitespaceCount++
-		case runes.EOF:
-			tok.SetEnd(l.input.InputPosition, l.input.TextPosition)
-			tok.Literal.Start += uint32(leadingWhitespaceToken)
-			tok.Literal.End -= uint32(whitespaceCount)
-			return
+	// A null byte is content, so the end of the input is found by position.
+	for !closed && l.input.InputPosition < l.input.Length {
+		switch l.readRune() {
 		case runes.QUOTE:
-			if escaped {
-				escaped = !escaped
-				continue
-			}
-
 			quoteCount++
-
-			if quoteCount == 3 {
-				tok.SetEnd(l.input.InputPosition-3, l.input.TextPosition)
-				tok.Literal.Start += uint32(leadingWhitespaceToken)
-				tok.Literal.End -= uint32(whitespaceCount)
-				return
-			}
-
+			closed = quoteCount == 3
 		case runes.BACKSLASH:
-			escaped = !escaped
 			quoteCount = 0
-			whitespaceCount = 0
-		default:
-			if !reachedFirstNonWhitespace {
-				reachedFirstNonWhitespace = true
-				leadingWhitespaceToken = whitespaceCount
+			if l.peekEquals(false, runes.QUOTE, runes.QUOTE, runes.QUOTE) {
+				l.swallowAmount(3)
 			}
-			escaped = false
+		default:
 			quoteCount = 0
-			whitespaceCount = 0
 		}
 	}
+
+	end := l.input.InputPosition
+	if closed {
+		end -= 3
+	}
+	tok.SetEnd(end, l.input.TextPosition)
+
+	content := l.input.RawBytes[tok.Literal.Start:end]
+	text := bytes.TrimLeft(content, blockStringWhitespace)
+	tok.Literal.Start += uint32(len(content) - len(text))
+	tok.Literal.End = tok.Literal.Start + uint32(len(bytes.TrimRight(text, blockStringWhitespace)))
 }
+
+const blockStringWhitespace = " \t\r\n"
 
 func (l *Lexer) readSingleLineString(tok *token.Token) {
 	tok.Keyword = keyword.STRING
@@ -397,13 +386,15 @@ func (l *Lexer) readSingleLineString(tok *token.Token) {
 	escaped := false
 
 	for {
+		// A null byte is content, so the end of the input is found by position.
+		if l.input.InputPosition >= l.input.Length {
+			tok.SetEnd(l.input.InputPosition, l.input.TextPosition)
+			return
+		}
 		next := l.readRune()
 		switch next {
 		case runes.SPACE, runes.TAB:
 			escaped = false
-		case runes.EOF:
-			tok.SetEnd(l.input.InputPosition, l.input.TextPosition)
-			return
 		case runes.QUOTE, runes.CARRIAGERETURN, runes.LINETERMINATOR:
 			if escaped {
 				escaped = !escaped

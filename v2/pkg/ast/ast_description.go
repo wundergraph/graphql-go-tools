@@ -6,7 +6,6 @@ import (
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/position"
-	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/runes"
 )
 
 type Description struct {
@@ -16,70 +15,41 @@ type Description struct {
 	Position      position.Position
 }
 
+// PrintDescription writes a description indented to depth. A block string gets
+// its quotes and each line on a line of their own. Indentation beyond what the
+// lines share is kept, e.g. for a code block.
 func (d *Document) PrintDescription(description Description, indent []byte, depth int, writer io.Writer) error {
 	w := &printWriter{w: writer}
-	for range depth {
-		w.emit(indent)
-	}
-	if description.IsBlockString {
-		w.emit(literal.QUOTE)
-		w.emit(literal.QUOTE)
-		w.emit(literal.QUOTE)
-		w.emit(literal.LINETERMINATOR)
-		for range depth {
-			w.emit(indent)
-		}
-	} else {
-		w.emit(literal.QUOTE)
-	}
+	w.emitIndent(indent, depth)
 
 	content := d.Input.ByteSlice(description.Content)
-
-	// The lexer preserves the source-level indentation on every line after the
-	// first, so before re-emitting we strip the common indent of lines 1+
-	// (per the BlockStringValue() canonicalization in the GraphQL spec). The
-	// per-line depth prefix is then added back below. This preserves any
-	// deliberate inner indentation — e.g. code blocks inside a description.
-	commonIndent := max(commonBlockStringIndent(splitBytesIntoLines(content)), 0)
-
-	skipWhitespace := false
-	skippedBytes := 0
-	for i := range content {
-		if skipWhitespace && skippedBytes < commonIndent {
-			switch content[i] {
-			case runes.TAB, runes.SPACE:
-				skippedBytes++
-				continue
-			}
-		}
-
-		switch content[i] {
-		case runes.LINETERMINATOR:
-			skipWhitespace = true
-			skippedBytes = 0
-		default:
-			if skipWhitespace {
-				for range depth {
-					w.emit(indent)
-				}
-				skipWhitespace = false
-			}
-		}
-		w.emit(content[i : i+1])
+	if !description.IsBlockString {
+		w.emit(literal.QUOTE)
+		w.emit(content)
+		w.emit(literal.QUOTE)
+		return w.err
 	}
-	if description.IsBlockString {
+
+	w.emit(blockQuotes)
+	w.emit(literal.LINETERMINATOR)
+	lines := splitBytesIntoLines(content)
+	commonIndent := max(commonBlockStringIndent(lines), 0)
+	for i, line := range lines {
+		if i > 0 {
+			line = line[min(len(line), commonIndent):]
+		}
+		if len(line) > 0 {
+			w.emitIndent(indent, depth)
+			w.emit(line)
+		}
 		w.emit(literal.LINETERMINATOR)
-		for range depth {
-			w.emit(indent)
-		}
-		w.emit(literal.QUOTE)
-		w.emit(literal.QUOTE)
-		w.emit(literal.QUOTE)
-	} else {
-		w.emit(literal.QUOTE)
 	}
+	w.emitIndent(indent, depth)
+	w.emit(blockQuotes)
 	return w.err
 }
+
+var blockQuotes = []byte(`"""`)
 
 func (d *Document) ImportDescription(desc string) (description Description) {
 	if desc == "" {

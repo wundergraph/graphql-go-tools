@@ -253,7 +253,11 @@ func (d *Document) PrintValue(value Value, writer io.Writer) error {
 			w.emit(literal.QUOTE)
 			w.emit(literal.QUOTE)
 		}
-		w.emit(d.Input.ByteSlice(d.StringValues[value.Ref].Content))
+		content := d.Input.ByteSlice(d.StringValues[value.Ref].Content)
+		w.emit(content)
+		if isBlockString && blockStringNeedsTrailingSpace(content) {
+			w.emit(literal.SPACE)
+		}
 		w.emit(literal.QUOTE)
 		if isBlockString {
 			w.emit(literal.QUOTE)
@@ -360,4 +364,18 @@ func (d *Document) GetBooleanValue(value Value) (out, valid bool) {
 	default:
 		return false, false
 	}
+}
+
+// blockStringNeedsTrailingSpace reports whether the content of a block string
+// is printed with a space after it.
+func blockStringNeedsTrailingSpace(content []byte) bool {
+	if bytes.HasSuffix(content, literal.BACKSLASH) {
+		return true
+	}
+	withoutQuotes := bytes.TrimRight(content, `"`)
+	quotes := len(content) - len(withoutQuotes)
+	if quotes == 3 && bytes.HasSuffix(withoutQuotes, literal.BACKSLASH) {
+		return false
+	}
+	return quotes > 0
 }

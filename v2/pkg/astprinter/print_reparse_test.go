@@ -1,0 +1,60 @@
+package astprinter
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/astparser"
+)
+
+func stringContents(doc *ast.Document) []string {
+	contents := make([]string, 0, len(doc.StringValues))
+	for ref := range doc.StringValues {
+		contents = append(contents, doc.StringValueContentString(ref))
+	}
+	return contents
+}
+
+// A printed document must parse back with the same strings and print as the
+// same text. The seeds run as regular tests.
+func FuzzPrintedDocumentParsesAsTheSameDocument(f *testing.F) {
+	seeds := []string{
+		`{ a(b: "c \" d \\") }`,
+		"{ a(b: \"\"\"\n  two\n  lines\n\"\"\") }",
+		`{ a(b: """c "d" \ e \""" f""") }`,
+		`{ a(b: """c\ """) }`,
+		`{ a(b: """c" """) }`,
+		`{ a(b: """ " """) }`,
+		`{ a(b: """\""" c""") }`,
+		`{ a(b: """c " """) }`,
+		`{ a(b: """c\"""" """) }`,
+		"{ a(b: \"c\x00d\") }",
+		`"""a""" query { b }`,
+		"\"\"\"a\n  \r b\"\"\" type C",
+		"\"a\\\n  b\" type C",
+		"\"\"\"\n  one\n    two\\ \n\"\"\" query A(\"b \\\" c\" $d: Int) { e }",
+		"type A { \"\"\"  b\"\"\" c(\"\"\"\n d \\\"\"\" e \n\n\"\"\" f: Int): Int }",
+	}
+	for _, seed := range seeds {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		first, report := astparser.ParseGraphqlDocumentString(input)
+		if report.HasErrors() {
+			return
+		}
+		printed, err := PrintString(&first)
+		if err != nil {
+			return
+		}
+		second, report := astparser.ParseGraphqlDocumentString(printed)
+		require.False(t, report.HasErrors(), "%q printed as %q: %s", input, printed, report.Error())
+		require.Equal(t, stringContents(&first), stringContents(&second), "%q printed as %q", input, printed)
+
+		printedAgain, err := PrintString(&second)
+		require.NoError(t, err)
+		require.Equal(t, printed, printedAgain, "%q", input)
+	})
+}
