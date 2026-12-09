@@ -551,7 +551,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := responseCachePolicy(res, sub.ttl, prepared.responseCachePrivateKeys != nil)
+	policy := responseCachePolicy(res, sub.ttl, prepared.responseCachePrivateKeys != nil, l.ctx.responseCache.mergePolicies)
 	if policy.Decision != caching.StoreDecisionStored {
 		res.responseCache.StoreDecision = policy.Decision
 		return nil
@@ -853,7 +853,7 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
 	// Merged fetches are GraphQL only, so never answered in parts.
-	policy := responseCachePolicy(res, sub.ttl, true)
+	policy := responseCachePolicy(res, sub.ttl, true, l.ctx.responseCache.mergePolicies)
 	headerDecision := policy.Decision
 
 	// One Vary as well: what the merged answer varied on covers every entry in
@@ -1152,10 +1152,10 @@ func responseCacheHeaders(res *result) http.Header {
 	return res.httpResponseContext.Response.Header
 }
 
-// responseCachePolicy is what the response allows; for a gRPC fetch of
-// several calls, the most restrictive of each alone, each kept in
-// responseCache.Parts.
-func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool) caching.CachePolicy {
+// responseCachePolicy is what the response allows. A gRPC fetch of several
+// calls reads each alone, keeps each in responseCache.Parts, and is stored
+// only if all are, as merge makes them one.
+func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool, merge ResponseCachePolicyMerge) caching.CachePolicy {
 	sent := responseCachePolicySent(res)
 	if g := res.grpcResponse(); g != nil && len(g.Calls) > 1 {
 		policies := make([]caching.CachePolicy, len(g.Calls))
@@ -1175,9 +1175,29 @@ func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool
 			}
 			res.responseCache.Parts[i] = outcome
 		}
-		return caching.MostRestrictive(policies)
+		return mergeParts(policies, merge)
 	}
 	return caching.CachePolicyOf(responseCacheHeaders(res), sent, defaultTTL)
+}
+
+// mergeParts is the earliest reason any part is not stored, else merge's
+// policy of them all.
+func mergeParts(policies []caching.CachePolicy, merge ResponseCachePolicyMerge) caching.CachePolicy {
+	decision := caching.StoreDecisionStored
+	for _, p := range policies {
+		if p.Decision != caching.StoreDecisionStored && (decision == caching.StoreDecisionStored || p.Decision < decision) {
+			decision = p.Decision
+		}
+	}
+	if decision != caching.StoreDecisionStored {
+		return caching.CachePolicy{Decision: decision}
+	}
+	if merge == nil {
+		return caching.CachePolicy{Decision: caching.StoreDecisionUnmergedParts}
+	}
+	out := merge(policies)
+	out.Decision = caching.StoreDecisionStored
+	return out
 }
 
 // responseCachePolicySent is the request a response answered, for its privacy:

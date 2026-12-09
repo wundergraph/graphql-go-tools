@@ -34,6 +34,9 @@ const (
 	StoreDecisionUnusableVary                             // unusable_vary
 	StoreDecisionPrivateWithoutID                         // private_without_id
 	StoreDecisionNoEntity                                 // no_entity
+	// StoreDecisionUnmergedParts is a response of several parts with no merge
+	// configured to make them one entry.
+	StoreDecisionUnmergedParts // unmerged_parts
 )
 
 // CacheableStatus reports whether a response with this status may be stored:
@@ -132,49 +135,6 @@ func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePol
 	}
 	p.ClientTTL = min(max(p.ClientTTL, 0), ttl)
 	return p
-}
-
-// MostRestrictive is one entry's policy from several responses, each read
-// by CachePolicyOf: not stored if any is not, for the earliest reason; else
-// the shortest lifetime, private if any, public only if all. Clients get the
-// shortest lifetime any response gave them, as across fetches.
-func MostRestrictive(policies []CachePolicy) CachePolicy {
-	if len(policies) == 0 {
-		return CachePolicy{Decision: StoreDecisionNoDirective}
-	}
-	out := policies[0]
-	for _, p := range policies {
-		if p.Decision != StoreDecisionStored && (out.Decision == StoreDecisionStored || p.Decision < out.Decision) {
-			out.Decision = p.Decision
-		}
-	}
-	if out.Decision != StoreDecisionStored {
-		return CachePolicy{Decision: out.Decision}
-	}
-	for _, p := range policies[1:] {
-		out.TTL = min(out.TTL, p.TTL)
-		out.Public = out.Public && p.Public
-		out.AnyPublic = out.AnyPublic || p.AnyPublic
-		out.Private = out.Private || p.Private
-	}
-	// A shared-only response gives clients nothing to take the minimum of.
-	out.ClientTTL, out.SharedOnly = 0, true
-	for _, p := range policies {
-		if p.SharedOnly {
-			continue
-		}
-		if out.SharedOnly || p.ClientTTL < out.ClientTTL {
-			out.ClientTTL = p.ClientTTL
-		}
-		out.SharedOnly = false
-	}
-	if out.Private {
-		out.SharedOnly = false
-		out.Public = false
-		out.AnyPublic = false
-	}
-	out.ClientTTL = min(out.ClientTTL, out.TTL)
-	return out
 }
 
 // expiresTTL is what Expires leaves after spent: Expires less Date, or less

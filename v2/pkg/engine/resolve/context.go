@@ -290,6 +290,8 @@ type responseCache struct {
 	// records that one was refused. Fetches run in parallel.
 	onlyIfCached bool
 	unsatisfied  atomic.Bool
+	// mergePolicies makes one policy of a fetch's stored parts.
+	mergePolicies ResponseCachePolicyMerge
 }
 
 // responseCacheFor is the cache's settings for a subgraph, or false when nothing
@@ -390,7 +392,14 @@ type ResponseCacheOptions struct {
 	OnlyIfCached bool
 	// TraceDetails adds the caller's view of the request's surrogate keys to ART.
 	TraceDetails func(surrogateKeys []caching.SurrogateKey) any
+	// MergePolicies makes one entry's policy of a fetch answered in parts.
+	// Nil leaves such fetches unstored.
+	MergePolicies ResponseCachePolicyMerge
 }
+
+// ResponseCachePolicyMerge makes one policy of several stored parts: the
+// calls of one gRPC fetch, each read by caching.CachePolicyOf.
+type ResponseCachePolicyMerge func(parts []caching.CachePolicy) caching.CachePolicy
 
 // ResponseCacheSubgraphOptions is the cache's settings for one subgraph.
 type ResponseCacheSubgraphOptions struct {
@@ -416,6 +425,7 @@ func (c *Context) SetResponseCache(opts ResponseCacheOptions) {
 		subgraphs:       opts.Subgraphs,
 		onlyIfCached:    opts.OnlyIfCached,
 		traceDetails:    opts.TraceDetails,
+		mergePolicies:   opts.MergePolicies,
 	}
 	if opts.DefaultDisabled {
 		// Nothing is keyed by it, so it must not keep users apart either.
