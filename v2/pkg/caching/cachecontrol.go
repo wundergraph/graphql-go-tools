@@ -34,8 +34,8 @@ const (
 	StoreDecisionUnusableVary                             // unusable_vary
 	StoreDecisionPrivateWithoutID                         // private_without_id
 	StoreDecisionNoEntity                                 // no_entity
-	// StoreDecisionUnmergedParts is a response of several parts, which are
-	// not merged into one entry.
+	// StoreDecisionUnmergedParts is a response of several parts with no merge
+	// configured to make them one entry.
 	StoreDecisionUnmergedParts // unmerged_parts
 )
 
@@ -65,6 +65,8 @@ type CachePolicy struct {
 
 	// Public is the response's own public directive.
 	Public bool
+	// AnyPublic is whether any response said public; Public for one.
+	AnyPublic bool
 	// Private is stored per user only: private, or a request with
 	// Authorization the response did not allow to be shared.
 	Private bool
@@ -117,7 +119,7 @@ func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePol
 		return CachePolicy{Decision: StoreDecisionNoLifetime}
 	}
 
-	p := CachePolicy{Decision: StoreDecisionStored, TTL: ttl, Public: cc.Public, Private: private}
+	p := CachePolicy{Decision: StoreDecisionStored, TTL: ttl, Public: cc.Public, AnyPublic: cc.Public, Private: private}
 	// A client's lifetime is max-age, else Expires; s-maxage is for shared
 	// caches only (RFC 9111 §5.2.2.10).
 	switch {
