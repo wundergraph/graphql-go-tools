@@ -34,6 +34,9 @@ const (
 	StoreDecisionUnusableVary                             // unusable_vary
 	StoreDecisionPrivateWithoutID                         // private_without_id
 	StoreDecisionNoEntity                                 // no_entity
+	// StoreDecisionUnmergedParts is a response of several parts, which are
+	// not merged into one entry.
+	StoreDecisionUnmergedParts // unmerged_parts
 )
 
 // CacheableStatus reports whether a response with this status may be stored:
