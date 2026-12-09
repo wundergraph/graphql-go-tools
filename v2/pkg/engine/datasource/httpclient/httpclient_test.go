@@ -332,6 +332,19 @@ func TestAssembleGraphQLRequestInput(t *testing.T) {
 	})
 }
 
+func TestAssembleGraphQLRequestInputEscapesOperationText(t *testing.T) {
+	t.Parallel()
+
+	query := []byte(`{a @b(c: "{{ name }} $$0$$")}`)
+	variables := []byte(`{"d":$$0$$}`)
+
+	input := AssembleGraphQLRequestInput(variables, query, []byte(`{"Authorization":["{{ .request.headers.Authorization }}"]}`), "https://example.com/graphql", "POST")
+	assert.Equal(t,
+		`{"method":"POST","url":"https://example.com/graphql","header":{"Authorization":["{{ .request.headers.Authorization }}"]},"body":{"query":"{a @b(c: \"{\u007b name }} $\u00240$\u0024\")}","variables":{"d":$$0$$}}}`,
+		string(input),
+	)
+}
+
 func TestAssembleGraphQLRequestInputSplitVariables(t *testing.T) {
 	query := []byte(`query{me{id}}`)
 
