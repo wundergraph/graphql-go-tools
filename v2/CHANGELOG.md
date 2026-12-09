@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.35.3](https://github.com/wundergraph/graphql-go-tools/compare/v2.35.2...v2.35.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* **caching:** bump response cache key format version to 4 ([#1801](https://github.com/wundergraph/graphql-go-tools/issues/1801)) ([adb9ade](https://github.com/wundergraph/graphql-go-tools/commit/adb9ade343b8d6f53d4b95a812298c80d46137f0))
+
 ## [2.35.2](https://github.com/wundergraph/graphql-go-tools/compare/v2.35.1...v2.35.2) (2026-12-03)
 
 
