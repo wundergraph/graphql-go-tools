@@ -945,9 +945,8 @@ type subscriptionState struct {
 	id        SubscriptionIdentifier
 	heartbeat bool
 	completed chan struct{}
-	// onEnd is a snapshot of ctx.OnSubscriptionEnd taken at registration.
-	// Reading the callback from ctx at done() time would race with Context.Free()
-	// freeing the request context after the sync caller unblocks on completed.
+	// onEnd is the callback given to ResolveGraphQLSubscription or
+	// AsyncResolveGraphQLSubscription. It runs once, when this subscription is removed.
 	onEnd func()
 	// writeMu protects all writes to writer (Complete, Error, Write, Flush, Heartbeat).
 	// Paired with the removed atomic to prevent writes after removal.
@@ -1225,7 +1224,7 @@ func (r *Resolver) addSubscription(triggerID uint64, add *addSubscription) error
 		writer:    add.writer,
 		id:        add.id,
 		completed: add.completed,
-		onEnd:     add.ctx.OnSubscriptionEnd,
+		onEnd:     add.onEnd,
 	}
 	if add.ctx.ExecutionOptions.SendHeartbeat {
 		s.heartbeat = true
@@ -1794,13 +1793,17 @@ func hashNegotiatedParams(negotiated NegotiatedParams, xxh *xxhash.Digest) {
 // or trigger preparation) are written to the client as a GraphQL error and nil is returned.
 // Everything else is returned as an error and nothing is written to the client.
 // Negotiate errors come from the data source and are returned as-is, so callers decide whether to expose them.
-func (r *Resolver) ResolveGraphQLSubscription(ctx *Context, subscription *GraphQLSubscription, writer SubscriptionResponseWriter) error {
+//
+// onEnd, if not nil, runs once after this subscription is removed from the resolver, or after
+// setup ends without registering it. It is not called for a shared trigger's other subscribers.
+// It must not block indefinitely.
+func (r *Resolver) ResolveGraphQLSubscription(ctx *Context, subscription *GraphQLSubscription, writer SubscriptionResponseWriter, onEnd func()) error {
 	// A terminal response or setup error can return before a subscriber is
 	// registered. In that case there is no state to close later.
 	registered := false
 	defer func() {
-		if !registered && ctx.OnSubscriptionEnd != nil {
-			ctx.OnSubscriptionEnd()
+		if !registered && onEnd != nil {
+			onEnd()
 		}
 	}()
 	if subscription.Trigger.Source == nil {
@@ -1894,6 +1897,7 @@ func (r *Resolver) ResolveGraphQLSubscription(ctx *Context, subscription *GraphQ
 		completed:  completed,
 		sourceName: subscription.Trigger.SourceName,
 		headers:    headers,
+		onEnd:      onEnd,
 	}); err != nil {
 		return err
 	}
@@ -1931,13 +1935,16 @@ func (r *Resolver) ResolveGraphQLSubscription(ctx *Context, subscription *GraphQ
 // AsyncResolveGraphQLSubscription registers a subscription and returns without waiting for it to end.
 // Errors are handled as in ResolveGraphQLSubscription; additionally, a canceled ctx is returned
 // as an error before anything starts.
-func (r *Resolver) AsyncResolveGraphQLSubscription(ctx *Context, subscription *GraphQLSubscription, writer SubscriptionResponseWriter, id SubscriptionIdentifier) (err error) {
+//
+// onEnd is called as in ResolveGraphQLSubscription. When setup ends without registering the
+// subscription, onEnd runs before this function returns.
+func (r *Resolver) AsyncResolveGraphQLSubscription(ctx *Context, subscription *GraphQLSubscription, writer SubscriptionResponseWriter, id SubscriptionIdentifier, onEnd func()) (err error) {
 	// A terminal response or setup error can return before a subscriber is
 	// registered. In that case there is no state to close later.
 	registered := false
 	defer func() {
-		if !registered && ctx.OnSubscriptionEnd != nil {
-			ctx.OnSubscriptionEnd()
+		if !registered && onEnd != nil {
+			onEnd()
 		}
 	}()
 	if subscription.Trigger.Source == nil {
@@ -2024,6 +2031,7 @@ func (r *Resolver) AsyncResolveGraphQLSubscription(ctx *Context, subscription *G
 		completed:  make(chan struct{}),
 		sourceName: subscription.Trigger.SourceName,
 		headers:    headers,
+		onEnd:      onEnd,
 	})
 	registered = err == nil
 	return err
@@ -2080,7 +2088,7 @@ func (s *subscriptionUpdater) Update(data []byte, md *SubscriptionUpdateMetadata
 	}
 	failed := s.resolver.handleTriggerUpdate(s.triggerID, data, md)
 	s.mu.Unlock()
-	// Run removals outside mu so OnSubscriptionEnd callbacks do not fire under
+	// Run removals outside mu so onEnd callbacks do not fire under
 	// the updater mutex. Event serialization is preserved because handleTriggerUpdate
 	// (including wg.Wait for fan-out updates) completed under mu.
 	for _, subID := range failed {
@@ -2162,7 +2170,7 @@ func (s *subscriptionUpdater) Done() {
 		fmt.Printf("resolver:subscription_updater:done:%d\n", s.triggerID)
 	}
 	s.mu.Unlock()
-	// Release mu before trigger teardown so OnSubscriptionEnd callbacks fired
+	// Release mu before trigger teardown so onEnd callbacks fired
 	// from closeSubs do not run while the updater mutex is held.
 	s.resolver.doneTriggerFromUpdater(s.triggerID)
 }
@@ -2180,7 +2188,7 @@ func (s *subscriptionUpdater) CloseSubscription(id SubscriptionIdentifier) {
 		fmt.Printf("resolver:subscription_updater:close:%d\n", s.triggerID)
 	}
 	s.mu.Unlock()
-	// Release mu before UnsubscribeSubscription so the OnSubscriptionEnd
+	// Release mu before UnsubscribeSubscription so the onEnd
 	// callback fired from closeSubs does not run while the updater mutex is held.
 	_ = s.resolver.UnsubscribeSubscription(id)
 }
@@ -2194,6 +2202,7 @@ type addSubscription struct {
 	completed  chan struct{}
 	sourceName string
 	headers    http.Header
+	onEnd      func()
 }
 
 // SubscriptionUpdateMetadata carries optional data that accompanies a subscription update.

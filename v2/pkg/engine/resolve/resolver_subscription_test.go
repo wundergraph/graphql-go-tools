@@ -188,9 +188,8 @@ func TestEventLoop(t *testing.T) {
 	subscriptionCtx := &Context{}
 	subscriptionCtx = subscriptionCtx.WithContext(context.Background())
 	var endCount atomic.Int64
-	subscriptionCtx.OnSubscriptionEnd = func() { endCount.Add(1) }
 
-	err := resolver.ResolveGraphQLSubscription(subscriptionCtx, subscription, writer)
+	err := resolver.ResolveGraphQLSubscription(subscriptionCtx, subscription, writer, func() { endCount.Add(1) })
 	require.NoError(t, err)
 
 	writer.mu.Lock()
@@ -222,7 +221,6 @@ func TestSubscriptionEndCallbackIsPerSubscriberOnSharedTrigger(t *testing.T) {
 	var firstEnds, secondEnds atomic.Int64
 	newState := func(id SubscriptionIdentifier, onEnd func()) *subscriptionState {
 		ctx := NewContext(context.Background())
-		ctx.OnSubscriptionEnd = onEnd
 		return &subscriptionState{triggerID: triggerID, ctx: ctx, id: id, completed: make(chan struct{}), onEnd: onEnd}
 	}
 	first := newState(firstID, func() { firstEnds.Add(1) })
@@ -248,8 +246,7 @@ func TestAsyncSubscriptionEndCallbackOnSetupFailure(t *testing.T) {
 	resolver := New(t.Context(), ResolverOptions{MaxConcurrency: 1})
 	ctx := NewContext(context.Background())
 	var ends atomic.Int64
-	ctx.OnSubscriptionEnd = func() { ends.Add(1) }
-	err := resolver.AsyncResolveGraphQLSubscription(ctx, &GraphQLSubscription{}, &FakeSubscriptionWriter{}, SubscriptionIdentifier{})
+	err := resolver.AsyncResolveGraphQLSubscription(ctx, &GraphQLSubscription{}, &FakeSubscriptionWriter{}, SubscriptionIdentifier{}, func() { ends.Add(1) })
 	require.ErrorContains(t, err, "no data source found")
 	require.Equal(t, int64(1), ends.Load())
 }
@@ -258,8 +255,7 @@ func TestSyncSubscriptionEndCallbackOnSetupFailure(t *testing.T) {
 	resolver := New(t.Context(), ResolverOptions{MaxConcurrency: 1})
 	ctx := NewContext(context.Background())
 	var ends atomic.Int64
-	ctx.OnSubscriptionEnd = func() { ends.Add(1) }
-	err := resolver.ResolveGraphQLSubscription(ctx, &GraphQLSubscription{}, &FakeSubscriptionWriter{})
+	err := resolver.ResolveGraphQLSubscription(ctx, &GraphQLSubscription{}, &FakeSubscriptionWriter{}, func() { ends.Add(1) })
 	require.ErrorContains(t, err, "no data source found")
 	require.Equal(t, int64(1), ends.Load())
 }
