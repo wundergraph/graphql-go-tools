@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/tidwall/sjson"
+
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 )
