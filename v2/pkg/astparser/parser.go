@@ -692,7 +692,7 @@ func (p *Parser) parseStringValue() (ref int, pos position.Position) {
 		BlockString: value.Keyword == keyword.BLOCKSTRING,
 	}
 
-	return p.document.AddParsedStringValue(stringValue), value.TextPosition
+	return p.document.AddStringValue(stringValue), value.TextPosition
 }
 
 func (p *Parser) parseObjectTypeDefinition(description *ast.Description) {
@@ -925,6 +925,9 @@ func (p *Parser) ParseType() (ref int) {
 
 func (p *Parser) parseDescription() ast.Description {
 	tok := p.read()
+	if tok.Keyword == keyword.BLOCKSTRING {
+		tok.Literal = p.document.BlockStringDescriptionContent(tok.Literal)
+	}
 	return ast.Description{
 		IsDefined:     true,
 		Content:       tok.Literal,

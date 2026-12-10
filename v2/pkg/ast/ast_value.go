@@ -247,22 +247,19 @@ func (d *Document) PrintValue(value Value, writer io.Writer) error {
 		// type.
 		//
 		// GraphQL spec: https://spec.graphql.org/June2018/#StringValue
-		isBlockString := d.StringValues[value.Ref].BlockString
-		w.emit(literal.QUOTE)
-		if isBlockString {
-			w.emit(literal.QUOTE)
-			w.emit(literal.QUOTE)
+		str := d.StringValues[value.Ref]
+		delimiter, content := literal.QUOTE, str.Content
+		if str.BlockString {
+			delimiter = blockQuotes
+			content = d.blockStringLiteral(content)
 		}
-		content := d.Input.ByteSlice(d.StringValues[value.Ref].Content)
-		w.emit(content)
-		if isBlockString && blockStringNeedsTrailingLineBreak(content) {
+		raw := d.Input.ByteSlice(content)
+		w.emit(delimiter)
+		w.emit(raw)
+		if str.BlockString && blockStringNeedsTrailingLineBreak(raw) {
 			w.emit(literal.LINETERMINATOR)
 		}
-		w.emit(literal.QUOTE)
-		if isBlockString {
-			w.emit(literal.QUOTE)
-			w.emit(literal.QUOTE)
-		}
+		w.emit(delimiter)
 	case ValueKindInteger:
 		if d.IntValues[value.Ref].Negative {
 			w.emit(literal.SUB)
@@ -370,15 +367,8 @@ func (d *Document) GetBooleanValue(value Value) (out, valid bool) {
 // string is printed with a line break after it, to keep it apart from the
 // closing quotes. A final empty line is not part of the value of a block string.
 func blockStringNeedsTrailingLineBreak(content []byte) bool {
-	if bytes.HasSuffix(content, literal.BACKSLASH) {
-		return true
-	}
-	withoutQuotes := bytes.TrimRight(content, `"`)
-	quotes := len(content) - len(withoutQuotes)
-	if quotes == 3 && bytes.HasSuffix(withoutQuotes, literal.BACKSLASH) {
-		return false
-	}
-	return quotes > 0
+	return bytes.HasSuffix(content, literal.BACKSLASH) ||
+		(bytes.HasSuffix(content, literal.QUOTE) && !bytes.HasSuffix(content, escapedBlockQuotes))
 }
 
 // writeJSONString writes the content of a regular string as a JSON string. Its

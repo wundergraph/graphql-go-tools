@@ -66,7 +66,7 @@ func (d *deferStreamLabelsVisitor) EnterDirective(ref int) {
 		return
 	}
 
-	labelString := d.operation.StringValueContentString(labelValue.Ref)
+	labelString := d.operation.StringValueAsString(labelValue.Ref)
 
 	// The check is static: a label in an unused fragment or in a selection that @skip removes also reserves its value.
 	// The walker visits a directive again when a @skip or @include removal changes its selection set.

@@ -375,10 +375,15 @@ func TestDocument_PrintValue(t *testing.T) {
 		doc := NewDocument()
 		doc.Input.AppendInputString(`"""  `)
 		ref := doc.ImportStringValue([]byte("x"), true)
+		doc.Input.AppendInputString(`  """  `)
+		copied := doc.CopyStringValue(ref)
 		doc.Input.AppendInputString(`  """`)
-		printed, err := doc.PrintValueBytes(Value{Kind: ValueKindString, Ref: ref}, nil)
-		assert.NoError(t, err)
-		assert.Equal(t, `"""x"""`, string(printed))
+		for _, ref := range []int{ref, copied} {
+			assert.Equal(t, "x", doc.BlockStringValueContentString(ref))
+			printed, err := doc.PrintValueBytes(Value{Kind: ValueKindString, Ref: ref}, nil)
+			assert.NoError(t, err)
+			assert.Equal(t, `"""x"""`, string(printed))
+		}
 	})
 
 	run := func(prepareDoc func(doc *Document) Value, expectedOutput string) func(t *testing.T) {

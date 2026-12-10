@@ -707,7 +707,8 @@ func (r *Resolvable) printPendingEntries(descriptors map[int]DeferDescriptor) {
 			r.printBytes(literalLabel)
 			r.printBytes(quote)
 			r.printBytes(colon)
-			r.printBytes(strconv.AppendQuote(nil, d.Label))
+			label, _ := json.Marshal(d.Label)
+			r.printBytes(label)
 		}
 		r.printBytes(rBrace)
 	}
