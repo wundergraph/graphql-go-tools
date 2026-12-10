@@ -92,6 +92,15 @@ func TestDocument_ValueToJSON(t *testing.T) {
 			Ref:  0,
 		}
 	}, `"foo\nbar\tbaz\"qux"`))
+	t.Run("ValueKindString - non-block with control characters", run(func(doc *Document) Value {
+		doc.StringValues = append(doc.StringValues, StringValue{
+			Content: doc.Input.AppendInputString("foo\x00bar\tbaz\\n"),
+		})
+		return Value{
+			Kind: ValueKindString,
+			Ref:  0,
+		}
+	}, `"foo\u0000bar\u0009baz\n"`))
 	t.Run("ValueKindString - block", run(func(doc *Document) Value {
 		doc.Input.AppendInputString(`"""`)
 		doc.StringValues = append(doc.StringValues, StringValue{

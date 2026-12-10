@@ -160,7 +160,7 @@ func (d *Document) writeJSONValue(buf *bytes.Buffer, value Value) error {
 			// Remove the extra newline that Encode adds
 			buf.Truncate(buf.Len() - 1)
 		} else {
-			buf.Write(quotes.WrapBytes(d.StringValueContentBytes(value.Ref)))
+			writeJSONString(buf, d.StringValueContentBytes(value.Ref))
 		}
 	case ValueKindList:
 		buf.WriteByte(literal.LBRACK_BYTE)
@@ -255,8 +255,8 @@ func (d *Document) PrintValue(value Value, writer io.Writer) error {
 		}
 		content := d.Input.ByteSlice(d.StringValues[value.Ref].Content)
 		w.emit(content)
-		if isBlockString && blockStringNeedsTrailingSpace(content) {
-			w.emit(literal.SPACE)
+		if isBlockString && blockStringNeedsTrailingLineBreak(content) {
+			w.emit(literal.LINETERMINATOR)
 		}
 		w.emit(literal.QUOTE)
 		if isBlockString {
@@ -366,9 +366,10 @@ func (d *Document) GetBooleanValue(value Value) (out, valid bool) {
 	}
 }
 
-// blockStringNeedsTrailingSpace reports whether the content of a block string
-// is printed with a space after it.
-func blockStringNeedsTrailingSpace(content []byte) bool {
+// blockStringNeedsTrailingLineBreak reports whether the content of a block
+// string is printed with a line break after it, to keep it apart from the
+// closing quotes. A final empty line is not part of the value of a block string.
+func blockStringNeedsTrailingLineBreak(content []byte) bool {
 	if bytes.HasSuffix(content, literal.BACKSLASH) {
 		return true
 	}
@@ -378,4 +379,23 @@ func blockStringNeedsTrailingSpace(content []byte) bool {
 		return false
 	}
 	return quotes > 0
+}
+
+// writeJSONString writes the content of a regular string as a JSON string. Its
+// escape sequences are kept. Control characters, which a GraphQL string can
+// hold as they are and a JSON string can't, are escaped.
+func writeJSONString(buf *bytes.Buffer, content []byte) {
+	const hex = "0123456789abcdef"
+	buf.WriteByte('"')
+	start := 0
+	for i, c := range content {
+		if c >= 0x20 {
+			continue
+		}
+		buf.Write(content[start:i])
+		buf.Write([]byte{'\\', 'u', '0', '0', hex[c>>4], hex[c&0xf]})
+		start = i + 1
+	}
+	buf.Write(content[start:])
+	buf.WriteByte('"')
 }
