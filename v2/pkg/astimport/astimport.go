@@ -112,9 +112,7 @@ func (i *Importer) importValueWithRename(fromValue ast.Value, from, to *ast.Docu
 		value.Ref = fromValue.Ref
 
 	case ast.ValueKindString:
-		value.Ref = to.ImportStringValue(
-			from.StringValueContentBytes(fromValue.Ref),
-			from.StringValueIsBlockString(fromValue.Ref))
+		value.Ref = to.ImportStringValueFrom(from, fromValue.Ref)
 
 	case ast.ValueKindNull:
 		// empty case

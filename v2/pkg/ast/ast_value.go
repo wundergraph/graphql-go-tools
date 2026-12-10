@@ -247,20 +247,17 @@ func (d *Document) PrintValue(value Value, writer io.Writer) error {
 		// type.
 		//
 		// GraphQL spec: https://spec.graphql.org/June2018/#StringValue
-		isBlockString := d.StringValues[value.Ref].BlockString
-		w.emit(literal.QUOTE)
-		if isBlockString {
+		if d.StringValueIsBlockString(value.Ref) {
+			content := d.Input.ByteSlice(d.StringValues[value.Ref].literal())
+			w.emit(blockQuotes)
+			w.emit(content)
+			if blockStringNeedsTrailingLineBreak(content) {
+				w.emit(literal.LINETERMINATOR)
+			}
+			w.emit(blockQuotes)
+		} else {
 			w.emit(literal.QUOTE)
-			w.emit(literal.QUOTE)
-		}
-		content := d.Input.ByteSlice(d.StringValues[value.Ref].Content)
-		w.emit(content)
-		if isBlockString && blockStringNeedsTrailingLineBreak(content) {
-			w.emit(literal.LINETERMINATOR)
-		}
-		w.emit(literal.QUOTE)
-		if isBlockString {
-			w.emit(literal.QUOTE)
+			w.emit(d.StringValueContentBytes(value.Ref))
 			w.emit(literal.QUOTE)
 		}
 	case ValueKindInteger:

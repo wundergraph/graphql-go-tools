@@ -371,6 +371,16 @@ func TestDocument_ValueToJSON(t *testing.T) {
 }
 
 func TestDocument_PrintValue(t *testing.T) {
+	t.Run("built block string uses its own content", func(t *testing.T) {
+		doc := NewDocument()
+		doc.Input.AppendInputString(`"""  `)
+		ref := doc.ImportStringValue([]byte("x"), true)
+		doc.Input.AppendInputString(`  """`)
+		printed, err := doc.PrintValueBytes(Value{Kind: ValueKindString, Ref: ref}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, `"""x"""`, string(printed))
+	})
+
 	run := func(prepareDoc func(doc *Document) Value, expectedOutput string) func(t *testing.T) {
 		operation := NewDocument()
 		return func(t *testing.T) {
