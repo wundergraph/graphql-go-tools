@@ -443,7 +443,10 @@ func (r *Resolvable) Resolve(ctx context.Context, rootData *Object, fetchTree *F
 		// because an initial incremental response needs a non-empty pending list next to hasNext.
 		live := r.liveChildDescriptors(0)
 		if len(live) > 0 {
-			r.printPendingEntries(live)
+			if r.ctx.ExecutionOptions.DeferResponseFormat != DeferResponseFormatLegacy {
+				r.printPendingEntries(live)
+			}
+			r.printBytes(comma)
 			r.printHasNext(true)
 		}
 	}
@@ -463,6 +466,14 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 	r.out = out
 	r.printErr = nil
 	r.authorizationError = nil
+
+	isLegacyDefer := r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy
+	var anchorPaths [][]fastjsonext.PathElement
+	if isLegacyDefer {
+		// The pre-walk sets the anchors of a null bubble to null in r.data.
+		// So the anchors of a failed fragment are collected before it.
+		anchorPaths = r.collectDeferAnchorPaths(rootData)
+	}
 
 	// First pass (pre-walk): validate, collect errors, decide whether the
 	// fragment root survived null-propagation. r.deferItemDataNull is set
@@ -524,6 +535,15 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 	*outstanding += int64(len(liveChildren)) - 1
 	isLast := *outstanding == 0
 
+	if isLegacyDefer {
+		var failedAnchorPaths [][]fastjsonext.PathElement
+		if shouldSkipIncremental {
+			failedAnchorPaths = anchorPaths
+		}
+		r.printLegacyDeferFrame(incrementalItems, failedAnchorPaths, !isLast)
+		return liveChildren, r.printErr
+	}
+
 	// Open the per-defer envelope.
 	r.printBytes(lBrace)
 
@@ -549,6 +569,7 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 
 	// hasNext is independent of internal defer errors — they're scoped
 	// to this defer's `completed.errors` and do not terminate the response.
+	r.printBytes(comma)
 	r.printHasNext(!isLast)
 
 	r.printBytes(rBrace)
@@ -592,7 +613,9 @@ func (r *Resolvable) renderCompleted(withErrors bool) {
 // terminates with hasNext. It is used when a deferred group fails in its fetch
 // phase (e.g. a hard pre-fetch authorizer/rate-limiter error): the announced
 // pending is completed with the error and the multipart stream terminates.
-func (r *Resolvable) ResolveDeferError(out io.Writer, message string, outstanding *int64) error {
+// In the deferSpec=20220824 format, the frame has one {"data":null,...} item
+// for each anchor of the fragment in rootData.
+func (r *Resolvable) ResolveDeferError(rootData *Object, out io.Writer, message string, outstanding *int64) error {
 	r.out = out
 	r.printErr = nil
 	r.path = r.path[:0]
@@ -605,18 +628,139 @@ func (r *Resolvable) ResolveDeferError(out io.Writer, message string, outstandin
 	*outstanding--
 	isLast := *outstanding == 0
 
+	if r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy {
+		r.printLegacyDeferFrame(nil, r.collectDeferAnchorPaths(rootData), !isLast)
+		return r.printErr
+	}
+
 	// {"completed":[{"id":"<n>","errors":[...]}],"hasNext":<bool>}
 	r.printBytes(lBrace)
 	r.renderCompleted(true)
+	r.printBytes(comma)
 	r.printHasNext(!isLast)
 	r.printBytes(rBrace)
 
 	return r.printErr
 }
 
-func (r *Resolvable) renderPath() {
+// printLegacyDeferFrame writes a defer frame in the deferSpec=20220824 format:
+// `{"incremental":[...],"hasNext":<bool>}`, without "pending" and "completed".
+// items holds the rendered items of the fragment.
+// A failed fragment gets one `{"data":null,"path":[...]}` item for each path in failedAnchorPaths.
+func (r *Resolvable) printLegacyDeferFrame(items []byte, failedAnchorPaths [][]fastjsonext.PathElement, hasNext bool) {
+	r.printBytes(lBrace)
+	// A failed fragment without an anchor, for example inside an empty list, gets no item.
+	// Its errors are dropped, because this format has no other place for errors in a subsequent frame.
+	if len(items) > 0 || len(failedAnchorPaths) > 0 {
+		r.printBytes(quote)
+		r.printBytes(literalIncremental)
+		r.printBytes(quote)
+		r.printBytes(colon)
+		r.printBytes(lBrack)
+		r.printBytes(items)
+		for i, path := range failedAnchorPaths {
+			if i > 0 {
+				r.printBytes(comma)
+			}
+			// The errors go on the first item only, so that the client does not get them once per list item.
+			r.printFailedDeferItem(path, i == 0 && r.hasErrors())
+		}
+		r.printBytes(rBrack)
+		r.printBytes(comma)
+	}
+	r.printHasNext(hasNext)
+	r.printBytes(rBrace)
+}
+
+// printFailedDeferItem writes `{"data":null,"path":[...],"label":"<l>","errors":[...]}` for the current defer.
+func (r *Resolvable) printFailedDeferItem(path []fastjsonext.PathElement, withErrors bool) {
+	r.printBytes(lBrace)
+	r.printBytes(quote)
+	r.printBytes(literalData)
+	r.printBytes(quote)
+	r.printBytes(colon)
+	r.printBytes(null)
+	r.printBytes(comma)
+	r.printDeferPathAndLabel(path)
+	if withErrors {
+		r.printBytes(comma)
+		r.printBytes(quote)
+		r.printBytes(literalErrors)
+		r.printBytes(quote)
+		r.printBytes(colon)
+		r.printNode(r.errors)
+	}
+	r.printBytes(rBrace)
+}
+
+// printDeferPathAndLabel writes `"path":[...]` and, when the current defer has a label, `,"label":"<l>"`.
+func (r *Resolvable) printDeferPathAndLabel(path []fastjsonext.PathElement) {
+	r.printBytes(quote)
+	r.printBytes(literalPath)
+	r.printBytes(quote)
+	r.printBytes(colon)
+	r.renderPath(path)
+	if r.currentDefer.Label != "" {
+		r.printBytes(comma)
+		r.printBytes(quote)
+		r.printBytes(literalLabel)
+		r.printBytes(quote)
+		r.printBytes(colon)
+		r.printBytes(strconv.AppendQuote(nil, r.currentDefer.Label))
+	}
+}
+
+// collectDeferAnchorPaths returns the response path of each object in r.data
+// where the walk opens an incremental item for the current defer.
+// It reads only: it adds no errors, and it does not set a value to null.
+func (r *Resolvable) collectDeferAnchorPaths(rootData *Object) (paths [][]fastjsonext.PathElement) {
+	r.collectDeferAnchorPathsInNode(rootData, r.data, &paths)
+	return paths
+}
+
+func (r *Resolvable) collectDeferAnchorPathsInNode(node Node, parent *astjson.Value, paths *[][]fastjsonext.PathElement) {
+	switch n := node.(type) {
+	case *Object:
+		value := parent.Get(n.Path...)
+		if n.Unresolvable || value == nil || value.Type() != astjson.TypeObject {
+			return
+		}
+		r.pushNodePathElement(n.Path)
+		defer r.popNodePathElement(n.Path)
+		r.typeNames = append(r.typeNames, value.GetStringBytes("__typename"))
+		defer func() {
+			r.typeNames = r.typeNames[:len(r.typeNames)-1]
+		}()
+		renderFields, passThroughFields := r.collectDeferFields(n)
+		if len(renderFields) > 0 {
+			*paths = append(*paths, slices.Clone(r.path))
+		}
+		for i, field := range n.Fields {
+			if _, ok := passThroughFields[i]; ok {
+				r.collectDeferAnchorPathsInNode(field.Value, value, paths)
+			}
+		}
+	case *Array:
+		value := parent.Get(n.Path...)
+		if value == nil || value.Type() != astjson.TypeArray {
+			return
+		}
+		r.pushNodePathElement(n.Path)
+		defer r.popNodePathElement(n.Path)
+		for i, item := range value.GetArray() {
+			if n.SkipItem != nil && n.SkipItem(r.ctx, item) {
+				continue
+			}
+			r.pushArrayPathElement(i)
+			r.collectDeferAnchorPathsInNode(n.Item, item, paths)
+			r.popArrayPathElement()
+		}
+	}
+}
+
+func (r *Resolvable) renderPath(path []fastjsonext.PathElement) {
 	r.printBytes(lBrack)
-	for i, p := range r.path {
+	for i, p := range path {
 		if i > 0 {
 			r.printBytes(comma)
 		}
@@ -730,7 +874,6 @@ func (r *Resolvable) printHasNext(hasNext bool) {
 	if r.printErr != nil {
 		return
 	}
-	r.printBytes(comma)
 	r.printBytes(quote)
 	r.printBytes(literalHasNext)
 	r.printBytes(quote)
@@ -756,17 +899,23 @@ func (r *Resolvable) printDeferEnvelopeOpen() {
 	r.printBytes(lBrace)
 }
 
-// printDeferIdAndErrors writes "id":"<n>" optionally followed by
-// ,"errors":[...] when recoverable errors are pending on this incremental item.
-func (r *Resolvable) printDeferIdAndErrors() {
-	r.printBytes(quote)
-	r.printBytes(literalId)
-	r.printBytes(quote)
-	r.printBytes(colon)
-	r.printBytes(quote)
-	r.printBytes([]byte(strconv.Itoa(r.currentDefer.ID)))
-	r.printBytes(quote)
-	r.printDeferSubPathIfAny()
+// printDeferItemLocationAndErrors writes the location of the incremental item,
+// optionally followed by ,"errors":[...] when recoverable errors are pending on this item.
+// The location is "id":"<n>" with an optional "subPath",
+// or in the deferSpec=20220824 format the full "path" with an optional "label".
+func (r *Resolvable) printDeferItemLocationAndErrors() {
+	if r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy {
+		r.printDeferPathAndLabel(r.path)
+	} else {
+		r.printBytes(quote)
+		r.printBytes(literalId)
+		r.printBytes(quote)
+		r.printBytes(colon)
+		r.printBytes(quote)
+		r.printBytes([]byte(strconv.Itoa(r.currentDefer.ID)))
+		r.printBytes(quote)
+		r.printDeferSubPathIfAny()
+	}
 	if r.hasErrors() {
 		r.printBytes(comma)
 		r.printBytes(quote)
@@ -808,23 +957,7 @@ func (r *Resolvable) printDeferSubPathIfAny() {
 	r.printBytes(literalSubPath)
 	r.printBytes(quote)
 	r.printBytes(colon)
-	r.printBytes(lBrack)
-	first := true
-	for i := suffixStart; i < len(r.path); i++ {
-		if !first {
-			r.printBytes(comma)
-		}
-		first = false
-		p := r.path[i]
-		if p.Name != "" {
-			r.printBytes(quote)
-			r.printBytes(unsafebytes.StringToBytes(p.Name))
-			r.printBytes(quote)
-		} else {
-			r.printBytes(unsafebytes.StringToBytes(strconv.Itoa(p.Idx)))
-		}
-	}
-	r.printBytes(rBrack)
+	r.renderPath(r.path[suffixStart:])
 }
 
 func (r *Resolvable) printDeferEnvelopeClose() {
@@ -834,7 +967,7 @@ func (r *Resolvable) printDeferEnvelopeClose() {
 
 	r.printBytes(rBrace)
 	r.printBytes(comma)
-	r.printDeferIdAndErrors()
+	r.printDeferItemLocationAndErrors()
 	r.printBytes(rBrace)
 }
 

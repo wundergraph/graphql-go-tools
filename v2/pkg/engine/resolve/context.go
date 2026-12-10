@@ -143,7 +143,24 @@ type ExecutionOptions struct {
 	// However, if you're benchmarking internals of the engine, it can be helpful to switch it off
 	// When disabled (set to true) the code becomes a no-op
 	DisableInboundRequestDeduplication bool
+	// DeferResponseFormat selects the incremental delivery format of a @defer response.
+	// The zero value is DeferResponseFormatV02.
+	DeferResponseFormat DeferResponseFormat
 }
+
+// DeferResponseFormat is the incremental delivery format of a @defer response.
+// The names follow the multipart/mixed Accept parameters that select the format.
+type DeferResponseFormat int
+
+const (
+	// DeferResponseFormatV02 is the format of incrementalSpec=v0.2.
+	// The frames have "pending" and "completed" entries, and each incremental item has an "id" and an optional "subPath".
+	DeferResponseFormatV02 DeferResponseFormat = iota
+	// DeferResponseFormatLegacy is the format of deferSpec=20220824, which Apollo Client 3 requests.
+	// The frames have no "pending" and no "completed" entries.
+	// Each incremental item has the full response "path" with the list indices, and the "label" of its defer.
+	DeferResponseFormatLegacy
+)
 
 type FieldValue struct {
 	// Name is the name of the field, e.g. "id", "name", etc.

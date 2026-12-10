@@ -712,9 +712,10 @@ func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *Def
 		dc.db.Lock()
 		defer dc.db.Unlock()
 		groupLoader.appendSubgraphErrorsToContext()
+		dc.resolvable.data = dc.db.Get()
 		descriptor := dc.resolvable.deferDescriptors[group.DeferID]
 		dc.resolvable.currentDefer = &descriptor
-		if err := dc.resolvable.ResolveDeferError(dc.writer, fetchErr.Error(), outstanding); err != nil {
+		if err := dc.resolvable.ResolveDeferError(dc.response.Response.Data, dc.writer, fetchErr.Error(), outstanding); err != nil {
 			return nil, err
 		}
 		return nil, dc.writer.Flush(*outstanding == 0)
