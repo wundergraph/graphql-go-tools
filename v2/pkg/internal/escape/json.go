@@ -4,6 +4,7 @@ package escape
 import (
 	"io"
 	"math/bits"
+	"strings"
 
 	"github.com/buger/jsonparser"
 )
@@ -15,6 +16,17 @@ func JSONValueString(value []byte, valueType jsonparser.ValueType) (string, erro
 		return jsonparser.ParseString(value)
 	}
 	return string(value), nil
+}
+
+// UnescapeJSONString decodes the content of a quoted string. It preserves
+// unrecognized escapes accepted by the GraphQL lexer.
+func UnescapeJSONString(s string) string {
+	if strings.ContainsRune(s, '\\') {
+		if decoded, err := jsonparser.ParseString([]byte(s)); err == nil {
+			return decoded
+		}
+	}
+	return s
 }
 
 // JSONValueBytes is like JSONValueString but can reuse the input bytes when
