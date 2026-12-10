@@ -113,6 +113,32 @@ func TestDocument_ValueToJSON(t *testing.T) {
 			Ref:  0,
 		}
 	}, `"foo\nbar\tbaz\"qux"`))
+	t.Run("ValueKindString - block with blank lines only", run(func(doc *Document) Value {
+		doc.Input.AppendInputString(`"""`)
+		doc.Input.AppendInputString("\n  ")
+		doc.StringValues = append(doc.StringValues, StringValue{
+			BlockString: true,
+			Content:     doc.Input.AppendInputString(""),
+		})
+		doc.Input.AppendInputString("\n")
+		doc.Input.AppendInputString(`"""`)
+		return Value{
+			Kind: ValueKindString,
+			Ref:  0,
+		}
+	}, `""`))
+	t.Run("ValueKindString - block with escaped quotes", run(func(doc *Document) Value {
+		doc.Input.AppendInputString(`"""`)
+		doc.StringValues = append(doc.StringValues, StringValue{
+			BlockString: true,
+			Content:     doc.Input.AppendInputString(`foo \""" bar\n`),
+		})
+		doc.Input.AppendInputString(`"""`)
+		return Value{
+			Kind: ValueKindString,
+			Ref:  0,
+		}
+	}, `"foo \"\"\" bar\\n"`))
 	t.Run("ValueKindString - block with indent", run(func(doc *Document) Value {
 		doc.Input.AppendInputString(`"""`)
 		doc.Input.AppendInputString("\n")

@@ -91,12 +91,16 @@ func (d *Document) BlockStringValueContentBytes(ref int) []byte {
 	}
 
 	// find first non-whitespace-only line
-	firstLine := 0
+	firstLine := -1
 	for i, line := range lines {
 		if leadingWhitespaceCount(line) != len(line) {
 			firstLine = i
 			break
 		}
+	}
+	if firstLine == -1 {
+		// every line is blank
+		return nil
 	}
 
 	// find last non-whitespace-only line
@@ -108,9 +112,17 @@ func (d *Document) BlockStringValueContentBytes(ref int) []byte {
 		}
 	}
 
-	// join the lines to keep and return the result
-	return bytes.Join(lines[firstLine:lastLine+1], []byte{'\n'})
+	// join the lines to keep
+	value := bytes.Join(lines[firstLine:lastLine+1], []byte{'\n'})
+
+	// \""" is the one escape sequence of a block string
+	if bytes.Contains(value, escapedBlockQuotes) {
+		value = bytes.ReplaceAll(value, escapedBlockQuotes, blockQuotes)
+	}
+	return value
 }
+
+var escapedBlockQuotes = []byte(`\"""`)
 
 func (d *Document) BlockStringValueContentString(ref int) string {
 	return unsafebytes.BytesToString(d.BlockStringValueContentBytes(ref))
