@@ -121,13 +121,13 @@ func TestAddedStringArgumentReadsBackAsItsValue(t *testing.T) {
 			printed, err := PrintString(&doc)
 			require.NoError(t, err)
 			_, err = parser.ParseQuery(&gqlast.Source{Input: printed})
-			require.NoError(t, err, "%q", printed)
+			assert.NoError(t, err, "%q", printed)
 			reparsed, report := astparser.ParseGraphqlDocumentString(printed)
 			require.False(t, report.HasErrors(), "%q: %s", printed, report.Error())
 
-			require.Len(t, reparsed.Arguments, 1, printed)
+			assert.Len(t, reparsed.Arguments, 1, printed)
 			require.Len(t, reparsed.StringValues, 1, printed)
-			require.Equal(t, value, reparsed.StringValueAsString(0))
+			assert.Equal(t, value, reparsed.StringValueAsString(0))
 		})
 	}
 }

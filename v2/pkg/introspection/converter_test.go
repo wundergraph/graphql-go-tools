@@ -98,10 +98,11 @@ func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
 			"use\n  \"\"\"d\"\"\" instead",
 			`use "new" or \u0041`,
 		}
-		require.Len(t, fields, len(want))
+		if !assert.Len(t, fields, len(want)) {
+			return
+		}
 		for i, field := range fields {
-			require.NotNil(t, field.DeprecationReason, field.Name)
-			assert.Equal(t, want[i], *field.DeprecationReason, field.Name)
+			assert.Equal(t, &want[i], field.DeprecationReason, field.Name)
 		}
 	}
 
