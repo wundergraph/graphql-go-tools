@@ -68,7 +68,7 @@ func (d *Document) DirectiveDefinitionArgumentDefaultValueString(directiveName, 
 	if defaultValue.Kind != ValueKindString {
 		return ""
 	}
-	return d.StringValueContentString(defaultValue.Ref)
+	return d.StringValueAsString(defaultValue.Ref)
 }
 
 func (d *Document) DirectiveDefinitionArgumentDefaultValueBool(directiveName, argumentName string) bool {

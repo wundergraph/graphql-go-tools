@@ -79,6 +79,7 @@ func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
 
 	const schema = `schema { query: Query }
 	scalar String
+	directive @deprecated(reason: String = "use \"new\" or \\u0041") on FIELD_DEFINITION
 	type Query {
 		a: String @deprecated(reason: "use \"b\" or \\ instead")
 		c: String @deprecated(reason: "use\n\"\"\"d\"\"\" instead")
@@ -86,11 +87,17 @@ func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
 			use
 			  \"""d\""" instead
 		""")
+		inherited: String @deprecated
 	}`
 	checkReasons := func(data Data) {
 		t.Helper()
 		fields := data.Schema.QueryType.Fields
-		want := []string{`use "b" or \ instead`, "use\n\"\"\"d\"\"\" instead", "use\n  \"\"\"d\"\"\" instead"}
+		want := []string{
+			`use "b" or \ instead`,
+			"use\n\"\"\"d\"\"\" instead",
+			"use\n  \"\"\"d\"\"\" instead",
+			`use "new" or \u0041`,
+		}
 		require.Len(t, fields, len(want))
 		for i, field := range fields {
 			require.NotNil(t, field.DeprecationReason, field.Name)
