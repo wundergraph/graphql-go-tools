@@ -1,6 +1,7 @@
 package astprinter
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -52,6 +53,15 @@ func FuzzPrintedDocumentParsesAsTheSameDocument(f *testing.F) {
 		second, report := astparser.ParseGraphqlDocumentString(printed)
 		require.False(t, report.HasErrors(), "%q printed as %q: %s", input, printed, report.Error())
 		require.Equal(t, stringContents(&first), stringContents(&second), "%q printed as %q", input, printed)
+		// The content has no whitespace around it, so the value has none either
+		// unless printing added it.
+		for ref := range second.StringValues {
+			if !second.StringValueIsBlockString(ref) {
+				continue
+			}
+			value := second.BlockStringValueContentString(ref)
+			require.Equal(t, strings.Trim(value, " \t\r\n"), value, "%q printed as %q", input, printed)
+		}
 
 		printedAgain, err := PrintString(&second)
 		require.NoError(t, err)
