@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/jensneuse/diffview"
@@ -66,38 +67,39 @@ func TestJSONConverter_GraphQLDocument(t *testing.T) {
 func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
 	t.Parallel()
 
-	reasons := func(sdl []byte) []string {
-		definition, report := astparser.ParseGraphqlDocumentBytes(sdl)
+	generate := func(sdl string) Data {
+		t.Helper()
+		definition, report := astparser.ParseGraphqlDocumentString(sdl)
 		require.False(t, report.HasErrors(), report.Error())
 		var data Data
 		NewGenerator().Generate(&definition, &report, &data)
 		require.False(t, report.HasErrors(), report.Error())
-
-		var reasons []string
-		for _, fullType := range data.Schema.Types {
-			for _, field := range fullType.Fields {
-				if field.DeprecationReason != nil {
-					reasons = append(reasons, *field.DeprecationReason)
-				}
-			}
-		}
-		return reasons
+		return data
 	}
 
-	data := Data{Schema: Schema{
-		QueryType: FullType{Name: "Query"},
-		Types: []*FullType{{
-			Kind: OBJECT,
-			Name: "Query",
-			Fields: []Field{
-				{Name: "a", Type: TypeRef{Kind: SCALAR, Name: new("String")}, IsDeprecated: true, DeprecationReason: new(`use "b" or \ instead`)},
-				{Name: "c", Type: TypeRef{Kind: SCALAR, Name: new("String")}, IsDeprecated: true, DeprecationReason: new("use\n\"\"\"d\"\"\" instead")},
-			},
-		}, {
-			Kind: SCALAR,
-			Name: "String",
-		}},
-	}}
+	const schema = `schema { query: Query }
+	scalar String
+	type Query {
+		a: String @deprecated(reason: "use \"b\" or \\ instead")
+		c: String @deprecated(reason: "use\n\"\"\"d\"\"\" instead")
+		block: String @deprecated(reason: """
+			use
+			  \"""d\""" instead
+		""")
+	}`
+	checkReasons := func(data Data) {
+		t.Helper()
+		fields := data.Schema.QueryType.Fields
+		want := []string{`use "b" or \ instead`, "use\n\"\"\"d\"\"\" instead", "use\n  \"\"\"d\"\"\" instead"}
+		require.Len(t, fields, len(want))
+		for i, field := range fields {
+			require.NotNil(t, field.DeprecationReason, field.Name)
+			assert.Equal(t, want[i], *field.DeprecationReason, field.Name)
+		}
+	}
+
+	data := generate(strings.ReplaceAll(schema, "\n", "\r\n"))
+	checkReasons(data)
 	introspected, err := json.Marshal(data)
 	require.NoError(t, err)
 
@@ -107,7 +109,7 @@ func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
 	sdl := &bytes.Buffer{}
 	require.NoError(t, astprinter.PrintIndent(doc, []byte("  "), sdl))
 
-	assert.Equal(t, []string{`use "b" or \ instead`, "use\n\"\"\"d\"\"\" instead"}, reasons(sdl.Bytes()), sdl.String())
+	checkReasons(generate(sdl.String()))
 }
 
 func BenchmarkJsonConverter_GraphQLDocument(b *testing.B) {
