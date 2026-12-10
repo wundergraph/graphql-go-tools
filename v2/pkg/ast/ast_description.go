@@ -15,9 +15,21 @@ type Description struct {
 	Position      position.Position
 }
 
-// PrintDescription writes a description indented to depth. A block string gets
-// its quotes and each line on a line of their own. Indentation beyond what the
-// lines share is kept, e.g. for a code block.
+// BlockStringDescriptionContent keeps the significant indentation on the first
+// nonblank line in the description's source range.
+func (d *Document) BlockStringDescriptionContent(token ByteSliceReference) ByteSliceReference {
+	raw := d.blockStringLiteral(token)
+	if raw.Start == token.Start {
+		return token
+	}
+	lines := blockStringLines(d.Input.ByteSlice(raw))
+	if len(lines) > 0 {
+		token.Start -= min(token.Start-raw.Start, uint32(leadingWhitespaceCount(lines[0])))
+	}
+	return token
+}
+
+// PrintDescription writes a description indented to depth.
 func (d *Document) PrintDescription(description Description, indent []byte, depth int, writer io.Writer) error {
 	w := &printWriter{w: writer}
 	w.emitIndent(indent, depth)
@@ -31,19 +43,22 @@ func (d *Document) PrintDescription(description Description, indent []byte, dept
 	}
 
 	w.emit(blockQuotes)
-	w.emit(literal.LINETERMINATOR)
-	lines := splitBytesIntoLines(content)
-	commonIndent := max(commonBlockStringIndent(lines), 0)
-	for i, line := range lines {
-		if i > 0 {
-			line = line[min(len(line), commonIndent):]
+	raw := d.blockStringLiteral(description.Content)
+	// Description lexemes omit trailing whitespace. Include the opening lines
+	// when computing the common indent, even if the lexer trimmed them.
+	raw.End = description.Content.End
+	lines := blockStringLines(d.Input.ByteSlice(raw))
+	for _, line := range lines {
+		// Moving an indented first line below the quotes can strip its spaces.
+		if len(lines) != 1 || leadingWhitespaceCount(line) == 0 {
+			w.emit(literal.LINETERMINATOR)
+			if len(line) > 0 {
+				w.emitIndent(indent, depth)
+			}
 		}
-		if len(line) > 0 {
-			w.emitIndent(indent, depth)
-			w.emit(line)
-		}
-		w.emit(literal.LINETERMINATOR)
+		w.emit(line)
 	}
+	w.emit(literal.LINETERMINATOR)
 	w.emitIndent(indent, depth)
 	w.emit(blockQuotes)
 	return w.err

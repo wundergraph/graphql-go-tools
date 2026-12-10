@@ -112,9 +112,9 @@ func (i *Importer) importValueWithRename(fromValue ast.Value, from, to *ast.Docu
 		value.Ref = fromValue.Ref
 
 	case ast.ValueKindString:
-		value.Ref = to.ImportStringValue(
-			from.StringValueContentBytes(fromValue.Ref),
-			from.StringValueIsBlockString(fromValue.Ref))
+		str := from.StringValue(fromValue.Ref)
+		str.Content = from.CopyStringLiteralTo(str.Content, str.BlockString, to)
+		value.Ref = to.AddStringValue(str)
 
 	case ast.ValueKindNull:
 		// empty case
@@ -277,13 +277,8 @@ func (i *Importer) ImportDescription(description ast.Description, from, to *ast.
 	if !description.IsDefined {
 		return ast.Description{}
 	}
-	contentBytes := from.Input.ByteSlice(description.Content)
-	return ast.Description{
-		IsDefined:     true,
-		IsBlockString: description.IsBlockString,
-		Content:       to.Input.AppendInputBytes(contentBytes),
-		Position:      description.Position,
-	}
+	description.Content = from.CopyStringLiteralTo(description.Content, description.IsBlockString, to)
+	return description
 }
 
 func (i *Importer) ImportVariableDefinitions(refs []int, from, to *ast.Document) []int {
