@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	gqlast "github.com/vektah/gqlparser/v2/ast"
+	"github.com/vektah/gqlparser/v2/parser"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astparser"
@@ -75,6 +77,7 @@ func TestAddedStringArgumentReadsBackAsItsValue(t *testing.T) {
 		`a \ backslash`,
 		`ends with a backslash \`,
 		"two\nlines\r\n",
+		"controls\b\f\x00\x1f",
 		`\n is not a line break`,
 	}
 	for _, value := range values {
@@ -87,6 +90,8 @@ func TestAddedStringArgumentReadsBackAsItsValue(t *testing.T) {
 
 			printed, err := PrintString(&doc)
 			require.NoError(t, err)
+			_, err = parser.ParseQuery(&gqlast.Source{Input: printed})
+			require.NoError(t, err, "%q", printed)
 			reparsed, report := astparser.ParseGraphqlDocumentString(printed)
 			require.False(t, report.HasErrors(), "%q: %s", printed, report.Error())
 

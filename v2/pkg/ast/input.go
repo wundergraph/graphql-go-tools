@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/position"
@@ -55,6 +56,13 @@ func (i *Input) AppendInputBytes(bytes []byte) (ref ByteSliceReference) {
 // AppendInputString appends a string to the current input and returns the ByteSliceReference
 func (i *Input) AppendInputString(input string) ByteSliceReference {
 	return i.AppendInputBytes([]byte(input))
+}
+
+func (i *Input) appendQuotedStringContent(value string) ByteSliceReference {
+	start := len(i.RawBytes)
+	i.RawBytes = escape.JSONString(i.RawBytes, value)
+	i.Length = len(i.RawBytes)
+	return ByteSliceReference{Start: uint32(start), End: uint32(i.Length)}
 }
 
 // ByteSlice returns the byte slice for a given byte ByteSliceReference

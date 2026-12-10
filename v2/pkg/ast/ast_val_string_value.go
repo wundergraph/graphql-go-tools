@@ -3,7 +3,6 @@ package ast
 import (
 	"bytes"
 	"slices"
-	"strings"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
@@ -35,9 +34,6 @@ func (d *Document) StringValueContentBytes(ref int) ByteSlice {
 func (d *Document) StringValueContentString(ref int) string {
 	return unsafebytes.BytesToString(d.StringValueContentBytes(ref))
 }
-
-// Escaping for the content of a regular string.
-var stringContentEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`)
 
 // StringValueAsString returns the GraphQL value of a regular or block string.
 func (d *Document) StringValueAsString(ref int) string {

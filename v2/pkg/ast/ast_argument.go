@@ -213,11 +213,10 @@ func (d *Document) ImportVariableValueArgument(argName, variableName ByteSlice) 
 	return
 }
 
-// AddStringArgument adds an argument with a string value. Backslashes, quotes
-// and line breaks in value are escaped.
+// AddStringArgument adds value as a regular GraphQL string, escaping it for printing.
 func (d *Document) AddStringArgument(name, value string) int {
 	strValueRef := d.AddStringValue(StringValue{
-		Content: d.Input.AppendInputString(stringContentEscaper.Replace(value)),
+		Content: d.Input.appendQuotedStringContent(value),
 	})
 
 	arg := Argument{
