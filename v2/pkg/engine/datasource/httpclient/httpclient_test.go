@@ -357,6 +357,8 @@ query Preview { title }`
 		"subscription": SetInputQuery(nil, []byte(query)),
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
 			assert.NotContains(t, string(input), "{{")
 			assert.NotContains(t, string(input), "$$")
 			var envelope struct {
