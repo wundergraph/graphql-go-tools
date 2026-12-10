@@ -529,6 +529,17 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 `,
 			}, withStreamingResponse()))
 
+			t.Run("escape sequences in a defer label", runWithoutError(ExecutionEngineTestCase{
+				schema: schema,
+				operation: func(t *testing.T) graphql.Request {
+					return graphql.Request{Query: `{ user { name ... @defer(label: "\u0041/\\u0041") { title } } }`}
+				},
+				dataSources: tc.dataSources,
+				expectedResponse: `{"data":{"user":{"name":"Black"}},"pending":[{"id":"1","path":["user"],"label":"A/\\u0041"}],"hasNext":true}
+{"incremental":[{"data":{"title":"Sabbat"},"id":"1"}],"completed":[{"id":"1"}],"hasNext":false}
+`,
+			}, withStreamingResponse()))
+
 			t.Run("multiple deferred fields with label", runWithoutError(ExecutionEngineTestCase{
 				schema: schema,
 				operation: func(t *testing.T) graphql.Request {
@@ -552,7 +563,7 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 `,
 			}, withStreamingResponse()))
 
-			t.Run("nested defers with distinct Unicode and literal backslash labels", runWithoutError(ExecutionEngineTestCase{
+			t.Run("nested defers with labels", runWithoutError(ExecutionEngineTestCase{
 				schema: schema,
 				operation: func(t *testing.T) graphql.Request {
 					return graphql.Request{
@@ -561,9 +572,9 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 						query DeferUserTitle {
 							user {
 								name
-								... @defer(label: "\u0041") {
+								... @defer(label: "outer") {
 									title
-									... @defer(label: "\\u0041") {
+									... @defer(label: "inner") {
 										id
 									}
 								}
@@ -572,8 +583,8 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 					}
 				},
 				dataSources: tc.dataSources,
-				expectedResponse: `{"data":{"user":{"name":"Black"}},"pending":[{"id":"1","path":["user"],"label":"A"}],"hasNext":true}
-{"incremental":[{"data":{"title":"Sabbat"},"id":"1"}],"completed":[{"id":"1"}],"pending":[{"id":"2","path":["user"],"label":"\\u0041"}],"hasNext":true}
+				expectedResponse: `{"data":{"user":{"name":"Black"}},"pending":[{"id":"1","path":["user"],"label":"outer"}],"hasNext":true}
+{"incremental":[{"data":{"title":"Sabbat"},"id":"1"}],"completed":[{"id":"1"}],"pending":[{"id":"2","path":["user"],"label":"inner"}],"hasNext":true}
 {"incremental":[{"data":{"id":"1"},"id":"2"}],"completed":[{"id":"2"}],"hasNext":false}
 `,
 			}, withStreamingResponse()))
