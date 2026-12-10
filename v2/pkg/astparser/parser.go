@@ -688,12 +688,11 @@ func (p *Parser) parseStringValue() (ref int, pos position.Position) {
 		return ast.InvalidRef, position.Position{}
 	}
 	stringValue := ast.StringValue{
-		Content:            value.Literal,
-		BlockString:        value.Keyword == keyword.BLOCKSTRING,
-		BlockStringLiteral: value.BlockStringLiteral,
+		Content:     value.Literal,
+		BlockString: value.Keyword == keyword.BLOCKSTRING,
 	}
 
-	return p.document.AddStringValue(stringValue), value.TextPosition
+	return p.document.AddParsedStringValue(stringValue), value.TextPosition
 }
 
 func (p *Parser) parseObjectTypeDefinition(description *ast.Description) {

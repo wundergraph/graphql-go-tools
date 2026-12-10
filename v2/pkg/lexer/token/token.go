@@ -10,10 +10,9 @@ import (
 )
 
 type Token struct {
-	Keyword            keyword.Keyword
-	Literal            ast.ByteSliceReference
-	BlockStringLiteral ast.ByteSliceReference `json:",omitzero"` // full text between the triple quotes
-	TextPosition       position.Position
+	Keyword      keyword.Keyword
+	Literal      ast.ByteSliceReference
+	TextPosition position.Position
 }
 
 func (t Token) String() string {
