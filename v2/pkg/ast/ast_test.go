@@ -245,6 +245,14 @@ fragment namedFragment on SomeType {
 }`
 
 	assert.Equal(t, expected, out)
+
+	t.Run("block string defer label", func(t *testing.T) {
+		doc := unsafeparser.ParseGraphqlDocumentString(`{ a @__defer_internal(id: 1, label: """ a \""" label """) }`)
+		copyRef := doc.CopyField(0)
+		_, label, _, exists := doc.FieldDeferInfo(copyRef)
+		assert.True(t, exists)
+		assert.Equal(t, ` a """ label `, label)
+	})
 }
 
 func TestKinds(t *testing.T) {

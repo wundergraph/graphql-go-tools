@@ -13,15 +13,15 @@ import (
 // example:
 // "foo"
 type StringValue struct {
-	BlockString bool               // """foo""" = blockString, "foo" string
-	Content     ByteSliceReference // e.g. foo
+	BlockString    bool               // """foo""" = blockString, "foo" string
+	Content        ByteSliceReference // source bytes between the quotes
+	RawBlockString bool               `json:",omitzero"` // Content includes all block string whitespace
 }
 
 func (d *Document) CopyStringValue(ref int) int {
-	return d.AddStringValue(StringValue{
-		BlockString: d.StringValues[ref].BlockString,
-		Content:     d.copyByteSliceReference(d.StringValues[ref].Content),
-	})
+	value := d.StringValues[ref]
+	value.Content = d.copyByteSliceReference(value.Content)
+	return d.AddStringValue(value)
 }
 
 func (d *Document) StringValue(ref int) StringValue {
@@ -52,28 +52,26 @@ func (d *Document) StringValueIsBlockString(ref int) bool {
 }
 
 func (d *Document) BlockStringValueContentRawBytes(ref int) []byte {
-
-	// Gets the full block string content, just inside the """ quotes.
-	// This is needed because the lexer ignores whitespace and we need to preserve it
-	// to account for the indentation of the block string.
-
-	blockStart := 0
-	for i := int(d.StringValues[ref].Content.Start) - 1; i >= 0; i-- {
-		if d.Input.RawBytes[i] == '"' {
-			blockStart = i + 1
-			break
-		}
+	value := d.StringValues[ref]
+	if value.RawBlockString {
+		return d.Input.ByteSlice(value.Content)
 	}
-
-	blockEnd := d.Input.Length
-	for i := int(d.StringValues[ref].Content.End); i < d.Input.Length; i++ {
-		if d.Input.RawBytes[i] == '"' {
-			blockEnd = i
-			break
-		}
+	// Older ASTs may only have a trimmed Content range inside the quoted source.
+	literal := d.blockStringLiteral(value.Content)
+	if bytes.HasSuffix(d.Input.RawBytes[:literal.Start], blockQuotes) && bytes.HasPrefix(d.Input.RawBytes[literal.End:], blockQuotes) {
+		return d.Input.ByteSlice(literal)
 	}
+	return d.Input.ByteSlice(value.Content)
+}
 
-	return d.Input.RawBytes[blockStart:blockEnd]
+// blockStringLiteral includes the whitespace omitted from a lexer token.
+func (d *Document) blockStringLiteral(content ByteSliceReference) ByteSliceReference {
+	const whitespace = " \t\r\n"
+	raw := d.Input.RawBytes
+	return ByteSliceReference{
+		Start: uint32(len(bytes.TrimRight(raw[:content.Start], whitespace))),
+		End:   uint32(len(raw) - len(bytes.TrimLeft(raw[content.End:], whitespace))),
+	}
 }
 
 func (d *Document) BlockStringValueContentRawString(ref int) string {
@@ -151,9 +149,19 @@ func (d *Document) AddStringValue(value StringValue) (ref int) {
 	return len(d.StringValues) - 1
 }
 
+// AddParsedStringValue stores the full source literal for a parsed string value.
+func (d *Document) AddParsedStringValue(value StringValue) int {
+	if value.BlockString {
+		value.Content = d.blockStringLiteral(value.Content)
+		value.RawBlockString = true
+	}
+	return d.AddStringValue(value)
+}
+
 func (d *Document) ImportStringValue(raw ByteSlice, isBlockString bool) (ref int) {
 	return d.AddStringValue(StringValue{
-		BlockString: isBlockString,
-		Content:     d.Input.AppendInputBytes(raw),
+		BlockString:    isBlockString,
+		RawBlockString: isBlockString,
+		Content:        d.Input.AppendInputBytes(raw),
 	})
 }

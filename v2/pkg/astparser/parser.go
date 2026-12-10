@@ -692,7 +692,7 @@ func (p *Parser) parseStringValue() (ref int, pos position.Position) {
 		BlockString: value.Keyword == keyword.BLOCKSTRING,
 	}
 
-	return p.document.AddStringValue(stringValue), value.TextPosition
+	return p.document.AddParsedStringValue(stringValue), value.TextPosition
 }
 
 func (p *Parser) parseObjectTypeDefinition(description *ast.Description) {

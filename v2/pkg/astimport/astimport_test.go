@@ -55,6 +55,7 @@ func TestImporter_ImportValue(t *testing.T) {
 		{"11.1", "float", ast.ValueKindFloat},
 		{"-11.1", "negative float", ast.ValueKindFloat},
 		{`"bobby"`, "string", ast.ValueKindString},
+		{`"""  bobby  """`, "block string with surrounding spaces", ast.ValueKindString},
 		{"ENUM_VALUE", "enum", ast.ValueKindEnum},
 		{`{one: "one"}`, "object", ast.ValueKindObject},
 		{"true", "bool", ast.ValueKindBoolean},
