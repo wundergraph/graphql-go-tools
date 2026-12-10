@@ -11,20 +11,15 @@ import (
 // example:
 // "foo"
 type StringValue struct {
-	BlockString        bool               // """foo""" = blockString, "foo" string
-	Content            ByteSliceReference // e.g. foo
-	BlockStringLiteral ByteSliceReference `json:",omitzero"` // full text between the triple quotes
+	BlockString    bool               // """foo""" = blockString, "foo" string
+	Content        ByteSliceReference // source bytes between the quotes
+	RawBlockString bool               `json:",omitzero"` // Content includes all block string whitespace
 }
 
 func (d *Document) CopyStringValue(ref int) int {
-	return d.ImportStringValueFrom(d, ref)
-}
-
-func (s StringValue) literal() ByteSliceReference {
-	if s.BlockStringLiteral != (ByteSliceReference{}) {
-		return s.BlockStringLiteral
-	}
-	return s.Content
+	value := d.StringValues[ref]
+	value.Content = d.copyByteSliceReference(value.Content)
+	return d.AddStringValue(value)
 }
 
 func (d *Document) StringValue(ref int) StringValue {
@@ -45,19 +40,25 @@ func (d *Document) StringValueIsBlockString(ref int) bool {
 
 func (d *Document) BlockStringValueContentRawBytes(ref int) []byte {
 	value := d.StringValues[ref]
-	if value.BlockStringLiteral != (ByteSliceReference{}) {
-		return d.Input.ByteSlice(value.BlockStringLiteral)
+	if value.RawBlockString {
+		return d.Input.ByteSlice(value.Content)
 	}
-	content := value.Content
-	raw := d.Input.RawBytes
 	// Older ASTs may only have a trimmed Content range inside the quoted source.
-	const whitespace = " \t\r\n"
-	before := bytes.TrimRight(raw[:content.Start], whitespace)
-	after := bytes.TrimLeft(raw[content.End:], whitespace)
-	if bytes.HasSuffix(before, blockQuotes) && bytes.HasPrefix(after, blockQuotes) {
-		return raw[len(before) : len(raw)-len(after)]
+	literal := d.blockStringLiteral(value.Content)
+	if bytes.HasSuffix(d.Input.RawBytes[:literal.Start], blockQuotes) && bytes.HasPrefix(d.Input.RawBytes[literal.End:], blockQuotes) {
+		return d.Input.ByteSlice(literal)
 	}
-	return d.Input.ByteSlice(content)
+	return d.Input.ByteSlice(value.Content)
+}
+
+// blockStringLiteral includes the whitespace omitted from a lexer token.
+func (d *Document) blockStringLiteral(content ByteSliceReference) ByteSliceReference {
+	const whitespace = " \t\r\n"
+	raw := d.Input.RawBytes
+	return ByteSliceReference{
+		Start: uint32(len(bytes.TrimRight(raw[:content.Start], whitespace))),
+		End:   uint32(len(raw) - len(bytes.TrimLeft(raw[content.End:], whitespace))),
+	}
 }
 
 func (d *Document) BlockStringValueContentRawString(ref int) string {
@@ -135,29 +136,19 @@ func (d *Document) AddStringValue(value StringValue) (ref int) {
 	return len(d.StringValues) - 1
 }
 
-func (d *Document) ImportStringValue(raw ByteSlice, isBlockString bool) (ref int) {
-	value := StringValue{
-		BlockString: isBlockString,
-		Content:     d.Input.AppendInputBytes(raw),
-	}
-	if isBlockString {
-		value.BlockStringLiteral = value.Content
+// AddParsedStringValue stores the full source literal for a parsed string value.
+func (d *Document) AddParsedStringValue(value StringValue) int {
+	if value.BlockString {
+		value.Content = d.blockStringLiteral(value.Content)
+		value.RawBlockString = true
 	}
 	return d.AddStringValue(value)
 }
 
-// ImportStringValueFrom copies the literal and keeps Content at the same offset within it.
-func (d *Document) ImportStringValueFrom(from *Document, ref int) int {
-	value := from.StringValues[ref]
-	if value.BlockStringLiteral == (ByteSliceReference{}) {
-		return d.ImportStringValue(from.Input.ByteSlice(value.Content), value.BlockString)
-	}
-	original := value.BlockStringLiteral
-	copied := d.Input.AppendInputBytes(from.Input.ByteSlice(original))
-	value.Content = ByteSliceReference{
-		Start: copied.Start + (value.Content.Start - original.Start),
-		End:   copied.End - (original.End - value.Content.End),
-	}
-	value.BlockStringLiteral = copied
-	return d.AddStringValue(value)
+func (d *Document) ImportStringValue(raw ByteSlice, isBlockString bool) (ref int) {
+	return d.AddStringValue(StringValue{
+		BlockString:    isBlockString,
+		RawBlockString: isBlockString,
+		Content:        d.Input.AppendInputBytes(raw),
+	})
 }

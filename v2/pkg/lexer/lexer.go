@@ -369,8 +369,7 @@ func (l *Lexer) readBlockString(tok *token.Token) {
 	}
 	tok.SetEnd(end, l.input.TextPosition)
 
-	tok.BlockStringLiteral = tok.Literal
-	content := l.input.ByteSlice(tok.BlockStringLiteral)
+	content := l.input.RawBytes[tok.Literal.Start:end]
 	text := bytes.TrimLeft(content, blockStringWhitespace)
 	tok.Literal.Start += uint32(len(content) - len(text))
 	tok.Literal.End = tok.Literal.Start + uint32(len(bytes.TrimRight(text, blockStringWhitespace)))
