@@ -552,7 +552,7 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 `,
 			}, withStreamingResponse()))
 
-			t.Run("nested defers with labels", runWithoutError(ExecutionEngineTestCase{
+			t.Run("nested defers with distinct Unicode and literal backslash labels", runWithoutError(ExecutionEngineTestCase{
 				schema: schema,
 				operation: func(t *testing.T) graphql.Request {
 					return graphql.Request{
@@ -561,9 +561,9 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 						query DeferUserTitle {
 							user {
 								name
-								... @defer(label: "outer") {
+								... @defer(label: "\u0041") {
 									title
-									... @defer(label: "inner") {
+									... @defer(label: "\\u0041") {
 										id
 									}
 								}
@@ -572,8 +572,8 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 					}
 				},
 				dataSources: tc.dataSources,
-				expectedResponse: `{"data":{"user":{"name":"Black"}},"pending":[{"id":"1","path":["user"],"label":"outer"}],"hasNext":true}
-{"incremental":[{"data":{"title":"Sabbat"},"id":"1"}],"completed":[{"id":"1"}],"pending":[{"id":"2","path":["user"],"label":"inner"}],"hasNext":true}
+				expectedResponse: `{"data":{"user":{"name":"Black"}},"pending":[{"id":"1","path":["user"],"label":"A"}],"hasNext":true}
+{"incremental":[{"data":{"title":"Sabbat"},"id":"1"}],"completed":[{"id":"1"}],"pending":[{"id":"2","path":["user"],"label":"\\u0041"}],"hasNext":true}
 {"incremental":[{"data":{"id":"1"},"id":"2"}],"completed":[{"id":"2"}],"hasNext":false}
 `,
 			}, withStreamingResponse()))

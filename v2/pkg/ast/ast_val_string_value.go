@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 )
 
@@ -36,27 +37,14 @@ func (d *Document) StringValueContentString(ref int) string {
 }
 
 // Escaping for the content of a regular string.
-var (
-	stringContentEscaper   = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`)
-	stringContentUnescaper = strings.NewReplacer(
-		`\\`, `\`, `\"`, `"`, `\/`, `/`,
-		`\n`, "\n", `\r`, "\r", `\t`, "\t", `\b`, "\b", `\f`, "\f",
-	)
-)
+var stringContentEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`)
 
-// StringValueAsString returns the string that a string value holds. For a
-// regular string it is the content with the escape sequences of one character
-// replaced, a unicode escape is kept as written. For a block string it is
-// BlockStringValueContentString.
+// StringValueAsString returns the GraphQL value of a regular or block string.
 func (d *Document) StringValueAsString(ref int) string {
 	if d.StringValues[ref].BlockString {
 		return d.BlockStringValueContentString(ref)
 	}
-	content := d.StringValueContentString(ref)
-	if strings.IndexByte(content, '\\') == -1 {
-		return content
-	}
-	return stringContentUnescaper.Replace(content)
+	return escape.UnescapeGraphQLString(d.StringValueContentString(ref))
 }
 
 func (d *Document) StringValueIsBlockString(ref int) bool {

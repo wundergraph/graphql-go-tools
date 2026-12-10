@@ -111,6 +111,10 @@ func TestStringValueAsString(t *testing.T) {
 	}{
 		{name: "escapes of one character", literal: `"a \"b\" \\ \/ \t\n"`, expected: "a \"b\" \\ / \t\n"},
 		{name: "an escaped backslash before a letter", literal: `"a\\nb"`, expected: `a\nb`},
+		{name: "Unicode escapes", literal: `"\u0041\uD83D\uDE00\u{1F600}"`, expected: "A😀😀"},
+		{name: "literal Unicode escape spellings", literal: `"\\u0041\\u{1F600}"`, expected: `\u0041\u{1F600}`},
+		{name: "Unicode escapes next to other escapes", literal: `"\u{22}\n\u005C\u0031"`, expected: "\"\n\\1"},
+		{name: "incomplete Unicode escapes stay literal", literal: `"\uDF00\u{110000}\u12"`, expected: `\uDF00\u{110000}\u12`},
 		{name: "a block string has no escapes", literal: `"""a\nb"""`, expected: `a\nb`},
 		{name: "a block string without its indentation", literal: "\"\"\"\n    a\n      b\n    \"\"\"", expected: "a\n  b"},
 	}
