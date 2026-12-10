@@ -11,15 +11,20 @@ import (
 // example:
 // "foo"
 type StringValue struct {
-	BlockString bool               // """foo""" = blockString, "foo" string
-	Content     ByteSliceReference // e.g. foo
+	BlockString        bool               // """foo""" = blockString, "foo" string
+	Content            ByteSliceReference // e.g. foo
+	BlockStringLiteral ByteSliceReference `json:",omitzero"` // full text between the triple quotes
 }
 
 func (d *Document) CopyStringValue(ref int) int {
-	return d.AddStringValue(StringValue{
-		BlockString: d.StringValues[ref].BlockString,
-		Content:     d.copyByteSliceReference(d.StringValues[ref].Content),
-	})
+	return d.ImportStringValueFrom(d, ref)
+}
+
+func (s StringValue) literal() ByteSliceReference {
+	if s.BlockStringLiteral != (ByteSliceReference{}) {
+		return s.BlockStringLiteral
+	}
+	return s.Content
 }
 
 func (d *Document) StringValue(ref int) StringValue {
@@ -39,28 +44,20 @@ func (d *Document) StringValueIsBlockString(ref int) bool {
 }
 
 func (d *Document) BlockStringValueContentRawBytes(ref int) []byte {
-
-	// Gets the full block string content, just inside the """ quotes.
-	// This is needed because the lexer ignores whitespace and we need to preserve it
-	// to account for the indentation of the block string.
-
-	blockStart := 0
-	for i := int(d.StringValues[ref].Content.Start) - 1; i >= 0; i-- {
-		if d.Input.RawBytes[i] == '"' {
-			blockStart = i + 1
-			break
-		}
+	value := d.StringValues[ref]
+	if value.BlockStringLiteral != (ByteSliceReference{}) {
+		return d.Input.ByteSlice(value.BlockStringLiteral)
 	}
-
-	blockEnd := d.Input.Length
-	for i := int(d.StringValues[ref].Content.End); i < d.Input.Length; i++ {
-		if d.Input.RawBytes[i] == '"' {
-			blockEnd = i
-			break
-		}
+	content := value.Content
+	raw := d.Input.RawBytes
+	// Older ASTs may only have a trimmed Content range inside the quoted source.
+	const whitespace = " \t\r\n"
+	before := bytes.TrimRight(raw[:content.Start], whitespace)
+	after := bytes.TrimLeft(raw[content.End:], whitespace)
+	if bytes.HasSuffix(before, blockQuotes) && bytes.HasPrefix(after, blockQuotes) {
+		return raw[len(before) : len(raw)-len(after)]
 	}
-
-	return d.Input.RawBytes[blockStart:blockEnd]
+	return d.Input.ByteSlice(content)
 }
 
 func (d *Document) BlockStringValueContentRawString(ref int) string {
@@ -139,8 +136,28 @@ func (d *Document) AddStringValue(value StringValue) (ref int) {
 }
 
 func (d *Document) ImportStringValue(raw ByteSlice, isBlockString bool) (ref int) {
-	return d.AddStringValue(StringValue{
+	value := StringValue{
 		BlockString: isBlockString,
 		Content:     d.Input.AppendInputBytes(raw),
-	})
+	}
+	if isBlockString {
+		value.BlockStringLiteral = value.Content
+	}
+	return d.AddStringValue(value)
+}
+
+// ImportStringValueFrom copies the literal and keeps Content at the same offset within it.
+func (d *Document) ImportStringValueFrom(from *Document, ref int) int {
+	value := from.StringValues[ref]
+	if value.BlockStringLiteral == (ByteSliceReference{}) {
+		return d.ImportStringValue(from.Input.ByteSlice(value.Content), value.BlockString)
+	}
+	original := value.BlockStringLiteral
+	copied := d.Input.AppendInputBytes(from.Input.ByteSlice(original))
+	value.Content = ByteSliceReference{
+		Start: copied.Start + (value.Content.Start - original.Start),
+		End:   copied.End - (original.End - value.Content.End),
+	}
+	value.BlockStringLiteral = copied
+	return d.AddStringValue(value)
 }

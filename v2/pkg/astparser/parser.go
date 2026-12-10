@@ -688,8 +688,9 @@ func (p *Parser) parseStringValue() (ref int, pos position.Position) {
 		return ast.InvalidRef, position.Position{}
 	}
 	stringValue := ast.StringValue{
-		Content:     value.Literal,
-		BlockString: value.Keyword == keyword.BLOCKSTRING,
+		Content:            value.Literal,
+		BlockString:        value.Keyword == keyword.BLOCKSTRING,
+		BlockStringLiteral: value.BlockStringLiteral,
 	}
 
 	return p.document.AddStringValue(stringValue), value.TextPosition
