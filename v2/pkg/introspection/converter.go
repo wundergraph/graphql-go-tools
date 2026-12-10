@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astimport"
@@ -261,18 +260,7 @@ func (j *JsonConverter) importDefaultValue(defaultValue *string) (out ast.Defaul
 
 func (j *JsonConverter) importDeprecatedDirective(reason *string) (ref int) {
 	var args []int
-	switch {
-	case reason == nil:
-	case strings.Contains(*reason, "\n"):
-		// A reason with several lines is written as a block string.
-		content := strings.ReplaceAll(*reason, `"""`, `\"""`)
-		value := ast.Value{
-			Kind: ast.ValueKindString,
-			Ref:  j.doc.ImportStringValue([]byte(content), true),
-		}
-		j.doc.AddValue(value)
-		args = append(args, j.doc.ImportArgument(DeprecationReasonArgName, value))
-	default:
+	if reason != nil {
 		args = append(args, j.doc.AddStringArgument(DeprecationReasonArgName, *reason))
 	}
 

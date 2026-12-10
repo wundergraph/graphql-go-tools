@@ -115,7 +115,13 @@ func (f *deferExpandIntoInternalVisitor) EnterInlineFragment(ref int) {
 	labelValue, hasLabel := f.operation.DirectiveArgumentValueByName(directiveRef, literal.LABEL)
 	label := ""
 	if hasLabel && labelValue.Kind == ast.ValueKindString {
-		label = f.operation.StringValueContentString(labelValue.Ref)
+		// The label is written back as a regular string, which escapes it. A
+		// block string has no escapes to read.
+		if f.operation.StringValueIsBlockString(labelValue.Ref) {
+			label = f.operation.StringValueContentString(labelValue.Ref)
+		} else {
+			label = f.operation.StringValueAsString(labelValue.Ref)
+		}
 	}
 
 	f.currentDeferId++

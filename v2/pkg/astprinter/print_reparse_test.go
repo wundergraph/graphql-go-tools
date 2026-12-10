@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
@@ -96,6 +97,31 @@ func TestAddedStringArgumentReadsBackAsItsValue(t *testing.T) {
 			require.Len(t, reparsed.Arguments, 1, printed)
 			require.Len(t, reparsed.StringValues, 1, printed)
 			require.Equal(t, value, reparsed.StringValueAsString(0))
+		})
+	}
+}
+
+func TestStringValueAsString(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		literal  string
+		expected string
+	}{
+		{name: "escapes of one character", literal: `"a \"b\" \\ \/ \t\n"`, expected: "a \"b\" \\ / \t\n"},
+		{name: "an escaped backslash before a letter", literal: `"a\\nb"`, expected: `a\nb`},
+		{name: "a block string has no escapes", literal: `"""a\nb"""`, expected: `a\nb`},
+		{name: "a block string without its indentation", literal: "\"\"\"\n    a\n      b\n    \"\"\"", expected: "a\n  b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			doc, report := astparser.ParseGraphqlDocumentString(`{ a(b: ` + tt.literal + `) }`)
+			require.False(t, report.HasErrors(), report.Error())
+			require.Len(t, doc.StringValues, 1)
+			assert.Equal(t, tt.expected, doc.StringValueAsString(0))
 		})
 	}
 }

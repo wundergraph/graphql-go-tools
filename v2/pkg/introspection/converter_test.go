@@ -91,7 +91,7 @@ func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
 			Name: "Query",
 			Fields: []Field{
 				{Name: "a", Type: TypeRef{Kind: SCALAR, Name: new("String")}, IsDeprecated: true, DeprecationReason: new(`use "b" or \ instead`)},
-				{Name: "c", Type: TypeRef{Kind: SCALAR, Name: new("String")}, IsDeprecated: true, DeprecationReason: new("use\n\"d\" instead")},
+				{Name: "c", Type: TypeRef{Kind: SCALAR, Name: new("String")}, IsDeprecated: true, DeprecationReason: new("use\n\"\"\"d\"\"\" instead")},
 			},
 		}, {
 			Kind: SCALAR,
@@ -107,7 +107,7 @@ func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
 	sdl := &bytes.Buffer{}
 	require.NoError(t, astprinter.PrintIndent(doc, []byte("  "), sdl))
 
-	assert.Equal(t, []string{`use "b" or \ instead`, "use\n\"d\" instead"}, reasons(sdl.Bytes()), sdl.String())
+	assert.Equal(t, []string{`use "b" or \ instead`, "use\n\"\"\"d\"\"\" instead"}, reasons(sdl.Bytes()), sdl.String())
 }
 
 func BenchmarkJsonConverter_GraphQLDocument(b *testing.B) {

@@ -38,12 +38,20 @@ func (d *Document) StringValueContentString(ref int) string {
 // Escaping for the content of a regular string.
 var (
 	stringContentEscaper   = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`)
-	stringContentUnescaper = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\n`, "\n", `\r`, "\r")
+	stringContentUnescaper = strings.NewReplacer(
+		`\\`, `\`, `\"`, `"`, `\/`, `/`,
+		`\n`, "\n", `\r`, "\r", `\t`, "\t", `\b`, "\b", `\f`, "\f",
+	)
 )
 
-// StringValueAsString returns the string that a string value holds: its content
-// with the escape sequences \\, \", \n and \r replaced.
+// StringValueAsString returns the string that a string value holds. For a
+// regular string it is the content with the escape sequences of one character
+// replaced, a unicode escape is kept as written. For a block string it is
+// BlockStringValueContentString.
 func (d *Document) StringValueAsString(ref int) string {
+	if d.StringValues[ref].BlockString {
+		return d.BlockStringValueContentString(ref)
+	}
 	content := d.StringValueContentString(ref)
 	if strings.IndexByte(content, '\\') == -1 {
 		return content
