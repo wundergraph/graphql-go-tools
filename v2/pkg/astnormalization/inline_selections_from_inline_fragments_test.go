@@ -161,29 +161,32 @@ func TestResolveInlineFragments(t *testing.T) {
 						}
 					}`)
 	})
-}
 
-func TestResolveInlineFragments_WithoutSelectionSet(t *testing.T) {
-	definition := unsafeparser.ParseGraphqlDocumentString(testDefinition)
-	require.NoError(t, asttransform.MergeDefinitionWithBaseSchema(&definition))
+	t.Run("without selection set", func(t *testing.T) {
+		definition := unsafeparser.ParseGraphqlDocumentString(testDefinition)
+		require.NoError(t, asttransform.MergeDefinitionWithBaseSchema(&definition))
 
-	// The parser rejects an inline fragment without a selection set, so the document is edited by hand.
-	// The unset reference points at the selection set that encloses the fragment,
-	// which is what the parser used to produce for `{ ... on Query }`.
-	operation := unsafeparser.ParseGraphqlDocumentString(`{ dog { ... on Dog { name } } }`)
-	require.Len(t, operation.InlineFragments, 1)
-	require.Equal(t, "dog", operation.FieldNameString(1))
-	enclosing := operation.Fields[1].SelectionSet
-	operation.InlineFragments[0].SelectionSet = enclosing
-	operation.InlineFragments[0].HasSelections = false
+		// Start from a valid operation with one inline fragment directly in the query.
+		operation := unsafeparser.ParseGraphqlDocumentString(`{ ... on Query { __typename } }`)
+		fragment := &operation.InlineFragments[0]
+		querySelectionSet := operation.OperationDefinitions[0].SelectionSet
 
-	report := operationreport.Report{}
-	walker := astvisitor.NewWalker(48)
-	inlineSelectionsFromInlineFragments(&walker)
-	walker.Walk(&operation, &definition, &report)
-	require.False(t, report.HasErrors())
+		// Turn it into `{ ... on Query }` as the parser used to store it:
+		// the fragment has no selections, and its leftover reference
+		// points at the selection set of the query, the one it is part of.
+		fragment.HasSelections = false
+		fragment.SelectionSet = querySelectionSet
 
-	got, err := astprinter.PrintString(&operation)
-	require.NoError(t, err)
-	assert.Equal(t, "{dog {... on Dog }}", got)
+		// Inlining such a fragment would replace it with itself, forever.
+		// The walk returns only if the fragment is skipped.
+		report := operationreport.Report{}
+		walker := astvisitor.NewWalker(48)
+		inlineSelectionsFromInlineFragments(&walker)
+		walker.Walk(&operation, &definition, &report)
+		require.False(t, report.HasErrors())
+
+		got, err := astprinter.PrintString(&operation)
+		require.NoError(t, err)
+		assert.Equal(t, "{... on Query }", got)
+	})
 }
