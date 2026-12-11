@@ -26,6 +26,9 @@ import (
 type DataBuffer struct {
 	mu   sync.Mutex
 	data *astjson.Value
+
+	// Failed response fields shared with deferred consumers of the same document.
+	failedContextFields map[contextField]struct{}
 }
 
 // Lock acquires the guard. It must be held for the whole critical section that

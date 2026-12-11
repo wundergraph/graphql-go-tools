@@ -137,6 +137,16 @@ type PostProcessingConfiguration struct {
 	// In this case, the result would be {"a":1,"foo":"bar"}
 	// This is useful if we make multiple fetches, e.g. parallel fetches, that would otherwise overwrite each other
 	MergePath []string
+
+	// IsolateDuplicateTargets gives every additional target of a deduplicated entity its own copy
+	// of the nested objects and lists. Postprocess sets it when a contextual fetch, or a dependent
+	// of one, writes below the merge: the targets can have different ancestors.
+	IsolateDuplicateTargets bool
+
+	// RecordContextFieldErrors makes the loader record the error paths of this fetch's response
+	// for the @fromContext arguments that read them. Postprocess sets it on every contextual
+	// fetch and on every fetch that a contextual fetch depends on.
+	RecordContextFieldErrors bool
 }
 
 // Equals compares two PostProcessingConfiguration objects
@@ -155,7 +165,8 @@ func (ppc *PostProcessingConfiguration) Equals(other *PostProcessingConfiguratio
 		return false
 	}
 
-	return true
+	return ppc.IsolateDuplicateTargets == other.IsolateDuplicateTargets &&
+		ppc.RecordContextFieldErrors == other.RecordContextFieldErrors
 }
 
 func (*SingleFetch) FetchKind() FetchKind {
@@ -392,6 +403,8 @@ type FetchDependencyOrigin struct {
 	IsKey bool `json:"isKey"`
 	// IsRequires is true if the Coordinate is a @requires dependency
 	IsRequires bool `json:"isRequires"`
+	// IsContext is true if the coordinate supplies a @fromContext argument.
+	IsContext bool `json:"isContext,omitempty"`
 }
 
 // FetchReason explains who requested a specific (TypeName, FieldName) coordinate.
@@ -403,6 +416,7 @@ type FetchReason struct {
 	ByUser      bool     `json:"by_user,omitempty"`
 	IsKey       bool     `json:"is_key,omitempty"`
 	IsRequires  bool     `json:"is_requires,omitempty"`
+	IsContext   bool     `json:"is_context,omitempty"`
 	Nullable    bool     `json:"-"`
 }
 

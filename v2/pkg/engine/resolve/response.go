@@ -113,6 +113,9 @@ type GraphQLResponseInfo struct {
 	// deduplicated by {DataSourceID, TypeName, FieldName}. It is populated once per plan by the
 	// postprocess package while building the fetch tree, and drives pre-fetch field authorization.
 	AuthorizationCoordinates []AuthorizationCoordinate
+	// HasContextFetches is set by postprocess when a fetch reads a @fromContext argument.
+	// Only then does the loader record the targets that a failed fetch leaves without context.
+	HasContextFetches bool
 }
 
 // AuthorizationCoordinate is a protected field coordinate paired with the data source that resolves it.

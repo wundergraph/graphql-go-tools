@@ -28,6 +28,103 @@ func (c *createMultiFetch) ProcessFetchTree(root *resolve.FetchTreeNode) {
 	c.walk(root, root)
 }
 
+// Mark what a contextual fetch and its dependents can affect. Do this on the flat
+// graph so dependencies crossing a @defer boundary are included.
+//   - A context group can fail for only some targets. A merged fetch would replace
+//     the dependency IDs with a union and carry the failure into unrelated entries.
+//   - A deduplicated entity is merged into all its targets by reference. The targets
+//     can have different ancestors, so a contextual write below the merge needs copies.
+func (c *createMultiFetch) markContextWrites(response *resolve.GraphQLResponse) {
+	if response.Fetches == nil {
+		return
+	}
+	var queue []*resolve.FetchItem
+	children := make(map[int][]*resolve.FetchItem)
+	byID := make(map[int]*resolve.SingleFetch)
+	for _, node := range response.Fetches.ChildNodes {
+		if node.Item == nil {
+			continue
+		}
+		fetch, ok := node.Item.Fetch.(*resolve.SingleFetch)
+		if !ok {
+			continue
+		}
+		byID[fetch.FetchID] = fetch
+		if slices.ContainsFunc(fetch.Variables, func(v resolve.Variable) bool { return v.GetVariableKind() == resolve.AncestorVariableKind }) {
+			queue = append(queue, node.Item)
+		}
+		for _, id := range fetch.DependsOnFetchIDs {
+			children[id] = append(children[id], node.Item)
+		}
+	}
+	if len(queue) == 0 {
+		return
+	}
+	if response.Info != nil {
+		response.Info.HasContextFetches = true
+	}
+	// A context source field comes from a fetch that the contextual fetch depends on.
+	// The contextual fetch itself reports the errors of its failed representations.
+	for _, item := range queue {
+		fetch := item.Fetch.(*resolve.SingleFetch)
+		fetch.PostProcessing.RecordContextFieldErrors = true
+		for _, id := range fetch.DependsOnFetchIDs {
+			if producer, ok := byID[id]; ok {
+				producer.PostProcessing.RecordContextFieldErrors = true
+			}
+		}
+	}
+	var writes [][]string
+	seen := make(map[int]bool)
+	for len(queue) > 0 {
+		item := queue[0]
+		queue = queue[1:]
+		fetch := item.Fetch.(*resolve.SingleFetch)
+		if seen[fetch.FetchID] {
+			continue
+		}
+		seen[fetch.FetchID] = true
+		if !c.disable && fetch.SubgraphOperation != nil {
+			fetch.SubgraphOperation.RequiresIndividualFetch = true
+		}
+		var path []string
+		for _, element := range item.FetchPath {
+			path = append(path, element.Path...)
+		}
+		writes = append(writes, path)
+		queue = append(queue, children[fetch.FetchID]...)
+	}
+	for _, node := range response.Fetches.ChildNodes {
+		if node.Item == nil {
+			continue
+		}
+		if fetch, ok := node.Item.Fetch.(*resolve.SingleFetch); ok && fetch.RequiresEntityBatchFetch {
+			fetch.PostProcessing.IsolateDuplicateTargets = slices.ContainsFunc(writes, func(write []string) bool {
+				return mergeOverlapsContext(node.Item.FetchPath, fetch.PostProcessing.MergePath, write)
+			})
+		}
+	}
+}
+
+// Either the contextual fetch or the merge can be the ancestor. Ignore list
+// wrappers and type conditions, so all runtime variants of a field are covered.
+func mergeOverlapsContext(fetchPath []resolve.FetchItemPathElement, mergePath, contextPath []string) bool {
+	matches := func(fields []string) bool {
+		common := min(len(fields), len(contextPath))
+		if !slices.Equal(fields[:common], contextPath[:common]) {
+			return false
+		}
+		contextPath = contextPath[common:]
+		return true
+	}
+	for _, element := range fetchPath {
+		if !matches(element.Path) {
+			return false
+		}
+	}
+	return matches(mergePath)
+}
+
 // walk descends the ORGANIZED tree (produced by orderSequenceByDependencies +
 // createParallelNodes, run just before this stage) and merges same-datasource
 // entity fetches inside every real FetchTreeNodeKindParallel group. There is no
@@ -192,6 +289,8 @@ func (c *createMultiFetch) mergeGroup(root, parent *resolve.FetchTreeNode, group
 				SelectResponseDataPath:   []string{"data", alias},
 				SelectResponseErrorsPath: []string{"errors"},
 				MergePath:                m.PostProcessing.MergePath,
+				IsolateDuplicateTargets:  m.PostProcessing.IsolateDuplicateTargets,
+				RecordContextFieldErrors: m.PostProcessing.RecordContextFieldErrors,
 			},
 			OriginKind:            originKind,
 			RepresentationsPrefix: []byte(repPrefix),
@@ -368,7 +467,7 @@ func (c *createMultiFetch) isCandidate(node *resolve.FetchTreeNode) bool {
 	if !fetch.RequiresEntityFetch && !fetch.RequiresEntityBatchFetch {
 		return false
 	}
-	if fetch.SubgraphOperation == nil || fetch.Info == nil {
+	if fetch.SubgraphOperation == nil || fetch.SubgraphOperation.RequiresIndividualFetch || fetch.Info == nil {
 		return false
 	}
 	return representationsFragmentIndex(fetch) != -1
