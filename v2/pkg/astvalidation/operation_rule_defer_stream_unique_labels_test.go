@@ -12,13 +12,21 @@ import (
 func TestDeferStreamHaveUniqueLabels(t *testing.T) {
 	t.Run("block and quoted labels with the same value", func(t *testing.T) {
 		report := normalizeWithDeferPrevalidation(t, testDefinition, `{ dog {
-			... @defer(label: "a\n\u{62}") { name }
+			... @defer(label: "a\nb") { name }
 			... @defer(label: """
 				a
 				b
 			""") { nickname }
 		} }`, "", "")
 		assert.Contains(t, report.Error(), "must be unique")
+	})
+
+	t.Run("Unicode escape and literal character produce the same label", func(t *testing.T) {
+		report := normalizeWithDeferPrevalidation(t, testDefinition, `{ dog {
+			... @defer(label: "\u{62}") { name }
+			... @defer(label: "b") { nickname }
+		} }`, "", "")
+		assert.Contains(t, report.Error(), `label "b" must be unique`)
 	})
 
 	t.Run("[L1] label with variable if reserves its value", func(t *testing.T) {
