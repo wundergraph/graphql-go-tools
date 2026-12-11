@@ -133,6 +133,18 @@ func contextRuntimeTypes(definition *ast.Document, typeName string) []string {
 	}
 }
 
+// contextProviders holds the context providers of every data source of one graph.
+// An argument and its provider can have records on different data sources.
+type contextProviders []ContextProvider
+
+func collectContextProviders(dataSources []DataSource) contextProviders {
+	var providers contextProviders
+	for _, ds := range dataSources {
+		providers = append(providers, ds.FederationConfiguration().ContextProviders...)
+	}
+	return providers
+}
+
 type FederationInfo interface {
 	HasKeyRequirement(typeName, requiresFields string) bool
 	RequiredFieldsByKey(typeName string) []FederationFieldConfiguration
