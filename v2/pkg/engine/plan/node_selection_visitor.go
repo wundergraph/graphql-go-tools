@@ -350,6 +350,7 @@ func (c *nodeSelectionVisitor) handleFieldRequiredByRequires(fieldCtx fieldRequi
 		return
 	}
 
+	c.handleContextArguments(fieldCtx, fieldKey)
 	requiresConfiguration, exists := fieldCtx.dsConfig.RequiredFieldsByRequires(fieldCtx.typeName, fieldCtx.fieldName)
 
 	if !exists {

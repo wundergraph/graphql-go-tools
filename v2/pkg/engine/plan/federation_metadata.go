@@ -4,11 +4,56 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 )
 
+type ContextProvider struct {
+	ContextName string
+	Provider    ContextProviderType
+}
+
+type ContextProviderType interface {
+	matchesRuntimeType(definition *ast.Document, scope, runtimeType string) bool
+}
+
+type ConcreteContextProvider struct {
+	TypeName string
+}
+
+func (p ConcreteContextProvider) matchesRuntimeType(_ *ast.Document, _, runtimeType string) bool {
+	return p.TypeName == runtimeType
+}
+
+type AbstractContextProvider struct {
+	TypeName          string
+	ConcreteTypeNames []string
+}
+
+func (p AbstractContextProvider) matchesRuntimeType(definition *ast.Document, scope, runtimeType string) bool {
+	return p.TypeName == scope || slices.Contains(p.ConcreteTypeNames, runtimeType) ||
+		slices.Contains(contextRuntimeTypes(definition, p.TypeName), runtimeType)
+}
+
+type ContextArgument struct {
+	ContextName, TypeName, FieldName, ArgumentName, ContextSelection string
+
+	// Resolved against the receiving datasource's schema at configuration time.
+	upstreamSchema *ast.Document
+	typeRef        int
+	// selection is ContextSelection parsed as a fragment on TypeName at configuration time.
+	// Concurrent planners share it and only read it.
+	selection *ast.Document
+}
+
+type contextArgumentKey struct {
+	typeName, fieldName string
+}
+
 type FederationMetaData struct {
+	ContextProviders []ContextProvider
+	ContextArguments []ContextArgument
 	Keys             FederationFieldConfigurations
 	Requires         FederationFieldConfigurations
 	Provides         FederationFieldConfigurations
@@ -16,6 +61,76 @@ type FederationMetaData struct {
 	InterfaceObjects []EntityInterfaceConfiguration
 
 	entityTypeNames map[string]struct{}
+	// contextArgumentsByField indexes ContextArguments by the receiving field.
+	contextArgumentsByField map[contextArgumentKey][]ContextArgument
+}
+
+// unsupportedContextSelection names an alias, a directive or a fragment spread in a selection.
+// The context value has the shape of the provider type, so these parts have no meaning there.
+func unsupportedContextSelection(doc *ast.Document) string {
+	for ref := range doc.Fields {
+		if doc.FieldAliasIsDefined(ref) {
+			return fmt.Sprintf("alias %s on field %s", doc.FieldAliasString(ref), doc.FieldNameString(ref))
+		}
+		if doc.FieldHasDirectives(ref) {
+			return fmt.Sprintf("directive on field %s", doc.FieldNameString(ref))
+		}
+	}
+	for ref := range doc.InlineFragments {
+		if doc.InlineFragments[ref].HasDirectives {
+			return "directive on an inline fragment"
+		}
+	}
+	if len(doc.FragmentSpreads) > 0 {
+		return "fragment spread"
+	}
+	return ""
+}
+
+// compileContextArguments parses each context selection once and indexes the
+// arguments by their receiving field. It runs after the upstream types are resolved.
+func (m *FederationMetaData) compileContextArguments() error {
+	m.contextArgumentsByField = make(map[contextArgumentKey][]ContextArgument, len(m.ContextArguments))
+	for i := range m.ContextArguments {
+		arg := &m.ContextArguments[i]
+		set := strings.TrimSpace(arg.ContextSelection)
+		if len(set) < 2 || set[0] != '{' || set[len(set)-1] != '}' {
+			return fmt.Errorf("invalid selection for context argument %s.%s(%s:)", arg.TypeName, arg.FieldName, arg.ArgumentName)
+		}
+		fragment, report := RequiredFieldsFragment(arg.TypeName, set[1:len(set)-1], false)
+		if report.HasErrors() {
+			return fmt.Errorf("invalid selection for context argument %s.%s(%s:): %w", arg.TypeName, arg.FieldName, arg.ArgumentName, report)
+		}
+		if reason := unsupportedContextSelection(fragment); reason != "" {
+			return fmt.Errorf("invalid selection for context argument %s.%s(%s:): %s", arg.TypeName, arg.FieldName, arg.ArgumentName, reason)
+		}
+		arg.selection = fragment
+		key := contextArgumentKey{typeName: arg.TypeName, fieldName: arg.FieldName}
+		m.contextArgumentsByField[key] = append(m.contextArgumentsByField[key], *arg)
+	}
+	return nil
+}
+
+func (m *FederationMetaData) contextArguments(typeName, fieldName string) []ContextArgument {
+	return m.contextArgumentsByField[contextArgumentKey{typeName: typeName, fieldName: fieldName}]
+}
+
+// A selection on an abstract ancestor may run under several concrete providers.
+func contextRuntimeTypes(definition *ast.Document, typeName string) []string {
+	node, ok := definition.NodeByNameStr(typeName)
+	if !ok {
+		return nil
+	}
+	switch node.Kind {
+	case ast.NodeKindInterfaceTypeDefinition:
+		names, _ := definition.InterfaceTypeDefinitionImplementedByObjectWithNames(node.Ref)
+		return names
+	case ast.NodeKindUnionTypeDefinition:
+		names, _ := definition.UnionTypeDefinitionMemberTypeNames(node.Ref)
+		return names
+	default:
+		return []string{typeName}
+	}
 }
 
 type FederationInfo interface {
