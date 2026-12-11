@@ -459,14 +459,7 @@ Loop:
 	return
 }
 
-// ParseValue parses the next GraphQL input value, allowing variable references.
-func (p *Parser) ParseValue() ast.Value {
-	return p.parseValue(true)
-}
-
-// parseValue parses a constant when allowVariables is false. List elements and
-// object fields inherit the same setting.
-func (p *Parser) parseValue(allowVariables bool) (value ast.Value) {
+func (p *Parser) ParseValue() (value ast.Value) {
 
 	next, literal := p.peekLiteral()
 
@@ -488,11 +481,6 @@ func (p *Parser) parseValue(allowVariables bool) (value ast.Value) {
 			value.Ref, value.Position = p.parseEnumValue()
 		}
 	case keyword.DOLLAR:
-		if !allowVariables {
-			dollar := p.read()
-			p.report.AddExternalError(operationreport.ErrDefaultValueMustBeConstant(dollar.TextPosition))
-			return
-		}
 		value.Kind = ast.ValueKindVariable
 		value.Ref, value.Position = p.parseVariableValue()
 	case keyword.INTEGER:
@@ -505,10 +493,10 @@ func (p *Parser) parseValue(allowVariables bool) (value ast.Value) {
 		value = p.parseNegativeNumberValue()
 	case keyword.LBRACK:
 		value.Kind = ast.ValueKindList
-		value.Ref = p.parseValueList(allowVariables)
+		value.Ref = p.parseValueList()
 	case keyword.LBRACE:
 		value.Kind = ast.ValueKindObject
-		value.Ref, value.Position = p.parseObjectValue(allowVariables)
+		value.Ref, value.Position = p.parseObjectValue()
 	default:
 		p.errUnexpectedToken(p.read())
 	}
@@ -516,7 +504,7 @@ func (p *Parser) parseValue(allowVariables bool) (value ast.Value) {
 	return
 }
 
-func (p *Parser) parseObjectValue(allowVariables bool) (ref int, pos position.Position) {
+func (p *Parser) parseObjectValue() (ref int, pos position.Position) {
 	var objectValue ast.ObjectValue
 	objectValue.LBRACE = p.mustRead(keyword.LBRACE).TextPosition
 
@@ -527,7 +515,7 @@ func (p *Parser) parseObjectValue(allowVariables bool) (ref int, pos position.Po
 			objectValue.RBRACE = p.read().TextPosition
 			return p.document.AddObjectValue(objectValue), objectValue.LBRACE
 		case keyword.IDENT:
-			ref := p.parseObjectField(allowVariables)
+			ref := p.parseObjectField()
 			if cap(objectValue.Refs) == 0 {
 				objectValue.Refs = p.document.Refs[p.document.NextRefIndex()][:0]
 			}
@@ -543,20 +531,20 @@ func (p *Parser) parseObjectValue(allowVariables bool) (ref int, pos position.Po
 	}
 }
 
-func (p *Parser) parseObjectField(allowVariables bool) int {
+func (p *Parser) parseObjectField() int {
 	nameToken := p.mustRead(keyword.IDENT)
 
 	objectField := ast.ObjectField{
 		Name:     nameToken.Literal,
 		Colon:    p.mustRead(keyword.COLON).TextPosition,
-		Value:    p.parseValue(allowVariables),
+		Value:    p.ParseValue(),
 		Position: nameToken.TextPosition,
 	}
 
 	return p.document.AddObjectField(objectField)
 }
 
-func (p *Parser) parseValueList(allowVariables bool) int {
+func (p *Parser) parseValueList() int {
 	var list ast.ListValue
 	list.LBRACK = p.mustRead(keyword.LBRACK).TextPosition
 
@@ -568,7 +556,7 @@ func (p *Parser) parseValueList(allowVariables bool) int {
 			p.document.ListValues = append(p.document.ListValues, list)
 			return len(p.document.ListValues) - 1
 		default:
-			value := p.parseValue(allowVariables)
+			value := p.ParseValue()
 			p.document.Values = append(p.document.Values, value)
 			ref := len(p.document.Values) - 1
 			if cap(list.Refs) == 0 {
@@ -1258,6 +1246,10 @@ func (p *Parser) parseDirectiveDefinition(description *ast.Description) {
 	}
 
 	directiveDefinition.On = p.mustReadIdentKey(identkeyword.ON).TextPosition
+	if p.report.HasErrors() {
+		// The tokens that follow a failed definition are not its locations.
+		return
+	}
 	p.parseDirectiveLocations(&directiveDefinition.DirectiveLocations)
 	p.document.DirectiveDefinitions = append(p.document.DirectiveDefinitions, directiveDefinition)
 	ref := len(p.document.DirectiveDefinitions) - 1
@@ -1620,7 +1612,12 @@ func (p *Parser) parseVariableDefinition(description *ast.Description) int {
 
 func (p *Parser) parseDefaultValue() ast.DefaultValue {
 	equals := p.mustRead(keyword.EQUALS).TextPosition
-	value := p.parseValue(false)
+	// ParseValue appends variable references in source order, including nested ones.
+	numVariables := len(p.document.VariableValues)
+	value := p.ParseValue()
+	if len(p.document.VariableValues) > numVariables && !p.report.HasErrors() {
+		p.report.AddExternalError(operationreport.ErrDefaultValueMustBeConstant(p.document.VariableValues[numVariables].Dollar))
+	}
 	return ast.DefaultValue{
 		IsDefined: true,
 		Equals:    equals,

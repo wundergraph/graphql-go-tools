@@ -45,13 +45,7 @@ func (v *valuesVisitor) EnterVariableDefinition(ref int) {
 		return // variable has no default value, deep type check not required
 	}
 
-	variable := v.operation.VariableDefinitions[ref]
-	if v.operation.ValueContainsVariable(variable.DefaultValue.Value) {
-		v.Report.AddExternalError(operationreport.ErrDefaultValueMustBeConstant(variable.DefaultValue.Equals))
-		return
-	}
-
-	v.valueSatisfiesOperationType(variable.DefaultValue.Value, variable.Type)
+	v.valueSatisfiesOperationType(v.operation.VariableDefinitions[ref].DefaultValue.Value, v.operation.VariableDefinitions[ref].Type)
 }
 
 func (v *valuesVisitor) EnterArgument(ref int) {
@@ -198,13 +192,7 @@ func (v *valuesVisitor) variableValueSatisfiesDefinitionType(value ast.Value, de
 	}
 
 	if hasDefaultValue {
-		defaultValue := v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue
-		if v.operation.ValueContainsVariable(defaultValue.Value) {
-			// Never follow a variable inside a default value: a cycle would overflow the stack.
-			// EnterVariableDefinition reports the error for this definition.
-			return false
-		}
-		return v.valueSatisfiesInputValueDefinitionType(defaultValue.Value, definitionTypeRef)
+		return v.valueSatisfiesInputValueDefinitionType(v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue.Value, definitionTypeRef)
 	}
 
 	return true
@@ -608,13 +596,7 @@ func (v *valuesVisitor) variableValueHasMatchingTypeName(value ast.Value, defini
 	}
 
 	if v.operation.VariableDefinitionHasDefaultValue(variableDefinitionRef) {
-		defaultValue := v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue
-		if v.operation.ValueContainsVariable(defaultValue.Value) {
-			// Never follow a variable inside a default value: a cycle would overflow the stack.
-			// EnterVariableDefinition reports the error for this definition.
-			return false
-		}
-		return v.valueSatisfiesInputValueDefinitionType(defaultValue.Value, definitionTypeRef)
+		return v.valueSatisfiesInputValueDefinitionType(v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue.Value, definitionTypeRef)
 	}
 
 	if !bytes.Equal(actualTypeName, expectedTypeName) {

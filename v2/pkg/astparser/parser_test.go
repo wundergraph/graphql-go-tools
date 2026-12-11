@@ -24,7 +24,16 @@ func TestParser_ConstantDefaults(t *testing.T) {
 		{"self reference", `query($source: Int = $source) { __typename }`},
 		{"list element", `query($source: Int = 1, $target: [Int] = [$source]) { __typename }`},
 		{"object field", `query($source: Int = 1, $target: Filter = {limit: $source}) { __typename }`},
-		{"nested schema input default", `input Filter { limits: [Int] = [$source] }`},
+		{"schema input field default", `input Filter { limit: Int = $source }`},
+		{"schema input field list default", `input Filter { limits: [Int] = [$source] }`},
+		{"schema input field object default", `input Filter { nested: Filter = {limit: $source} }`},
+		{"schema field argument default", `type Query { search(limit: Int = $source): Int }`},
+		{"schema field argument list default", `type Query { search(limits: [Int] = [$source]): Int }`},
+		{"schema field argument object default", `type Query { search(filter: Filter = {limit: $source}): Int }`},
+		{"schema interface field argument default", `interface Node { search(limit: Int = $source): Int }`},
+		{"schema directive argument default", `directive @limit(max: Int = $source) on FIELD`},
+		{"schema directive argument list default", `directive @limit(max: [Int] = [$source]) on FIELD`},
+		{"schema directive argument object default", `directive @limit(filter: Filter = {limit: $source}) on FIELD`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, report := ParseGraphqlDocumentString(tt.input)
@@ -48,7 +57,16 @@ func TestParser_ConstantDefaults(t *testing.T) {
 
 	t.Run("constant defaults and variables in nested arguments", func(t *testing.T) {
 		_, report := ParseGraphqlDocumentString(`
-			input Filter { limits: [Int] = [1, null] }
+			input Filter {
+				limit: Int = 1
+				limits: [Int] = [1, null]
+				nested: Filter = {limit: 1, limits: []}
+				order: Order = ASC
+			}
+			directive @limit(max: Int = 1, limits: [Int] = [1, null], filter: Filter = {limit: 1}) on FIELD
+			type Query {
+				search(limit: Int = 1, limits: [Int] = [1, null], filter: Filter = {limit: 1}, order: Order = ASC): Int
+			}
 			query($limit: Int = 2, $filter: Filter = {limits: [1, null]}) {
 				a: search(filter: $filter)
 				b: search(filter: {limits: [$limit]})

@@ -251,11 +251,6 @@ func (j *JsonConverter) importDefaultValue(defaultValue *string) (out ast.Defaul
 		err = report
 		return
 	}
-	if from.ValueContainsVariable(value) {
-		report.AddExternalError(operationreport.ErrDefaultValueMustBeConstant(value.Position))
-		err = report
-		return
-	}
 
 	importer := &astimport.Importer{}
 	return ast.DefaultValue{
