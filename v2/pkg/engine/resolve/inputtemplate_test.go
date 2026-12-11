@@ -3,6 +3,7 @@ package resolve
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -291,6 +292,31 @@ func TestInputTemplate_Render(t *testing.T) {
 			assert.NoError(t, err)
 			out := buf.String()
 			assert.Equal(t, `{"key":"value1,value2"}`, out)
+		})
+
+		t.Run("escapes special characters", func(t *testing.T) {
+			t.Parallel()
+
+			template := InputTemplate{Segments: []TemplateSegment{
+				{SegmentType: StaticSegmentType, Data: []byte(`"`)},
+				{
+					SegmentType:        VariableSegmentType,
+					VariableKind:       HeaderVariableKind,
+					VariableSourcePath: []string{"Auth"},
+				},
+				{SegmentType: StaticSegmentType, Data: []byte(`"`)},
+			}}
+			first := `say "hi", {"a":["b"]}`
+			second := "back\\slash \ttab \x01 control é"
+			ctx := NewContext(t.Context())
+			ctx.Request.Header = http.Header{"Auth": {first, second}}
+
+			var buf bytes.Buffer
+			assert.NoError(t, template.Render(ctx, nil, &buf))
+
+			var rendered string
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &rendered))
+			assert.Equal(t, first+","+second, rendered)
 		})
 	})
 
