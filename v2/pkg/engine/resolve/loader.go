@@ -1089,6 +1089,7 @@ func (l *Loader) mergeErrors(res *result, fetchItem *FetchItem, value *astjson.V
 	} else if res.multi != nil {
 		hideAliasInErrorPaths(l.jsonArena, res.multi.alias, values)
 	}
+	truncatePlannerAliasesInErrorPaths(l.jsonArena, values)
 	l.optionallyEnsureExtensionErrorCode(values)
 
 	if !l.allowAllErrorExtensionFields {
@@ -1360,6 +1361,29 @@ func rewriteErrorPaths(a arena.Arena, fetchItem *FetchItem, values []*astjson.Va
 				case astjson.TypeString, astjson.TypeNumber:
 					astjson.AppendToArray(a, arr, pathItems[j])
 				}
+			}
+			value.Set(a, "path", arr)
+			break
+		}
+	}
+}
+
+// plannerAliasPrefix starts the response names of fields that the planner adds.
+// The client did not select these names, so an error path must not contain them.
+const plannerAliasPrefix = "__internal_"
+
+// truncatePlannerAliasesInErrorPaths cuts each error path before its first
+// planner alias, so the path ends at the closest position that the client selected.
+func truncatePlannerAliasesInErrorPaths(a arena.Arena, values []*astjson.Value) {
+	for _, value := range values {
+		pathItems := value.GetArray("path")
+		for i, item := range pathItems {
+			if item.Type() != astjson.TypeString || !strings.HasPrefix(unsafebytes.BytesToString(item.GetStringBytes()), plannerAliasPrefix) {
+				continue
+			}
+			arr := astjson.ArrayValue(a)
+			for _, kept := range pathItems[:i] {
+				astjson.AppendToArray(a, arr, kept)
 			}
 			value.Set(a, "path", arr)
 			break
