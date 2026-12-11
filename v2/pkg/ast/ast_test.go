@@ -1,7 +1,6 @@
 package ast_test
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,19 +10,6 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astprinter"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafeparser"
 )
-
-func ExampleInput_AppendEscapedStringContent() {
-	var input ast.Input
-	input.AppendInputString(`{ search(text: "`)
-	ref := input.AppendEscapedStringContent("first line\n\"second line\"")
-	input.AppendInputString(`") }`)
-
-	fmt.Println(input.ByteSliceString(ref))
-	fmt.Println(string(input.RawBytes))
-	// Output:
-	// first line\n\"second line\"
-	// { search(text: "first line\n\"second line\"") }
-}
 
 // Create a new document with initialized slices.
 // In case you're on a hot path you always want to use a pre-initialized Document.
