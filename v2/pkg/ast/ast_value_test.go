@@ -8,6 +8,36 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestDocument_StringValueAsString(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		content string
+		want    string
+		block   bool
+	}{
+		{`a \"b\" \\ \/ \t\n`, "a \"b\" \\ / \t\n", false},
+		{`a\\nb`, `a\nb`, false},
+		{`\u0041\uD83D\uDE00\u{1F600}`, "A😀😀", false},
+		{`\\u0041\\u{1F600}`, `\u0041\u{1F600}`, false},
+		{`\u{22}\n\u005C\u0031`, "\"\n\\1", false},
+		{`\uDF00\u{110000}\u12`, `\uDF00\u{110000}\u12`, false},
+		{`end\`, `end\`, false},
+		{`\q\n`, "\\q\n", false},
+		{`\u{41\u{42}`, `\u{41B`, false},
+		{`\u{D800}`, `\u{D800}`, false},
+		{`\uD800\u0041`, `\uD800A`, false},
+		{`a\nb`, `a\nb`, true},
+		{"\n    a\n      b\n    ", "a\n  b", true},
+	}
+
+	for _, tc := range cases {
+		var doc Document
+		ref := doc.ImportStringValue([]byte(tc.content), tc.block)
+		assert.Equal(t, tc.want, doc.StringValueAsString(ref), "%q (block=%t)", tc.content, tc.block)
+	}
+}
+
 func TestDocument_ValueToJSON(t *testing.T) {
 	run := func(prepareDoc func(doc *Document) Value, expectedOutput string) func(t *testing.T) {
 		operation := NewDocument()

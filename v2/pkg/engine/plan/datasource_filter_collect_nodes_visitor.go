@@ -760,7 +760,7 @@ func (f *treeBuilderVisitor) deferInfo(fieldRef int) *DeferInfo {
 
 	labelValue, exists := f.operation.DirectiveArgumentValueByName(deferDirectiveRef, []byte("label"))
 	if exists {
-		info.Label = f.operation.StringValueContentString(labelValue.Ref)
+		info.Label = f.operation.StringValueAsString(labelValue.Ref)
 	}
 
 	return info

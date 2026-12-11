@@ -3,6 +3,7 @@ package ast
 import (
 	"bytes"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 )
 
@@ -34,6 +35,15 @@ func (d *Document) StringValueContentBytes(ref int) ByteSlice {
 
 func (d *Document) StringValueContentString(ref int) string {
 	return unsafebytes.BytesToString(d.StringValueContentBytes(ref))
+}
+
+// StringValueAsString returns the GraphQL value of a regular or block string.
+func (d *Document) StringValueAsString(ref int) string {
+	value := d.StringValues[ref]
+	if value.BlockString {
+		return d.BlockStringValueContentString(ref)
+	}
+	return escape.UnescapeGraphQLString(d.Input.ByteSliceString(value.Content))
 }
 
 func (d *Document) StringValueIsBlockString(ref int) bool {

@@ -4,7 +4,6 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astvisitor"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
-	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 )
 
 // deferInfoCollector records, per defer id, a DeferDescriptor describing
@@ -51,7 +50,7 @@ func (c *deferInfoCollector) EnterSelectionSet(ref int) {
 		c.descriptors[id] = resolve.DeferDescriptor{
 			ID:       id,
 			ParentID: parentID,
-			Label:    escape.UnescapeJSONString(label),
+			Label:    label,
 			Path:     c.deferPath(),
 		}
 	}

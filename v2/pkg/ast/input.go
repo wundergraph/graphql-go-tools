@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/position"
@@ -43,7 +44,7 @@ func (i *Input) ResetInputString(input string) {
 	i.ResetInputBytes([]byte(input))
 }
 
-// AppendInputBytes appends a byte slice to the current input and returns the ByteSliceReference
+// AppendInputBytes appends source bytes verbatim and returns their range in RawBytes.
 func (i *Input) AppendInputBytes(bytes []byte) (ref ByteSliceReference) {
 	ref.Start = uint32(len(i.RawBytes))
 	i.RawBytes = append(i.RawBytes, bytes...)
@@ -52,9 +53,22 @@ func (i *Input) AppendInputBytes(bytes []byte) (ref ByteSliceReference) {
 	return
 }
 
-// AppendInputString appends a string to the current input and returns the ByteSliceReference
+// AppendInputString appends source text verbatim and returns its range in RawBytes.
+// Use it for GraphQL names, syntax, or literal text that is already escaped.
+// To encode a Go string value for a regular GraphQL string, use [Input.AppendEscapedStringContent].
 func (i *Input) AppendInputString(input string) ByteSliceReference {
 	return i.AppendInputBytes([]byte(input))
+}
+
+// AppendEscapedStringContent appends a Go string value as the content of a regular
+// GraphQL string. It escapes quotes, backslashes, and control characters and omits
+// the surrounding quotes. Use the returned range as the Content of a [StringValue]
+// with BlockString set to false.
+func (i *Input) AppendEscapedStringContent(value string) ByteSliceReference {
+	start := len(i.RawBytes)
+	i.RawBytes = escape.JSONString(i.RawBytes, value)
+	i.Length = len(i.RawBytes)
+	return ByteSliceReference{Start: uint32(start), End: uint32(i.Length)}
 }
 
 // ByteSlice returns the byte slice for a given byte ByteSliceReference
