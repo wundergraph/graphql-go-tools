@@ -46,17 +46,12 @@ func (v *valuesVisitor) EnterVariableDefinition(ref int) {
 	}
 
 	variable := v.operation.VariableDefinitions[ref]
-	if v.defaultValueIsConstant(variable.DefaultValue) {
-		v.valueSatisfiesOperationType(variable.DefaultValue.Value, variable.Type)
+	if v.operation.ValueContainsVariable(variable.DefaultValue.Value) {
+		v.Report.AddExternalError(operationreport.ErrDefaultValueMustBeConstant(variable.DefaultValue.Equals))
+		return
 	}
-}
 
-func (v *valuesVisitor) defaultValueIsConstant(defaultValue ast.DefaultValue) bool {
-	if v.operation.ValueContainsVariable(defaultValue.Value) {
-		v.Report.AddExternalError(operationreport.ErrDefaultValueMustBeConstant(defaultValue.Equals))
-		return false
-	}
-	return true
+	v.valueSatisfiesOperationType(variable.DefaultValue.Value, variable.Type)
 }
 
 func (v *valuesVisitor) EnterArgument(ref int) {
@@ -204,8 +199,12 @@ func (v *valuesVisitor) variableValueSatisfiesDefinitionType(value ast.Value, de
 
 	if hasDefaultValue {
 		defaultValue := v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue
-		return v.defaultValueIsConstant(defaultValue) &&
-			v.valueSatisfiesInputValueDefinitionType(defaultValue.Value, definitionTypeRef)
+		if v.operation.ValueContainsVariable(defaultValue.Value) {
+			// Never follow a variable inside a default value: a cycle would overflow the stack.
+			// EnterVariableDefinition reports the error for this definition.
+			return false
+		}
+		return v.valueSatisfiesInputValueDefinitionType(defaultValue.Value, definitionTypeRef)
 	}
 
 	return true
@@ -610,8 +609,12 @@ func (v *valuesVisitor) variableValueHasMatchingTypeName(value ast.Value, defini
 
 	if v.operation.VariableDefinitionHasDefaultValue(variableDefinitionRef) {
 		defaultValue := v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue
-		return v.defaultValueIsConstant(defaultValue) &&
-			v.valueSatisfiesInputValueDefinitionType(defaultValue.Value, definitionTypeRef)
+		if v.operation.ValueContainsVariable(defaultValue.Value) {
+			// Never follow a variable inside a default value: a cycle would overflow the stack.
+			// EnterVariableDefinition reports the error for this definition.
+			return false
+		}
+		return v.valueSatisfiesInputValueDefinitionType(defaultValue.Value, definitionTypeRef)
 	}
 
 	if !bytes.Equal(actualTypeName, expectedTypeName) {

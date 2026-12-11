@@ -21,6 +21,7 @@ func TestParser_ConstantDefaults(t *testing.T) {
 		input string
 	}{
 		{"variable default", `query($source: Int = 1, $target: Int = $source) { __typename }`},
+		{"self reference", `query($source: Int = $source) { __typename }`},
 		{"list element", `query($source: Int = 1, $target: [Int] = [$source]) { __typename }`},
 		{"object field", `query($source: Int = 1, $target: Filter = {limit: $source}) { __typename }`},
 		{"nested schema input default", `input Filter { limits: [Int] = [$source] }`},
@@ -36,6 +37,14 @@ func TestParser_ConstantDefaults(t *testing.T) {
 			}}, report.ExternalErrors[0].Locations)
 		})
 	}
+
+	t.Run("mutual reference", func(t *testing.T) {
+		_, report := ParseGraphqlDocumentString(`query($a: Int = $b, $b: Int = $a) { __typename }`)
+		require.Empty(t, report.InternalErrors)
+		require.Len(t, report.ExternalErrors, 1)
+		assert.Equal(t, "Default values must be constant.", report.ExternalErrors[0].Message)
+		assert.Equal(t, []operationreport.Location{{Line: 1, Column: 17}}, report.ExternalErrors[0].Locations)
+	})
 
 	t.Run("constant defaults and variables in nested arguments", func(t *testing.T) {
 		_, report := ParseGraphqlDocumentString(`

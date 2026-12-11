@@ -63,6 +63,40 @@ func TestJSONConverter_GraphQLDocument(t *testing.T) {
 	}
 }
 
+func TestJSONConverter_RejectsNonConstantDefaults(t *testing.T) {
+	intName := "Int"
+	intType := TypeRef{Kind: SCALAR, Name: &intName}
+
+	for _, tt := range []struct {
+		name         string
+		defaultValue string
+	}{
+		{"variable", `$x`},
+		{"list element", `[$x]`},
+		{"object field", `{limit: $x}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := Data{Schema: Schema{
+				QueryType: FullType{Name: "Query"},
+				Types: []*FullType{
+					{Kind: SCALAR, Name: "Int"},
+					{Kind: OBJECT, Name: "Query", Fields: []Field{{
+						Name: "pick",
+						Type: intType,
+						Args: []InputValue{{Name: "a", Type: intType, DefaultValue: &tt.defaultValue}},
+					}}},
+				},
+			}}
+			introspectionJSON, err := json.Marshal(data)
+			require.NoError(t, err)
+
+			converter := JsonConverter{}
+			_, err = converter.GraphQLDocument(bytes.NewBuffer(introspectionJSON))
+			require.ErrorContains(t, err, "Default values must be constant.")
+		})
+	}
+}
+
 func BenchmarkJsonConverter_GraphQLDocument(b *testing.B) {
 	introspectedBytes, err := os.ReadFile("./testdata/swapi_introspection_response.json")
 	require.NoError(b, err)
