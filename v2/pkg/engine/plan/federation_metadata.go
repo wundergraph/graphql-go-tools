@@ -42,6 +42,8 @@ type ContextArgument struct {
 	// Resolved against the receiving datasource's schema at configuration time.
 	upstreamSchema *ast.Document
 	typeRef        int
+	// inputObject is the input object definition that the argument receives, or ast.InvalidRef.
+	inputObject int
 	// selection is ContextSelection parsed as a fragment on TypeName at configuration time.
 	// Concurrent planners share it and only read it.
 	selection *ast.Document
@@ -105,6 +107,12 @@ func (m *FederationMetaData) compileContextArguments() error {
 			return fmt.Errorf("invalid selection for context argument %s.%s(%s:): %s", arg.TypeName, arg.FieldName, arg.ArgumentName, reason)
 		}
 		arg.selection = fragment
+		arg.inputObject = contextInputObject(arg.upstreamSchema, arg.typeRef)
+		if arg.inputObject != ast.InvalidRef {
+			if err := validateContextInput(arg.upstreamSchema, arg.inputObject, fragment, fragment.FragmentDefinitions[0].SelectionSet); err != nil {
+				return fmt.Errorf("context argument %s.%s(%s:): %w", arg.TypeName, arg.FieldName, arg.ArgumentName, err)
+			}
+		}
 		key := contextArgumentKey{typeName: arg.TypeName, fieldName: arg.FieldName}
 		m.contextArgumentsByField[key] = append(m.contextArgumentsByField[key], *arg)
 	}

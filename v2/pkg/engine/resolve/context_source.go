@@ -26,6 +26,11 @@ type ContextSelection struct {
 	Field    string
 	Types    []string
 	Children []ContextSelection
+	// Object marks a field whose value feeds an input object. The loader builds a new
+	// object from the Children only, so other fields of the value never reach the subgraph.
+	Object bool
+	// InputName is the input object field that receives the value of a child of an Object field.
+	InputName string
 }
 
 func (s ContextSource) Equal(other ContextSource) bool {
@@ -34,7 +39,7 @@ func (s ContextSource) Equal(other ContextSource) bool {
 }
 
 func (s ContextSelection) equal(other ContextSelection) bool {
-	return s.Field == other.Field &&
+	return s.Field == other.Field && s.Object == other.Object && s.InputName == other.InputName &&
 		slices.Equal(s.Types, other.Types) && slices.EqualFunc(s.Children, other.Children, ContextSelection.equal)
 }
 
@@ -272,6 +277,9 @@ func (l *Loader) contextValue(obj *astjson.Value, selection []ContextSelection, 
 			if _, failed := l.dataBuffer.failedContextFields[contextField{parent: obj, name: step.Field}]; failed {
 				return astjson.NullValue, true
 			}
+			if step.Object {
+				return l.contextObject(obj.Get(step.Field), step.Children, blocked)
+			}
 			return l.contextValue(obj.Get(step.Field), step.Children, blocked)
 		}
 		if slices.Contains(step.Types, string(obj.GetStringBytes("__typename"))) {
@@ -279,4 +287,47 @@ func (l *Loader) contextValue(obj *astjson.Value, selection []ContextSelection, 
 		}
 	}
 	return astjson.NullValue, false
+}
+
+// contextObject builds the input object of a projection on the loader arena, with
+// the fields in selection order. A list maps the projection over its elements.
+func (l *Loader) contextObject(obj *astjson.Value, fields []ContextSelection, blocked taintedObjects) (*astjson.Value, bool) {
+	if _, failed := blocked[obj]; failed {
+		return astjson.NullValue, true
+	}
+	if obj == nil || obj.Type() == astjson.TypeNull {
+		return astjson.NullValue, false
+	}
+	if obj.Type() == astjson.TypeArray {
+		if _, failed := l.dataBuffer.failedContextFields[contextField{parent: obj}]; failed {
+			return astjson.NullValue, true
+		}
+		result := astjson.ArrayValue(l.jsonArena)
+		for i, element := range obj.GetArray() {
+			value, failed := l.contextObject(element, fields, blocked)
+			if failed {
+				return astjson.NullValue, true
+			}
+			result.SetArrayItem(l.jsonArena, i, value)
+		}
+		return result, false
+	}
+	result := astjson.ObjectValue(l.jsonArena)
+	for _, field := range fields {
+		if _, failed := l.dataBuffer.failedContextFields[contextField{parent: obj, name: field.Field}]; failed {
+			return astjson.NullValue, true
+		}
+		var value *astjson.Value
+		var failed bool
+		if field.Object {
+			value, failed = l.contextObject(obj.Get(field.Field), field.Children, blocked)
+		} else {
+			value, failed = l.contextValue(obj.Get(field.Field), nil, blocked)
+		}
+		if failed {
+			return astjson.NullValue, true
+		}
+		result.Set(l.jsonArena, field.InputName, value)
+	}
+	return result, false
 }
