@@ -328,9 +328,10 @@ func (f *treeBuilderVisitor) LeaveField(ref int) {
 }
 
 type dsNodesCollector struct {
-	operation  *ast.Document
-	definition *ast.Document
-	dataSource DataSource
+	rejectedContextOwners map[int]struct{}
+	operation             *ast.Document
+	definition            *ast.Document
+	dataSource            DataSource
 
 	contextMetadata  *FederationMetaData
 	contextProviders contextProviders
@@ -586,6 +587,9 @@ func (f *dsNodesCollector) hasRequiredContexts(info fieldInfo) bool {
 }
 
 func (f *dsNodesCollector) collectField(fieldRef int) error {
+	if _, rejected := f.rejectedContextOwners[fieldRef]; rejected {
+		return nil
+	}
 	info, ok := f.info[fieldRef]
 	if !ok {
 		return nil
