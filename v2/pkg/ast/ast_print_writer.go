@@ -24,3 +24,10 @@ func (p *printWriter) Write(b []byte) (int, error) {
 func (p *printWriter) emit(b []byte) {
 	_, _ = p.Write(b)
 }
+
+// emitIndent writes indent depth times.
+func (p *printWriter) emitIndent(indent []byte, depth int) {
+	for range depth {
+		p.emit(indent)
+	}
+}

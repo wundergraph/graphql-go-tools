@@ -1,6 +1,7 @@
 package astimport
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,6 +12,20 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astprinter"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
 )
+
+func TestImporter_BlockDescriptionIndentation(t *testing.T) {
+	from, report := astparser.ParseGraphqlDocumentString(`query Q("""
+	  First
+	    code
+	""" $x: String) { f }`)
+	require.False(t, report.HasErrors())
+	to := ast.NewDocument()
+	var importer Importer
+	ref := importer.ImportVariableDefinitions(from.OperationDefinitions[0].VariableDefinitions.Refs, &from, to)[0]
+	var out bytes.Buffer
+	require.NoError(t, to.PrintDescription(to.VariableDefinitions[ref].Description, nil, 0, &out))
+	require.Equal(t, "\"\"\"\nFirst\n  code\n\"\"\"", out.String())
+}
 
 func TestImporter_ImportType(t *testing.T) {
 	for _, typeDef := range []string{
@@ -55,6 +70,7 @@ func TestImporter_ImportValue(t *testing.T) {
 		{"11.1", "float", ast.ValueKindFloat},
 		{"-11.1", "negative float", ast.ValueKindFloat},
 		{`"bobby"`, "string", ast.ValueKindString},
+		{`"""  bobby  """`, "block string with surrounding spaces", ast.ValueKindString},
 		{"ENUM_VALUE", "enum", ast.ValueKindEnum},
 		{`{one: "one"}`, "object", ast.ValueKindObject},
 		{"true", "bool", ast.ValueKindBoolean},

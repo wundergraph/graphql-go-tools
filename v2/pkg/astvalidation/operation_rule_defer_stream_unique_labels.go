@@ -5,6 +5,7 @@ import (
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astvisitor"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/position"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
@@ -67,6 +68,9 @@ func (d *deferStreamLabelsVisitor) EnterDirective(ref int) {
 	}
 
 	labelString := d.operation.StringValueContentString(labelValue.Ref)
+	if !d.operation.StringValueIsBlockString(labelValue.Ref) {
+		labelString = escape.UnescapeJSONString(labelString)
+	}
 
 	// The check is static: a label in an unused fragment or in a selection that @skip removes also reserves its value.
 	// The walker visits a directive again when a @skip or @include removal changes its selection set.
