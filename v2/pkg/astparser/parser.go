@@ -925,6 +925,9 @@ func (p *Parser) ParseType() (ref int) {
 
 func (p *Parser) parseDescription() ast.Description {
 	tok := p.read()
+	if tok.Keyword == keyword.BLOCKSTRING {
+		tok.Literal = p.document.BlockStringDescriptionContent(tok.Literal)
+	}
 	return ast.Description{
 		IsDefined:     true,
 		Content:       tok.Literal,

@@ -2,7 +2,6 @@ package ast
 
 import (
 	"bytes"
-	"slices"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 )
@@ -12,21 +11,24 @@ import (
 // "foo"
 type StringValue struct {
 	BlockString bool               // """foo""" = blockString, "foo" string
-	Content     ByteSliceReference // e.g. foo
+	Content     ByteSliceReference // token text, which may omit block string padding
 }
 
 func (d *Document) CopyStringValue(ref int) int {
-	return d.AddStringValue(StringValue{
-		BlockString: d.StringValues[ref].BlockString,
-		Content:     d.copyByteSliceReference(d.StringValues[ref].Content),
-	})
+	value := d.StringValues[ref]
+	value.Content = d.CopyStringLiteralTo(value.Content, value.BlockString, d)
+	return d.AddStringValue(value)
 }
 
 func (d *Document) StringValue(ref int) StringValue {
 	return d.StringValues[ref]
 }
 
+// StringValueContentBytes preserves ordinary string escapes and decodes block strings.
 func (d *Document) StringValueContentBytes(ref int) ByteSlice {
+	if d.StringValueIsBlockString(ref) {
+		return d.BlockStringValueContentBytes(ref)
+	}
 	return d.Input.ByteSlice(d.StringValues[ref].Content)
 }
 
@@ -39,28 +41,19 @@ func (d *Document) StringValueIsBlockString(ref int) bool {
 }
 
 func (d *Document) BlockStringValueContentRawBytes(ref int) []byte {
+	return d.Input.ByteSlice(d.blockStringLiteral(d.StringValues[ref].Content))
+}
 
-	// Gets the full block string content, just inside the """ quotes.
-	// This is needed because the lexer ignores whitespace and we need to preserve it
-	// to account for the indentation of the block string.
-
-	blockStart := 0
-	for i := int(d.StringValues[ref].Content.Start) - 1; i >= 0; i-- {
-		if d.Input.RawBytes[i] == '"' {
-			blockStart = i + 1
-			break
-		}
+// Lexer tokens and older ASTs can omit whitespace just inside the quotes.
+func (d *Document) blockStringLiteral(content ByteSliceReference) ByteSliceReference {
+	const whitespace = " \t\r\n"
+	raw := d.Input.RawBytes
+	start := len(bytes.TrimRight(raw[:content.Start], whitespace))
+	end := len(raw) - len(bytes.TrimLeft(raw[content.End:], whitespace))
+	if bytes.HasSuffix(raw[:start], blockQuotes) && bytes.HasPrefix(raw[end:], blockQuotes) {
+		return ByteSliceReference{Start: uint32(start), End: uint32(end)}
 	}
-
-	blockEnd := d.Input.Length
-	for i := int(d.StringValues[ref].Content.End); i < d.Input.Length; i++ {
-		if d.Input.RawBytes[i] == '"' {
-			blockEnd = i
-			break
-		}
-	}
-
-	return d.Input.RawBytes[blockStart:blockEnd]
+	return content
 }
 
 func (d *Document) BlockStringValueContentRawString(ref int) string {
@@ -68,49 +61,34 @@ func (d *Document) BlockStringValueContentRawString(ref int) string {
 }
 
 func (d *Document) BlockStringValueContentBytes(ref int) []byte {
-
-	// Implements https://spec.graphql.org/October2021/#BlockStringValue()
-
-	// NOTE: This implementation exactly follows the spec.
-	// It likely could be optimized for performance.
-
-	// split the raw value into lines
-	rawValue := d.BlockStringValueContentRawBytes(ref)
-	lines := splitBytesIntoLines(rawValue)
-
-	// find the common indent size (-1 means no common indent)
-	commonIndent := commonBlockStringIndent(lines)
-
-	// remove the common indent from each line
-	if commonIndent != -1 {
-		for i := 1; i < len(lines); i++ {
-			var indent = min(len(lines[i]), commonIndent)
-
-			lines[i] = lines[i][indent:]
-		}
+	lines := blockStringLines(d.BlockStringValueContentRawBytes(ref))
+	if len(lines) == 0 {
+		return nil
 	}
-
-	// find first non-whitespace-only line
-	firstLine := 0
-	for i, line := range lines {
-		if leadingWhitespaceCount(line) != len(line) {
-			firstLine = i
-			break
-		}
+	value := bytes.Join(lines, []byte{'\n'})
+	if bytes.Contains(value, escapedBlockQuotes) {
+		value = bytes.ReplaceAll(value, escapedBlockQuotes, blockQuotes)
 	}
-
-	// find last non-whitespace-only line
-	lastLine := len(lines) - 1
-	for i, v := range slices.Backward(lines) {
-		if leadingWhitespaceCount(v) != len(v) {
-			lastLine = i
-			break
-		}
-	}
-
-	// join the lines to keep and return the result
-	return bytes.Join(lines[firstLine:lastLine+1], []byte{'\n'})
+	return value
 }
+
+// blockStringLines applies GraphQL's BlockStringValue indentation and blank-line rules.
+func blockStringLines(raw []byte) [][]byte {
+	lines := splitBytesIntoLines(raw)
+	indent := max(commonBlockStringIndent(lines), 0)
+	for i := 1; i < len(lines); i++ {
+		lines[i] = lines[i][min(indent, len(lines[i])):]
+	}
+	for len(lines) > 0 && leadingWhitespaceCount(lines[0]) == len(lines[0]) {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && leadingWhitespaceCount(lines[len(lines)-1]) == len(lines[len(lines)-1]) {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+var escapedBlockQuotes = []byte(`\"""`)
 
 func (d *Document) BlockStringValueContentString(ref int) string {
 	return unsafebytes.BytesToString(d.BlockStringValueContentBytes(ref))
@@ -129,6 +107,29 @@ func (d *Document) AddStringValue(value StringValue) (ref int) {
 func (d *Document) ImportStringValue(raw ByteSlice, isBlockString bool) (ref int) {
 	return d.AddStringValue(StringValue{
 		BlockString: isBlockString,
-		Content:     d.Input.AppendInputBytes(raw),
+		Content:     d.appendStringLiteral(raw, isBlockString),
 	})
+}
+
+// CopyStringLiteralTo copies a value or description and keeps its source range
+// at the same offset inside the block string delimiters.
+func (d *Document) CopyStringLiteralTo(content ByteSliceReference, block bool, to *Document) ByteSliceReference {
+	raw := content
+	if block {
+		raw = d.blockStringLiteral(raw)
+	}
+	copied := to.appendStringLiteral(d.Input.ByteSlice(raw), block)
+	copied.Start += content.Start - raw.Start
+	copied.End -= raw.End - content.End
+	return copied
+}
+
+func (d *Document) appendStringLiteral(raw ByteSlice, block bool) ByteSliceReference {
+	if !block {
+		return d.Input.AppendInputBytes(raw)
+	}
+	d.Input.AppendInputBytes(blockQuotes)
+	content := d.Input.AppendInputBytes(raw)
+	d.Input.AppendInputBytes(blockQuotes)
+	return content
 }

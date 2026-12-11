@@ -10,6 +10,7 @@ import (
 	"github.com/wundergraph/go-arena"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 )
 
@@ -153,27 +154,22 @@ func (i *InputTemplate) renderContextVariable(ctx *Context, segment TemplateSegm
 	return false, segment.Renderer.RenderVariable(ctx.Context(), value, preparedInput)
 }
 
+// renderHeaderVariable writes the values of a request header, joined with
+// commas. The input is JSON, so the values are written as the content of a JSON
+// string: the input stays valid, and the data source receives the same value,
+// whatever characters the header holds.
 func (i *InputTemplate) renderHeaderVariable(ctx *Context, path []string, preparedInput InputTemplateWriter) error {
 	if len(path) != 1 {
 		return errHeaderPathInvalid
 	}
 	value := ctx.Request.Header.Values(path[0])
-	if len(value) == 0 {
-		return nil
-	}
-	if len(value) == 1 {
-		if _, err := preparedInput.WriteString(value[0]); err != nil {
-			return err
-		}
-		return nil
-	}
 	for j := range value {
 		if j != 0 {
 			if _, err := preparedInput.Write(literal.COMMA); err != nil {
 				return err
 			}
 		}
-		if _, err := preparedInput.WriteString(value[j]); err != nil {
+		if err := escape.WriteJSONString(preparedInput, value[j]); err != nil {
 			return err
 		}
 	}
