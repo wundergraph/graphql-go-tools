@@ -166,25 +166,26 @@ func TestResolveInlineFragments(t *testing.T) {
 		definition := unsafeparser.ParseGraphqlDocumentString(testDefinition)
 		require.NoError(t, asttransform.MergeDefinitionWithBaseSchema(&definition))
 
-		// Start from a valid operation with one inline fragment directly in the query.
+		// A valid operation with one inline fragment directly in the query.
 		operation := unsafeparser.ParseGraphqlDocumentString(`{ ... on Query { __typename } }`)
 		fragment := &operation.InlineFragments[0]
 		querySelectionSet := operation.OperationDefinitions[0].SelectionSet
 
-		// Turn it into `{ ... on Query }` as the parser used to store it:
-		// the fragment has no selections, and its leftover reference
-		// points at the selection set of the query, the one it is part of.
+		// Remove the fragment's selection set, leaving `{ ... on Query }`.
+		// The parser rejects that operation, so the document is edited directly.
+		// The selection set reference must not be read when HasSelections is false.
+		// It is pointed at the query's own selection set, so that reading it
+		// would inline the fragment into itself without end.
 		fragment.HasSelections = false
 		fragment.SelectionSet = querySelectionSet
 
-		// Inlining such a fragment would replace it with itself, forever.
-		// The walk returns only if the fragment is skipped.
 		report := operationreport.Report{}
 		walker := astvisitor.NewWalker(48)
 		inlineSelectionsFromInlineFragments(&walker)
 		walker.Walk(&operation, &definition, &report)
 		require.False(t, report.HasErrors())
 
+		// The fragment is skipped and stays in place.
 		got, err := astprinter.PrintString(&operation)
 		require.NoError(t, err)
 		assert.Equal(t, "{... on Query }", got)
