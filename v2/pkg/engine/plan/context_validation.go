@@ -15,6 +15,7 @@ func ValidateContextMetadata(definition *ast.Document, dataSources []DataSource)
 	return errors.Join(
 		validateContextNames(definition, dataSources),
 		validateContextSelectionFields(definition, dataSources),
+		validateContextSourceType(definition, dataSources),
 	)
 }
 
@@ -34,6 +35,19 @@ func (providers contextProviders) rootTypes(contextName string) []string {
 			names = append(names, provider.TypeName)
 		case AbstractContextProvider:
 			names = append(names, provider.TypeName)
+		}
+	}
+	return names
+}
+
+// contextProviderConcreteTypes expands abstract providers, so every result is an object type.
+func contextProviderConcreteTypes(definition *ast.Document, providers contextProviders, contextName string) []string {
+	var names []string
+	for _, root := range providers.rootTypes(contextName) {
+		for _, name := range contextRuntimeTypes(definition, root) {
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
 		}
 	}
 	return names
@@ -169,4 +183,146 @@ func isCompositeNode(node ast.Node) bool {
 		return true
 	}
 	return false
+}
+
+// contextShape describes a type as its wrappers: one entry per level, outer first, true when
+// that level is non-null. The last entry is the named type, so the list rank is len-1.
+type contextShape struct {
+	nonNull []bool
+	name    string
+}
+
+func newContextShape(doc *ast.Document, ref int) contextShape {
+	var shape contextShape
+	for {
+		nonNull := false
+		if doc.Types[ref].TypeKind == ast.TypeKindNonNull {
+			nonNull = true
+			ref = doc.Types[ref].OfType
+		}
+		shape.nonNull = append(shape.nonNull, nonNull)
+		if doc.Types[ref].TypeKind != ast.TypeKindList {
+			shape.name = doc.TypeNameString(ref)
+			return shape
+		}
+		ref = doc.Types[ref].OfType
+	}
+}
+
+func (s contextShape) String() string {
+	bang := func(nonNull bool) string {
+		if nonNull {
+			return "!"
+		}
+		return ""
+	}
+	out := s.name + bang(s.nonNull[len(s.nonNull)-1])
+	for i := len(s.nonNull) - 2; i >= 0; i-- {
+		out = "[" + out + "]" + bang(s.nonNull[i])
+	}
+	return out
+}
+
+// below appends the shape of a field selected inside an object of shape s. A nullable
+// object makes the first level of the nested value nullable.
+func (s contextShape) below(next contextShape) contextShape {
+	last := len(s.nonNull) - 1
+	levels := slices.Clone(s.nonNull[:last])
+	nested := slices.Clone(next.nonNull)
+	nested[0] = nested[0] && s.nonNull[last]
+	return contextShape{nonNull: append(levels, nested...), name: next.name}
+}
+
+// compareContextShapes reports why a value of the source shape cannot feed the argument shape.
+// Named types are compared by the caller.
+func compareContextShapes(source, argument contextShape) []string {
+	if len(source.nonNull) != len(argument.nonNull) {
+		return []string{fmt.Sprintf("source type %s has list depth %d but argument type %s has list depth %d",
+			source, len(source.nonNull)-1, argument, len(argument.nonNull)-1)}
+	}
+	var messages []string
+	for i := range argument.nonNull {
+		if argument.nonNull[i] && !source.nonNull[i] {
+			messages = append(messages, fmt.Sprintf("source type %s is nullable at level %d but argument type %s is non-null", source, i, argument))
+		}
+	}
+	return messages
+}
+
+// validateContextSourceType checks that the value selected for each concrete provider
+// type can be passed to the argument: list depth, nullability and the named type.
+func validateContextSourceType(definition *ast.Document, dataSources []DataSource) error {
+	var out contextErrors
+	providers := collectContextProviders(dataSources)
+	for _, ds := range dataSources {
+		meta := ds.FederationConfiguration()
+		for _, arg := range meta.ContextArguments {
+			if arg.selection == nil || arg.upstreamSchema == nil {
+				continue
+			}
+			for _, provider := range contextProviderConcreteTypes(definition, providers, arg.ContextName) {
+				for _, message := range contextSourceTypeMessages(definition, arg, provider) {
+					out.add(ds.Id(), contextCoordinate(arg), fmt.Sprintf("provider %s: %s", provider, message))
+				}
+			}
+		}
+	}
+	return errors.Join(out.errs...)
+}
+
+func contextSourceTypeMessages(definition *ast.Document, arg ContextArgument, provider string) []string {
+	doc := arg.selection
+	if _, ok := definition.NodeByNameStr(provider); !ok {
+		return nil
+	}
+	if node, ok := arg.upstreamSchema.NodeByNameStr(arg.upstreamSchema.ResolveTypeNameString(arg.typeRef)); ok && node.Kind == ast.NodeKindInputObjectTypeDefinition {
+		return nil
+	}
+	ref := contextFieldForType(definition, doc, doc.FragmentDefinitions[0].SelectionSet, provider)
+	argument := newContextShape(arg.upstreamSchema, arg.typeRef)
+
+	var source contextShape
+	typeName := provider
+	for first := true; ref != ast.InvalidRef; first = false {
+		next, ok := contextFieldShape(definition, typeName, doc.FieldNameString(ref))
+		if !ok {
+			return nil
+		}
+		if first {
+			source = next
+		} else {
+			source = source.below(next)
+		}
+		typeName = next.name
+		if !doc.Fields[ref].HasSelections {
+			break
+		}
+		ref = contextFieldForType(definition, doc, doc.Fields[ref].SelectionSet, typeName)
+		if ref == ast.InvalidRef {
+			return nil
+		}
+	}
+	if len(source.nonNull) == 0 {
+		return nil
+	}
+	messages := compareContextShapes(source, argument)
+	if source.name != argument.name {
+		messages = append(messages, fmt.Sprintf("source type %s does not match argument type %s", source, argument))
+	}
+	return messages
+}
+
+func contextFieldShape(definition *ast.Document, typeName, fieldName string) (contextShape, bool) {
+	if fieldName == "__typename" {
+		return contextShape{nonNull: []bool{true}, name: "String"}, true
+	}
+	node, ok := definition.NodeByNameStr(typeName)
+	if !ok {
+		return contextShape{}, false
+	}
+	fieldDef, ok := definition.NodeFieldDefinitionByName(node, []byte(fieldName))
+	if !ok {
+		return contextShape{}, false
+	}
+	return newContextShape(definition, definition.FieldDefinitionType(fieldDef)), true
 }
