@@ -100,40 +100,11 @@ func printContextField(doc *ast.Document, ref int, out *strings.Builder) error {
 }
 
 // unsupportedContextArgument names the part of a binding that this planner cannot execute.
-// The planner supports one context argument per field, fed by one direct scalar field
-// of one concrete provider.
-func unsupportedContextArgument(providers contextProviders, arguments []ContextArgument, arg ContextArgument) string {
-	if len(arguments) > 1 {
-		return "more than one context argument on one field"
-	}
-	// Several data sources can repeat the record of one provider type.
-	var providerType string
-	for _, p := range providers {
-		if p.ContextName != arg.ContextName {
-			continue
-		}
-		concrete, ok := p.Provider.(ConcreteContextProvider)
-		if !ok {
-			return "an abstract context provider"
-		}
-		if providerType != "" && providerType != concrete.TypeName {
-			return "more than one provider of the context"
-		}
-		providerType = concrete.TypeName
-	}
+// The planner supports leaf and leaf list arguments, but no input object argument.
+func unsupportedContextArgument(arg ContextArgument) string {
 	schema := arg.upstreamSchema
-	if schema.TypeIsList(arg.typeRef) {
-		return "a list argument"
-	}
 	if node, ok := schema.NodeByNameStr(schema.ResolveTypeNameString(arg.typeRef)); ok && node.Kind == ast.NodeKindInputObjectTypeDefinition {
 		return "an input object argument"
-	}
-	selection := arg.selection.SelectionSets[arg.selection.FragmentDefinitions[0].SelectionSet].SelectionRefs
-	if len(selection) != 1 || arg.selection.Selections[selection[0]].Kind != ast.SelectionKindField {
-		return "a selection with fragments or several fields"
-	}
-	if arg.selection.Fields[arg.selection.Selections[selection[0]].Ref].HasSelections {
-		return "a nested selection"
 	}
 	return ""
 }
@@ -204,9 +175,8 @@ func (c *nodeSelectionVisitor) addContextSource(ref int, scope contextScope, mat
 
 func (c *nodeSelectionVisitor) handleContextArguments(field fieldRequirementsContext, key fieldIndexKey) {
 	metadata := field.dsConfig.FederationConfiguration()
-	arguments := metadata.contextArguments(field.typeName, field.fieldName)
-	for _, arg := range arguments {
-		if reason := unsupportedContextArgument(c.contextProviders, arguments, arg); reason != "" {
+	for _, arg := range metadata.contextArguments(field.typeName, field.fieldName) {
+		if reason := unsupportedContextArgument(arg); reason != "" {
 			c.walker.StopWithInternalErr(fmt.Errorf("data source %q: %s.%s(%s:) receives context %q, and the planner does not support %s",
 				field.dsConfig.Id(), field.typeName, field.fieldName, arg.ArgumentName, arg.ContextName, reason))
 			return
