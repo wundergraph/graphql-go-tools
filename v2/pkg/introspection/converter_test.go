@@ -67,16 +67,6 @@ func TestJSONConverter_GraphQLDocument(t *testing.T) {
 func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
 	t.Parallel()
 
-	generate := func(sdl string) Data {
-		t.Helper()
-		definition, report := astparser.ParseGraphqlDocumentString(sdl)
-		require.False(t, report.HasErrors(), report.Error())
-		var data Data
-		NewGenerator().Generate(&definition, &report, &data)
-		require.False(t, report.HasErrors(), report.Error())
-		return data
-	}
-
 	const schema = `schema { query: Query }
 	scalar String
 	directive @deprecated(reason: String = "use \"new\" or \\u0041") on FIELD_DEFINITION
@@ -89,35 +79,35 @@ func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
 		""")
 		inherited: String @deprecated
 	}`
-	checkReasons := func(data Data) {
+	want := []string{
+		`use "b" or \ instead`,
+		"use\n\"\"\"d\"\"\" instead",
+		"use\n  \"\"\"d\"\"\" instead",
+		`use "new" or \u0041`,
+	}
+	generateAndCheck := func(sdl string) Data {
 		t.Helper()
+		definition, report := astparser.ParseGraphqlDocumentString(sdl)
+		require.False(t, report.HasErrors(), report.Error())
+		var data Data
+		NewGenerator().Generate(&definition, &report, &data)
+		require.False(t, report.HasErrors(), report.Error())
 		fields := data.Schema.QueryType.Fields
-		want := []string{
-			`use "b" or \ instead`,
-			"use\n\"\"\"d\"\"\" instead",
-			"use\n  \"\"\"d\"\"\" instead",
-			`use "new" or \u0041`,
+		require.Len(t, fields, len(want))
+		for i, reason := range want {
+			assert.Equal(t, &reason, fields[i].DeprecationReason, fields[i].Name)
 		}
-		if !assert.Len(t, fields, len(want)) {
-			return
-		}
-		for i, field := range fields {
-			assert.Equal(t, &want[i], field.DeprecationReason, field.Name)
-		}
+		return data
 	}
 
-	data := generate(strings.ReplaceAll(schema, "\n", "\r\n"))
-	checkReasons(data)
+	data := generateAndCheck(strings.ReplaceAll(schema, "\n", "\r\n"))
 	introspected, err := json.Marshal(data)
 	require.NoError(t, err)
-
-	converter := JsonConverter{}
-	doc, err := converter.GraphQLDocument(bytes.NewReader(introspected))
+	doc, err := new(JsonConverter).GraphQLDocument(bytes.NewReader(introspected))
 	require.NoError(t, err)
-	sdl := &bytes.Buffer{}
-	require.NoError(t, astprinter.PrintIndent(doc, []byte("  "), sdl))
-
-	checkReasons(generate(sdl.String()))
+	printed, err := astprinter.PrintString(doc)
+	require.NoError(t, err)
+	generateAndCheck(printed)
 }
 
 func BenchmarkJsonConverter_GraphQLDocument(b *testing.B) {

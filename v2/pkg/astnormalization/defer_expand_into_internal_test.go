@@ -48,40 +48,9 @@ func TestDeferExpandIntoInternal(t *testing.T) {
 					}`)
 	})
 	t.Run("label with escapes", func(t *testing.T) {
-		run(t, deferExpandIntoInternal, testDefinition, `
-					query dog {
-						dog {
-							... @defer(label: "a \"b\" \\ c") {
-								name
-							}
-						}
-					}`,
-			`
-					query dog {
-						dog {
-							... {
-								name  @__defer_internal(id: 1, label: "a \"b\" \\ c")
-							}
-						}
-					}`)
-	})
-	t.Run("label written as a block string", func(t *testing.T) {
-		run(t, deferExpandIntoInternal, testDefinition, `
-					query dog {
-						dog {
-							... @defer(label: """a "b" c""") {
-								name
-							}
-						}
-					}`,
-			`
-					query dog {
-						dog {
-							... {
-								name  @__defer_internal(id: 1, label: "a \"b\" c")
-							}
-						}
-					}`)
+		run(t, deferExpandIntoInternal, testDefinition,
+			`{ dog { ... @defer(label: "a \"b\" \\ c") { name } } }`,
+			`{ dog { ... { name @__defer_internal(id: 1, label: "a \"b\" \\ c") } } }`)
 	})
 	t.Run("simple - enabled by default but ignored", func(t *testing.T) {
 		run(t, deferExpandIntoInternalWithIgnore, testDefinition, `

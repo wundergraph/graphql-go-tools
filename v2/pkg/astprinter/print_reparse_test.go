@@ -11,6 +11,7 @@ import (
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astparser"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafeparser"
 )
 
 func stringContents(doc *ast.Document) []string {
@@ -98,65 +99,42 @@ func FuzzPrintedDocumentParsesAsTheSameDocument(f *testing.F) {
 	})
 }
 
-func TestAddedStringArgumentReadsBackAsItsValue(t *testing.T) {
+func TestAddedStringArgumentRoundTrip(t *testing.T) {
 	t.Parallel()
+	for _, value := range []string{
+		"plain", `a "quoted" word`, `a \ backslash`, `trailing \`,
+		"two\nlines\r\n", "controls\b\f\x00\x1f", `literal \n`,
+	} {
+		doc := unsafeparser.ParseGraphqlDocumentString(`{ a }`)
+		doc.AddArgumentToField(0, doc.AddStringArgument("b", value))
+		printed, err := PrintString(&doc)
+		require.NoError(t, err)
+		_, err = parser.ParseQuery(&gqlast.Source{Input: printed})
+		assert.NoError(t, err, "%q", printed)
 
-	values := []string{
-		`plain`,
-		`a "quoted" word`,
-		`a \ backslash`,
-		`ends with a backslash \`,
-		"two\nlines\r\n",
-		"controls\b\f\x00\x1f",
-		`\n is not a line break`,
-	}
-	for _, value := range values {
-		t.Run(value, func(t *testing.T) {
-			t.Parallel()
-
-			doc, report := astparser.ParseGraphqlDocumentString(`{ a }`)
-			require.False(t, report.HasErrors(), report.Error())
-			doc.AddArgumentToField(0, doc.AddStringArgument("b", value))
-
-			printed, err := PrintString(&doc)
-			require.NoError(t, err)
-			_, err = parser.ParseQuery(&gqlast.Source{Input: printed})
-			assert.NoError(t, err, "%q", printed)
-			reparsed, report := astparser.ParseGraphqlDocumentString(printed)
-			require.False(t, report.HasErrors(), "%q: %s", printed, report.Error())
-
-			assert.Len(t, reparsed.Arguments, 1, printed)
-			require.Len(t, reparsed.StringValues, 1, printed)
-			assert.Equal(t, value, reparsed.StringValueAsString(0))
-		})
+		reparsed, report := astparser.ParseGraphqlDocumentString(printed)
+		require.False(t, report.HasErrors(), "%q: %s", printed, report.Error())
+		args := reparsed.FieldArguments(0)
+		require.Len(t, args, 1, printed)
+		arg := reparsed.ArgumentValue(args[0])
+		require.Equal(t, ast.ValueKindString, arg.Kind, printed)
+		assert.Equal(t, value, reparsed.StringValueAsString(arg.Ref), printed)
 	}
 }
 
 func TestStringValueAsString(t *testing.T) {
 	t.Parallel()
-
-	tests := []struct {
-		name     string
-		literal  string
-		expected string
-	}{
-		{name: "escapes of one character", literal: `"a \"b\" \\ \/ \t\n"`, expected: "a \"b\" \\ / \t\n"},
-		{name: "an escaped backslash before a letter", literal: `"a\\nb"`, expected: `a\nb`},
-		{name: "Unicode escapes", literal: `"\u0041\uD83D\uDE00\u{1F600}"`, expected: "A😀😀"},
-		{name: "literal Unicode escape spellings", literal: `"\\u0041\\u{1F600}"`, expected: `\u0041\u{1F600}`},
-		{name: "Unicode escapes next to other escapes", literal: `"\u{22}\n\u005C\u0031"`, expected: "\"\n\\1"},
-		{name: "incomplete Unicode escapes stay literal", literal: `"\uDF00\u{110000}\u12"`, expected: `\uDF00\u{110000}\u12`},
-		{name: "a block string has no escapes", literal: `"""a\nb"""`, expected: `a\nb`},
-		{name: "a block string without its indentation", literal: "\"\"\"\n    a\n      b\n    \"\"\"", expected: "a\n  b"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			doc, report := astparser.ParseGraphqlDocumentString(`{ a(b: ` + tt.literal + `) }`)
-			require.False(t, report.HasErrors(), report.Error())
-			require.Len(t, doc.StringValues, 1)
-			assert.Equal(t, tt.expected, doc.StringValueAsString(0))
-		})
+	for _, tc := range []struct{ literal, want string }{
+		{`"a \"b\" \\ \/ \t\n"`, "a \"b\" \\ / \t\n"},
+		{`"a\\nb"`, `a\nb`},
+		{`"\u0041\uD83D\uDE00\u{1F600}"`, "A😀😀"},
+		{`"\\u0041\\u{1F600}"`, `\u0041\u{1F600}`},
+		{`"\u{22}\n\u005C\u0031"`, "\"\n\\1"},
+		{`"\uDF00\u{110000}\u12"`, `\uDF00\u{110000}\u12`},
+		{`"""a\nb"""`, `a\nb`},
+		{"\"\"\"\n    a\n      b\n    \"\"\"", "a\n  b"},
+	} {
+		doc := unsafeparser.ParseGraphqlDocumentString(`{ a(b: ` + tc.literal + `) }`)
+		assert.Equal(t, tc.want, doc.StringValueAsString(0), "%s", tc.literal)
 	}
 }
