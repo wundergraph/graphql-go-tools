@@ -402,10 +402,6 @@ func (i *introspectionVisitor) TypeRef(typeRef int) TypeRef {
 func (i *introspectionVisitor) deprecationReason(directiveRef int) (reason *string) {
 	argValue, exists := i.definition.DirectiveArgumentValueByName(directiveRef, []byte(DeprecationReasonArgName))
 	if exists {
-		if argValue.Kind == ast.ValueKindString {
-			reasonContent := i.definition.StringValueAsString(argValue.Ref)
-			return &reasonContent
-		}
 		reasonContent := i.definition.ValueContentString(argValue)
 		return &reasonContent
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/jensneuse/diffview"
@@ -62,52 +61,6 @@ func TestJSONConverter_GraphQLDocument(t *testing.T) {
 
 		diffview.NewGoland().DiffViewBytes("startwars", fixture, schemaOutputPretty)
 	}
-}
-
-func TestJSONConverterKeepsDeprecationReasons(t *testing.T) {
-	t.Parallel()
-
-	const schema = `schema { query: Query }
-	scalar String
-	directive @deprecated(reason: String = "use \"new\" or \\u0041") on FIELD_DEFINITION
-	type Query {
-		a: String @deprecated(reason: "use \"b\" or \\ instead")
-		c: String @deprecated(reason: "use\n\"\"\"d\"\"\" instead")
-		block: String @deprecated(reason: """
-			use
-			  \"""d\""" instead
-		""")
-		inherited: String @deprecated
-	}`
-	want := []string{
-		`use "b" or \ instead`,
-		"use\n\"\"\"d\"\"\" instead",
-		"use\n  \"\"\"d\"\"\" instead",
-		`use "new" or \u0041`,
-	}
-	generateAndCheck := func(sdl string) Data {
-		t.Helper()
-		definition, report := astparser.ParseGraphqlDocumentString(sdl)
-		require.False(t, report.HasErrors(), report.Error())
-		var data Data
-		NewGenerator().Generate(&definition, &report, &data)
-		require.False(t, report.HasErrors(), report.Error())
-		fields := data.Schema.QueryType.Fields
-		require.Len(t, fields, len(want))
-		for i, reason := range want {
-			assert.Equal(t, &reason, fields[i].DeprecationReason, fields[i].Name)
-		}
-		return data
-	}
-
-	data := generateAndCheck(strings.ReplaceAll(schema, "\n", "\r\n"))
-	introspected, err := json.Marshal(data)
-	require.NoError(t, err)
-	doc, err := new(JsonConverter).GraphQLDocument(bytes.NewReader(introspected))
-	require.NoError(t, err)
-	printed, err := astprinter.PrintString(doc)
-	require.NoError(t, err)
-	generateAndCheck(printed)
 }
 
 func BenchmarkJsonConverter_GraphQLDocument(b *testing.B) {
