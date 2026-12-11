@@ -145,6 +145,28 @@ func collectContextProviders(dataSources []DataSource) contextProviders {
 	return providers
 }
 
+// types returns the runtime types of scope that provide the context. It never matches the
+// mutation or subscription root, because a root provider would need a hidden root selection,
+// which runs another write or another event stream.
+func (providers contextProviders) types(definition *ast.Document, contextName, scope string) (matches []string, coversScope bool) {
+	possible := contextRuntimeTypes(definition, scope)
+	for _, name := range possible {
+		if name == string(definition.Index.MutationTypeName) || name == string(definition.Index.SubscriptionTypeName) {
+			continue
+		}
+		for _, p := range providers {
+			if p.ContextName != contextName {
+				continue
+			}
+			if p.Provider != nil && p.Provider.matchesRuntimeType(definition, scope, name) {
+				matches = append(matches, name)
+				break
+			}
+		}
+	}
+	return matches, len(matches) > 0 && len(matches) == len(possible)
+}
+
 type FederationInfo interface {
 	HasKeyRequirement(typeName, requiresFields string) bool
 	RequiredFieldsByKey(typeName string) []FederationFieldConfiguration

@@ -50,6 +50,7 @@ type pathBuilderVisitor struct {
 
 	fieldDependsOn           map[fieldIndexKey][]int // fieldDependsOn is a map[fieldRef][]fieldRef - holds list of field refs which are required by a field ref, e.g. field should be planned only after required fields were planned
 	fieldRequirementsConfigs map[fieldIndexKey][]FederationFieldConfiguration
+	fieldContextArguments    map[fieldIndexKey][]*plannedContext
 	processedFieldDeps       map[fieldIndexKey][]int // processedFieldDeps tracks which plannerIds have already had dependencies wired for a given fieldIndexKey - pair of fieldRef and dsHash
 
 	currentFetchPath    []resolve.FetchItemPathElement
@@ -110,6 +111,7 @@ type selectionSetTypeInfo struct {
 }
 
 type objectFetchConfiguration struct {
+	contextInputs      []*plannedContext
 	filter             *resolve.SubscriptionFilter
 	planner            DataSourceFetchPlanner
 	isSubscription     bool
@@ -761,12 +763,16 @@ func (c *pathBuilderVisitor) addFieldDependencies(field *currentFieldInfo, curre
 	c.processedFieldDeps[fieldKey] = append(c.processedFieldDeps[fieldKey], currentPlannerIdx)
 
 	requiresConfigurations, ok := c.fieldRequirementsConfigs[fieldKey]
-	if !ok {
+	contextArguments := c.fieldContextArguments[fieldKey]
+	if !ok && len(contextArguments) == 0 {
 		c.walker.StopWithInternalErr(fmt.Errorf("missing field requirements configuration for field %s.%s fieldRef %d", field.typeName, field.fieldName, field.fieldRef))
 	}
 	for _, requiresConfiguration := range requiresConfigurations {
 		// add required fields to the current planner to pass it in the representation variables
 		c.planners[currentPlannerIdx].RequiredFields().AppendIfNotPresent(requiresConfiguration)
+	}
+	for _, binding := range contextArguments {
+		c.planners[currentPlannerIdx].AddContextArgument(binding)
 	}
 
 	// add dependency to current field planner for all fields which we were waiting for
@@ -824,7 +830,29 @@ func (c *pathBuilderVisitor) isPlannerDependenciesAllowsToPlanField(fieldRef int
 	return true
 }
 
+// An entity fetch is skipped as a unit if any context input failed. Its sibling
+// fields must depend on the same projections. Ordinary descendants of those
+// fields belong to their parent's result and can still be selected together.
+// The argument types can differ, because each type gets its own upstream variable.
+func (c *pathBuilderVisitor) canShareContextInputs(planner PlannerConfiguration, inputs []*plannedContext) bool {
+	rootInputs := planner.ObjectFetchConfiguration().contextInputs
+	if len(rootInputs) == 0 {
+		return len(inputs) == 0
+	}
+	for _, ancestor := range slices.Backward(c.walker.Ancestors) {
+		if ancestor.Kind == ast.NodeKindField && planner.HasPathWithFieldRef(ancestor.Ref) {
+			return len(inputs) == 0
+		}
+	}
+	return slices.EqualFunc(rootInputs, inputs, func(a, b *plannedContext) bool {
+		return slices.EqualFunc(a.Sources, b.Sources, resolve.ContextSource.Equal)
+	})
+}
+
 func (c *pathBuilderVisitor) planWithExistingPlanners(field *currentFieldInfo) (plannerIdx int, planned bool) {
+	fieldKey := fieldIndexKey{field.fieldRef, field.suggestion.DataSourceHash}
+	requiresConfigurations := c.fieldRequirementsConfigs[fieldKey]
+	inputs := c.fieldContextArguments[fieldKey]
 	for plannerIdx, plannerConfig := range c.planners {
 		dsConfiguration := plannerConfig.DataSourceConfiguration()
 		planningBehaviour := dsConfiguration.PlanningBehavior()
@@ -854,9 +882,6 @@ func (c *pathBuilderVisitor) planWithExistingPlanners(field *currentFieldInfo) (
 			return plannerIdx, true
 		}
 
-		dsHash := dsConfiguration.Hash()
-		fieldKey := fieldIndexKey{field.fieldRef, dsHash}
-		requiresConfigurations := c.fieldRequirementsConfigs[fieldKey]
 		fieldHasRequiresDirective := slices.ContainsFunc(requiresConfigurations, func(config FederationFieldConfiguration) bool {
 			return config.FieldName != ""
 		})
@@ -876,6 +901,9 @@ func (c *pathBuilderVisitor) planWithExistingPlanners(field *currentFieldInfo) (
 		}
 
 		if plannerConfig.HasPath(field.parentPath) || plannerConfig.HasPath(field.precedingParentPath) {
+			if !c.canShareContextInputs(plannerConfig, inputs) {
+				continue
+			}
 			if pathAdded := c.addPlannerPathForTypename(field, plannerIdx, planningBehaviour); pathAdded {
 				return plannerIdx, true
 			}
@@ -1031,6 +1059,7 @@ func (c *pathBuilderVisitor) addNewPlanner(field *currentFieldInfo, isMutationRo
 	isSubscription := c.isSubscriptionRoot(field.currentPath)
 
 	fetchConfiguration := &objectFetchConfiguration{
+		contextInputs:      c.fieldContextArguments[fieldIndexKey{field.fieldRef, field.ds.Hash()}],
 		isSubscription:     isSubscription,
 		fieldRef:           field.fieldRef,
 		fieldDefinitionRef: fieldDefinition,

@@ -14,8 +14,9 @@ type plannerConfiguration[T any] struct {
 	dataSourceConfiguration  *dataSourceConfiguration[T]
 	objectFetchConfiguration *objectFetchConfiguration
 
-	requiredFields FederationFieldConfigurations
-	options        plannerConfigurationOptions
+	requiredFields   FederationFieldConfigurations
+	contextArguments map[int][]PlannedContextArgument
+	options          plannerConfigurationOptions
 }
 
 type plannerConfigurationOptions struct {
@@ -32,6 +33,7 @@ type PlannerConfiguration interface {
 	DeferID() int
 
 	RequiredFields() *FederationFieldConfigurations
+	AddContextArgument(binding *plannedContext)
 
 	Debugger() (d DataSourceDebugger, ok bool)
 	Planner() any
@@ -40,14 +42,21 @@ type PlannerConfiguration interface {
 
 func (p *plannerConfiguration[T]) Register(visitor *Visitor) error {
 	dataSourcePlannerConfig := DataSourcePlannerConfiguration{
-		RequiredFields: p.requiredFields,
-		ParentPath:     p.parentPath,
-		PathType:       p.parentPathType,
-		IsNested:       p.IsNestedPlanner(),
-		Options:        p.options,
+		ContextArguments: p.contextArguments,
+		RequiredFields:   p.requiredFields,
+		ParentPath:       p.parentPath,
+		PathType:         p.parentPathType,
+		IsNested:         p.IsNestedPlanner(),
+		Options:          p.options,
 	}
-
 	return p.planner.Register(visitor, p.dataSourceConfiguration, dataSourcePlannerConfig)
+}
+
+func (p *plannerConfiguration[T]) AddContextArgument(binding *plannedContext) {
+	if p.contextArguments == nil {
+		p.contextArguments = make(map[int][]PlannedContextArgument)
+	}
+	p.contextArguments[binding.fieldRef] = append(p.contextArguments[binding.fieldRef], binding.PlannedContextArgument)
 }
 
 func (p *plannerConfiguration[T]) Planner() any {

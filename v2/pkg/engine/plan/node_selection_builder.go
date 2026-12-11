@@ -25,6 +25,7 @@ type fieldDependencyKind int
 const (
 	fieldDependencyKindKey fieldDependencyKind = iota
 	fieldDependencyKindRequires
+	fieldDependencyKindContext
 )
 
 type NodeSelectionResult struct {
@@ -41,6 +42,9 @@ type NodeSelectionResult struct {
 	// fieldRequirementsConfigs maps fieldIndexKey to a list of required configurations that are
 	// used later to build representation variables.
 	fieldRequirementsConfigs map[fieldIndexKey][]FederationFieldConfiguration
+
+	// fieldContextArguments maps fieldIndexKey to the @fromContext bindings of the field.
+	fieldContextArguments map[fieldIndexKey][]*plannedContext
 
 	// skipFieldsRefs holds required field refs added by the planner.
 	// These fields should not be added to user response.
@@ -246,6 +250,7 @@ func (p *NodeSelectionBuilder) SelectNodes(operation, definition *ast.Document, 
 		nodeSuggestions:          p.nodeSelectionsVisitor.nodeSuggestions,
 		fieldDependsOn:           p.nodeSelectionsVisitor.fieldDependsOn,
 		fieldRequirementsConfigs: p.nodeSelectionsVisitor.fieldRequirementsConfigs,
+		fieldContextArguments:    p.nodeSelectionsVisitor.fieldContextArguments,
 		skipFieldsRefs:           p.nodeSelectionsVisitor.skipFieldsRefs,
 		fieldRefDependsOn:        p.nodeSelectionsVisitor.fieldRefDependsOn,
 		fieldDependencyKind:      p.nodeSelectionsVisitor.fieldDependencyKind,
@@ -299,6 +304,7 @@ func (p *NodeSelectionBuilder) dropAbandonedDependencyEntries() map[int]struct{}
 
 		delete(v.fieldDependsOn, key)
 		delete(v.fieldRequirementsConfigs, key)
+		delete(v.fieldContextArguments, key)
 		// a later filter run could select the pair again,
 		// so its requirements have to be checked again
 		delete(v.visitedFieldsKeyChecks, key)

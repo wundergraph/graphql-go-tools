@@ -392,6 +392,8 @@ const multiHopCompoundKeyExpectedPlan = `
        ],
        MergePath: [
        ],
+       IsolateDuplicateTargets: false,
+       RecordContextFieldErrors: false,
       },
       SetTemplateOutputToNullOnVariableNull: false,
       QueryPlan: nil,
@@ -436,6 +438,8 @@ const multiHopCompoundKeyExpectedPlan = `
        ],
        MergePath: [
        ],
+       IsolateDuplicateTargets: false,
+       RecordContextFieldErrors: false,
       },
       SetTemplateOutputToNullOnVariableNull: false,
       QueryPlan: nil,
@@ -499,6 +503,8 @@ const multiHopCompoundKeyExpectedPlan = `
        ],
        MergePath: [
        ],
+       IsolateDuplicateTargets: false,
+       RecordContextFieldErrors: false,
       },
       SetTemplateOutputToNullOnVariableNull: false,
       QueryPlan: nil,
