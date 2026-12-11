@@ -269,7 +269,7 @@ func (s contextShape) below(next contextShape) contextShape {
 }
 
 // compareContextShapes reports why a value of the source shape cannot feed the argument shape.
-// Named types are compared by the caller.
+// Named types are compared by the caller, because an input object is compared field by field.
 func compareContextShapes(source, argument contextShape) []string {
 	if len(source.nonNull) != len(argument.nonNull) {
 		return []string{fmt.Sprintf("source type %s has list depth %d but argument type %s has list depth %d",
@@ -310,10 +310,8 @@ func contextSourceTypeMessages(definition *ast.Document, arg ContextArgument, pr
 	if _, ok := definition.NodeByNameStr(provider); !ok {
 		return nil
 	}
-	if node, ok := arg.upstreamSchema.NodeByNameStr(arg.upstreamSchema.ResolveTypeNameString(arg.typeRef)); ok && node.Kind == ast.NodeKindInputObjectTypeDefinition {
-		return nil
-	}
 	ref := contextFieldForType(definition, doc, doc.FragmentDefinitions[0].SelectionSet, provider)
+	input := contextInputObject(arg.upstreamSchema, arg.typeRef)
 	argument := newContextShape(arg.upstreamSchema, arg.typeRef)
 
 	var source contextShape
@@ -329,7 +327,7 @@ func contextSourceTypeMessages(definition *ast.Document, arg ContextArgument, pr
 			source = source.below(next)
 		}
 		typeName = next.name
-		if !doc.Fields[ref].HasSelections {
+		if input != ast.InvalidRef || !doc.Fields[ref].HasSelections {
 			break
 		}
 		ref = contextFieldForType(definition, doc, doc.Fields[ref].SelectionSet, typeName)
@@ -340,11 +338,15 @@ func contextSourceTypeMessages(definition *ast.Document, arg ContextArgument, pr
 	if len(source.nonNull) == 0 {
 		return nil
 	}
+
 	messages := compareContextShapes(source, argument)
-	if source.name != argument.name {
-		messages = append(messages, fmt.Sprintf("source type %s does not match argument type %s", source, argument))
+	if input == ast.InvalidRef {
+		if source.name != argument.name {
+			messages = append(messages, fmt.Sprintf("source type %s does not match argument type %s", source, argument))
+		}
+		return messages
 	}
-	return messages
+	return append(messages, validateContextObjectProjection(definition, doc, ref, source.name, arg.upstreamSchema, input, arg.upstreamSchema.InputObjectTypeDefinitionNameString(input))...)
 }
 
 func contextFieldShape(definition *ast.Document, typeName, fieldName string) (contextShape, bool) {
@@ -360,4 +362,58 @@ func contextFieldShape(definition *ast.Document, typeName, fieldName string) (co
 		return contextShape{}, false
 	}
 	return newContextShape(definition, definition.FieldDefinitionType(fieldDef)), true
+}
+
+// validateContextObjectProjection checks the children of the selected field against an
+// input object: every child names an input field with a compatible type, and every required
+// input field is selected. path is the coordinate of the input object, such as AddressInput.geo.
+func validateContextObjectProjection(definition, doc *ast.Document, field int, sourceType string, schema *ast.Document, input int, path string) (messages []string) {
+	sourceNode, _ := definition.NodeByNameStr(sourceType)
+	if sourceNode.Kind != ast.NodeKindObjectTypeDefinition && sourceNode.Kind != ast.NodeKindInterfaceTypeDefinition {
+		return []string{fmt.Sprintf("input object %s needs an object source, got %s", path, sourceType)}
+	}
+	if !doc.Fields[field].HasSelections {
+		return []string{fmt.Sprintf("input object %s needs a selection of its fields", path)}
+	}
+	selected := map[string]struct{}{}
+	for _, ref := range doc.SelectionSets[doc.Fields[field].SelectionSet].SelectionRefs {
+		if doc.Selections[ref].Kind != ast.SelectionKindField {
+			continue
+		}
+		child := doc.Selections[ref].Ref
+		name := doc.FieldNameString(child)
+		selected[name] = struct{}{}
+		childPath := path + "." + name
+		inputField := schema.InputObjectTypeDefinitionInputValueDefinitionByName(input, []byte(name))
+		if inputField == ast.InvalidRef {
+			messages = append(messages, fmt.Sprintf("unknown input field %s", childPath))
+			continue
+		}
+		sourceShape, ok := contextFieldShape(definition, sourceType, name)
+		if !ok {
+			continue
+		}
+		argument := newContextShape(schema, schema.InputValueDefinitionType(inputField))
+		for _, message := range compareContextShapes(sourceShape, argument) {
+			messages = append(messages, fmt.Sprintf("input field %s: %s", childPath, message))
+		}
+		nested := contextInputObject(schema, schema.InputValueDefinitionType(inputField))
+		if nested == ast.InvalidRef {
+			if sourceShape.name != argument.name {
+				messages = append(messages, fmt.Sprintf("input field %s: source type %s does not match input type %s", childPath, sourceShape, argument))
+			}
+			continue
+		}
+		messages = append(messages, validateContextObjectProjection(definition, doc, child, sourceShape.name, schema, nested, childPath)...)
+	}
+	for _, ref := range schema.InputObjectTypeDefinitions[input].InputFieldsDefinition.Refs {
+		name := schema.InputValueDefinitionNameString(ref)
+		if _, ok := selected[name]; ok {
+			continue
+		}
+		if schema.TypeIsNonNull(schema.InputValueDefinitionType(ref)) && !schema.InputValueDefinitionHasDefaultValue(ref) {
+			messages = append(messages, fmt.Sprintf("required input field %s is not selected", path+"."+name))
+		}
+	}
+	return messages
 }
