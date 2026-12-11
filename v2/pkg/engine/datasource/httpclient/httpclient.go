@@ -94,6 +94,10 @@ func wrapQuotesIfString(b []byte) []byte {
 			return b
 		}
 	}
+	return quoteJSONString(b)
+}
+
+func quoteJSONString(b []byte) []byte {
 	quoted := make([]byte, 1, len(b)+2)
 	quoted[0] = '"'
 	return append(escape.JSONString(quoted, string(b)), '"')

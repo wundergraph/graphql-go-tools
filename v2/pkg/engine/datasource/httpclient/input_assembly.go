@@ -16,8 +16,7 @@ import (
 //	{"method":M,"url":U,"header":H,"body":{"query":Q,"variables":V}}
 //
 // Empty components are omitted (a "null" header counts as empty); when every
-// component is empty the result is nil. Each component passes through
-// wrapQuotesIfString exactly like the sjson-based Set* helpers it replaces.
+// component is empty the result is nil.
 //
 // The query is text of the operation, so its template delimiters are escaped,
 // see escape.TemplateDelimiters. The variables hold the placeholders of the
@@ -114,7 +113,7 @@ func AssembleGraphQLRequestInputSplitVariables(query, header []byte, url, method
 // template is escaped. The delimiters are escaped after the string is encoded,
 // so that their escape sequences are not encoded again.
 func queryString(query []byte) []byte {
-	return escape.TemplateDelimiters(wrapQuotesIfString(query))
+	return escape.TemplateDelimiters(quoteJSONString(query))
 }
 
 // SetInputQuery sets the query of the body, see AssembleGraphQLRequestInput.

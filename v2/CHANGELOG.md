@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.36.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.35.3...v2.36.0) (2026-12-10)
+
+
+### Features
+
+* add OnSubscriptionEnd hook ([#1796](https://github.com/wundergraph/graphql-go-tools/issues/1796)) ([496a0a9](https://github.com/wundergraph/graphql-go-tools/commit/496a0a97f0d2afe7648a617fb36553ac2276119f))
+
 ## [2.35.3](https://github.com/wundergraph/graphql-go-tools/compare/v2.35.2...v2.35.3) (2026-12-07)
 
 

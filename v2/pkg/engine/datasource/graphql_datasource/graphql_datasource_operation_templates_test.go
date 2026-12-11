@@ -1,6 +1,7 @@
 package graphql_datasource
 
 import (
+	"bytes"
 	"net/http"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/asttransform"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/plan"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/postprocess"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafeparser"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
@@ -81,11 +83,21 @@ func TestOperationTextIsNotResolvedAsTemplate(t *testing.T) {
 	require.True(t, ok)
 
 	assert.Equal(t,
-		`{"method":"POST","url":"https://swapi.com/graphql","header":{"Authorization":["$$0$$"]},"body":{"query":"query($a: String!){search(name: $a){__typename}}","variables":{"a":"{\u007b name }} $\u00240$\u0024"}}}`,
-		fetch.Input,
-	)
-	assert.Equal(t,
 		resolve.NewVariables(&resolve.HeaderVariable{Path: []string{"Authorization"}}),
 		fetch.Variables,
 	)
+
+	postprocess.NewProcessor().Process(planned)
+	ctx := resolve.NewContext(t.Context())
+	ctx.Request.Header = http.Header{"Authorization": {"sample"}}
+	var rendered bytes.Buffer
+	require.NoError(t, fetch.InputTemplate.Render(ctx, nil, &rendered))
+	assert.JSONEq(t, `{
+		"method":"POST", "url":"https://swapi.com/graphql",
+		"header":{"Authorization":["sample"]},
+		"body":{
+			"query":"query($a: String!){search(name: $a){__typename}}",
+			"variables":{"a":"{{ name }} $$0$$"}
+		}
+	}`, rendered.String())
 }
