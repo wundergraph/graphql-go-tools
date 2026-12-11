@@ -15,6 +15,42 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
 )
 
+func TestParser_InlineFragmentRequiresSelectionSet(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+	}{
+		{"type condition", `{ ... on Query }`},
+		{"type condition after field", `{ __typename ... on Query }`},
+		{"type condition before field", `{ ... on Query __typename }`},
+		{"directive", `{ ... @include(if: true) }`},
+		{"type condition and directive", `{ ... on Query @include(if: true) }`},
+		{"nested", `{ a { ... on Query } }`},
+		{"fragment definition", `fragment F on Query { ... on Query }`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, report := ParseGraphqlDocumentString(tt.input)
+			require.Empty(t, report.InternalErrors)
+			require.Len(t, report.ExternalErrors, 1)
+			assert.Contains(t, report.ExternalErrors[0].Message, "want one of: [LBRACE]")
+		})
+	}
+
+	t.Run("with selection set", func(t *testing.T) {
+		doc, report := ParseGraphqlDocumentString(`{
+			... { a }
+			... on Query { a }
+			... @include(if: true) { a }
+			... on Query @include(if: true) { a }
+		}`)
+		require.False(t, report.HasErrors())
+		require.Len(t, doc.InlineFragments, 4)
+		for _, fragment := range doc.InlineFragments {
+			assert.True(t, fragment.HasSelections)
+		}
+	})
+}
+
 func TestParser_ConstantDefaults(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
