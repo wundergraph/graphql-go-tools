@@ -107,7 +107,21 @@ func (n *FetchTreeNode) FetchID() int {
 	return n.Item.Fetch.Dependencies().FetchID
 }
 
+// Trace returns the shape of the fetch tree without any load traces, because those belong
+// to a request and not to the shared plan. Use TraceFor to include the traces of a request.
 func (n *FetchTreeNode) Trace() *FetchTreeTraceNode {
+	return n.trace(nil)
+}
+
+// TraceFor returns the fetch tree together with the load traces recorded by the request ctx.
+func (n *FetchTreeNode) TraceFor(ctx *Context) *FetchTreeTraceNode {
+	if ctx == nil {
+		return n.trace(nil)
+	}
+	return n.trace(ctx.fetchTraces)
+}
+
+func (n *FetchTreeNode) trace(traces map[*FetchItem][]*DataSourceLoadTrace) *FetchTreeTraceNode {
 	if n == nil {
 		return nil
 	}
@@ -122,7 +136,6 @@ func (n *FetchTreeNode) Trace() *FetchTreeTraceNode {
 				Kind:       "Single",
 				SourceID:   f.Info.DataSourceID,
 				SourceName: f.Info.DataSourceName,
-				Trace:      f.Trace,
 				Path:       n.Item.ResponsePath,
 			}
 		case *EntityFetch:
@@ -130,7 +143,6 @@ func (n *FetchTreeNode) Trace() *FetchTreeTraceNode {
 				Kind:       "Entity",
 				SourceID:   f.Info.DataSourceID,
 				SourceName: f.Info.DataSourceName,
-				Trace:      f.Trace,
 				Path:       n.Item.ResponsePath,
 			}
 		case *BatchEntityFetch:
@@ -138,7 +150,6 @@ func (n *FetchTreeNode) Trace() *FetchTreeTraceNode {
 				Kind:       "BatchEntity",
 				SourceID:   f.Info.DataSourceID,
 				SourceName: f.Info.DataSourceName,
-				Trace:      f.Trace,
 				Path:       n.Item.ResponsePath,
 			}
 		case *MultiEntityFetch:
@@ -150,16 +161,23 @@ func (n *FetchTreeNode) Trace() *FetchTreeTraceNode {
 				Kind:       "MultiEntity",
 				SourceID:   f.Info.DataSourceID,
 				SourceName: f.Info.DataSourceName,
-				Trace:      f.Trace,
 				Path:       n.Item.ResponsePath,
 				Entries:    entries,
 			}
 		default:
 		}
+		if trace.Fetch != nil {
+			// The plan is shared between requests, so the traces come from the request.
+			if entries := traces[n.Item]; len(entries) > 1 {
+				trace.Fetch.Traces = entries
+			} else if len(entries) == 1 {
+				trace.Fetch.Trace = entries[0]
+			}
+		}
 	case FetchTreeNodeKindSequence, FetchTreeNodeKindParallel:
 		trace.Children = make([]*FetchTreeTraceNode, len(n.ChildNodes))
 		for i, c := range n.ChildNodes {
-			trace.Children[i] = c.Trace()
+			trace.Children[i] = c.trace(traces)
 		}
 	}
 	return trace

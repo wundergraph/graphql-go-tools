@@ -1252,9 +1252,12 @@ func TestLoader_RedactHeaders(t *testing.T) {
 	}
 
 	fetch := response.Fetches.Item.Fetch
-	switch f := fetch.(type) {
+	switch fetch.(type) {
 	case *SingleFetch:
-		_ = json.Unmarshal(f.Trace.Input, &input)
+		// The test fetch has no Info, so read the request-owned trace directly.
+		traces := ctx.fetchTraces[response.Fetches.Item]
+		require.Len(t, traces, 1)
+		_ = json.Unmarshal(traces[0].Input, &input)
 		authHeader := input.Header["Authorization"]
 		assert.Equal(t, []string{"****"}, authHeader)
 	default:

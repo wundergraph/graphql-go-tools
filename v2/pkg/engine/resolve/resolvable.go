@@ -1026,7 +1026,7 @@ func (r *Resolvable) printStreamsCursorExtension() error {
 }
 
 func (r *Resolvable) printTraceExtension(ctx context.Context, fetchTree *FetchTreeNode) error {
-	trace := GetTrace(ctx, fetchTree)
+	trace := GetRequestTrace(ctx, r.ctx, fetchTree)
 	if !r.ctx.TracingOptions.ExcludeResponseCache {
 		trace.ResponseCache = r.ctx.responseCacheRequestTrace()
 	}

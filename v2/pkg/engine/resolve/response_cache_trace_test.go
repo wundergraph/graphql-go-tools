@@ -54,10 +54,11 @@ func TestResponseCacheTrace(t *testing.T) {
 		}
 		_, err := newTestResolver(t, baseResolverOpts()).ResolveGraphQLResponse(ctx, response, nil, &bytes.Buffer{})
 		require.NoError(t, err)
-		if fetch.Trace == nil {
+		trace := response.Fetches.TraceFor(ctx).Fetch.Trace
+		if trace == nil {
 			return nil
 		}
-		return fetch.Trace.ResponseCache
+		return trace.ResponseCache
 	}
 
 	enabled := TraceOptions{Enable: true, EnablePredictableDebugTimings: true}
@@ -206,9 +207,10 @@ func TestResponseCacheTrace_MultiEntity(t *testing.T) {
 		loader := &Loader{dataBuffer: &DataBuffer{data: astjson.ObjectValue(nil)}}
 		response := multiEntityMergedTree(&recordingDataSource{response: []byte(multiEntityRootResponse)}, multiDS)
 		require.NoError(t, loader.LoadGraphQLResponseData(ctx, response))
-		multi := response.Fetches.ChildNodes[1].Item.Fetch.(*MultiEntityFetch)
-		require.NotNil(t, multi.Trace)
-		return multi.Trace.ResponseCache
+		// The test fetch has no Info, so read the request-owned trace directly.
+		traces := ctx.fetchTraces[response.Fetches.ChildNodes[1].Item]
+		require.Len(t, traces, 1)
+		return traces[0].ResponseCache
 	}
 
 	cache := newTestCache()

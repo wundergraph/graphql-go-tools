@@ -596,6 +596,10 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 		}
 
 		loader.Init(ctx, response.Response.Info)
+		// All defer groups share ctx, so create the trace map once before any group starts.
+		// Groups append to it under db's lock, like the initial fetches.
+		ctx.fetchTraces = nil
+		ctx.initFetchTraces()
 
 		// fetch initial response
 		if err := loader.ResolveFetchNode(response.Response.Fetches); err != nil {

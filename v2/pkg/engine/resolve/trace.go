@@ -86,11 +86,18 @@ type TraceData struct {
 	ResponseCache *ResponseCacheRequestTrace `json:"response_cache,omitempty"`
 }
 
+// GetTrace returns the trace data without the load traces of any request.
+// Use GetRequestTrace to include the traces recorded by a request.
 func GetTrace(ctx context.Context, fetchTree *FetchTreeNode) TraceData {
+	return GetRequestTrace(ctx, nil, fetchTree)
+}
+
+// GetRequestTrace returns the trace data including the load traces recorded by the request rc.
+func GetRequestTrace(ctx context.Context, rc *Context, fetchTree *FetchTreeNode) TraceData {
 	trace := TraceData{
 		Version: "1",
 		Info:    GetTraceInfo(ctx),
-		Fetches: fetchTree.Trace(),
+		Fetches: fetchTree.TraceFor(rc),
 	}
 
 	if req := GetRequest(ctx); req != nil {

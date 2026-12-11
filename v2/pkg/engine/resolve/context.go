@@ -57,6 +57,13 @@ type Context struct {
 
 	subgraphErrors map[string]error
 
+	// fetchTraces holds the fetch traces of this request, keyed by the plan's FetchItem.
+	// The plan is shared between requests and stays immutable. The loader appends only
+	// from its prepare phase, which always runs under the DataBuffer lock, so the lock
+	// serializes appends from concurrent fetches and defer groups. Rendering reads the
+	// map after the corresponding loads have finished. It stays nil when tracing is off.
+	fetchTraces map[*FetchItem][]*DataSourceLoadTrace
+
 	SubgraphHeadersBuilder SubgraphHeadersBuilder
 
 	// TypeNameStats is populated by the resolver after resolution completes,
@@ -534,10 +541,35 @@ func (c *Context) clone(ctx context.Context) *Context {
 		maps.Copy(cpy.subgraphErrors, c.subgraphErrors)
 	}
 
+	// A clone is a separate request, so it must not share trace state with its source.
+	cpy.fetchTraces = nil
+
 	return &cpy
 }
 
+// initFetchTraces allocates the request's trace map once, before concurrent fetches or
+// defer groups start, so that all of them share the same map. It does nothing when
+// tracing is off.
+func (c *Context) initFetchTraces() {
+	if c.TracingOptions.Enable && c.fetchTraces == nil {
+		c.fetchTraces = make(map[*FetchItem][]*DataSourceLoadTrace)
+	}
+}
+
+// startFetchTrace creates a trace for one load of item, records it in the request-owned map
+// and returns it. The caller must hold the DataBuffer lock (every prepare function does)
+// (initFetchTraces normally creates the map up front; the lazy creation here is a fallback).
+func (c *Context) startFetchTrace(item *FetchItem) *DataSourceLoadTrace {
+	if c.fetchTraces == nil {
+		c.fetchTraces = make(map[*FetchItem][]*DataSourceLoadTrace)
+	}
+	trace := &DataSourceLoadTrace{}
+	c.fetchTraces[item] = append(c.fetchTraces[item], trace)
+	return trace
+}
+
 func (c *Context) Free() {
+	c.fetchTraces = nil
 	c.ctx = nil
 	c.Variables = nil
 	c.Files = nil

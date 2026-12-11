@@ -66,7 +66,7 @@ type multiAssembly struct {
 func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntityFetch, res *result, prepared *preparedFetch) error {
 	res.init(PostProcessingConfiguration{SelectResponseErrorsPath: []string{"errors"}}, fetch.Info)
 	if l.ctx.TracingOptions.Enable {
-		fetch.Trace = &DataSourceLoadTrace{}
+		prepared.trace = l.ctx.startFetchTrace(fetchItem)
 	}
 	res.tools = batchEntityToolPool.Get(len(fetch.Input.Entries))
 
@@ -130,7 +130,7 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 		res.fetchSkipped = true
 		prepared.skipLoad = true
 		if l.ctx.TracingOptions.Enable {
-			l.setTracingInput(fetchItem, assembled.inputBuffer, fetch.Trace)
+			l.setTracingInput(fetchItem, assembled.inputBuffer, prepared.trace)
 		}
 		return nil
 	}
@@ -154,9 +154,8 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 		included:            included,
 		representationBytes: repsBytes,
 	}
-	prepared.trace = fetch.Trace
 	if l.ctx.TracingOptions.Enable && !l.ctx.TracingOptions.ExcludeRawInputData {
-		l.setMultiFetchRawInputTrace(entries, fetch.Trace)
+		l.setMultiFetchRawInputTrace(entries, prepared.trace)
 	}
 	return nil
 }

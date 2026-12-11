@@ -381,6 +381,9 @@ func (l *Loader) Free() {
 func (l *Loader) LoadGraphQLResponseData(ctx *Context, response *GraphQLResponse) (err error) {
 	l.Init(ctx, response.Info)
 	defer l.appendSubgraphErrorsToContext()
+	// Start with fresh request-owned traces. Fetches append to them under the DataBuffer lock.
+	ctx.fetchTraces = nil
+	ctx.initFetchTraces()
 
 	return l.ResolveFetchNode(response.Fetches)
 }
@@ -1743,9 +1746,9 @@ func (l *Loader) prepareSingleFetch(fetchItem *FetchItem, fetch *SingleFetch, it
 
 	inputData := l.itemsData(items)
 	if l.ctx.TracingOptions.Enable {
-		fetch.Trace = &DataSourceLoadTrace{}
+		prepared.trace = l.ctx.startFetchTrace(fetchItem)
 		if !l.ctx.TracingOptions.ExcludeRawInputData && inputData != nil {
-			fetch.Trace.RawInputData, _ = l.compactJSON(inputData.MarshalTo(nil))
+			prepared.trace.RawInputData, _ = l.compactJSON(inputData.MarshalTo(nil))
 		}
 	}
 
@@ -1757,7 +1760,7 @@ func (l *Loader) prepareSingleFetch(fetchItem *FetchItem, fetch *SingleFetch, it
 		res.fetchSkipped = true
 		prepared.skipLoad = true
 		if l.ctx.TracingOptions.Enable {
-			fetch.Trace.LoadSkipped = true
+			prepared.trace.LoadSkipped = true
 		}
 		return nil
 	}
@@ -1784,7 +1787,6 @@ func (l *Loader) prepareSingleFetch(fetchItem *FetchItem, fetch *SingleFetch, it
 
 	prepared.source = fetch.DataSource
 	prepared.input = fetchInput
-	prepared.trace = fetch.Trace
 	return nil
 }
 
@@ -1792,9 +1794,9 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 	res.init(fetch.PostProcessing, fetch.Info)
 	input := l.itemsData(items)
 	if l.ctx.TracingOptions.Enable {
-		fetch.Trace = &DataSourceLoadTrace{}
+		prepared.trace = l.ctx.startFetchTrace(fetchItem)
 		if !l.ctx.TracingOptions.ExcludeRawInputData && input != nil {
-			fetch.Trace.RawInputData, _ = l.compactJSON(input.MarshalTo(nil))
+			prepared.trace.RawInputData, _ = l.compactJSON(input.MarshalTo(nil))
 		}
 	}
 
@@ -1814,7 +1816,7 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 		if fetch.Input.SkipErrItem {
 			// skip fetch on render item error
 			if l.ctx.TracingOptions.Enable {
-				fetch.Trace.LoadSkipped = true
+				prepared.trace.LoadSkipped = true
 			}
 			res.fetchSkipped = true
 			prepared.skipLoad = true
@@ -1827,7 +1829,7 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 		// skip fetch if item is null
 		res.fetchSkipped = true
 		if l.ctx.TracingOptions.Enable {
-			fetch.Trace.LoadSkipped = true
+			prepared.trace.LoadSkipped = true
 		} else {
 			prepared.skipLoad = true
 			return nil
@@ -1837,7 +1839,7 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 		// skip fetch if item is empty
 		res.fetchSkipped = true
 		if l.ctx.TracingOptions.Enable {
-			fetch.Trace.LoadSkipped = true
+			prepared.trace.LoadSkipped = true
 		} else {
 			prepared.skipLoad = true
 			return nil
@@ -1868,7 +1870,7 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 	fetchInput := preparedInput.Bytes()
 
 	if l.ctx.TracingOptions.Enable && res.fetchSkipped {
-		l.setTracingInput(fetchItem, fetchInput, fetch.Trace)
+		l.setTracingInput(fetchItem, fetchInput, prepared.trace)
 		prepared.skipLoad = true
 		return nil
 	}
@@ -1883,7 +1885,6 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 	}
 	prepared.source = fetch.DataSource
 	prepared.input = fetchInput
-	prepared.trace = fetch.Trace
 	return nil
 }
 
@@ -1945,11 +1946,11 @@ func (l *Loader) prepareBatchEntityFetch(fetchItem *FetchItem, fetch *BatchEntit
 	res.init(fetch.PostProcessing, fetch.Info)
 
 	if l.ctx.TracingOptions.Enable {
-		fetch.Trace = &DataSourceLoadTrace{}
+		prepared.trace = l.ctx.startFetchTrace(fetchItem)
 		if !l.ctx.TracingOptions.ExcludeRawInputData && len(items) != 0 {
 			data := l.itemsData(items)
 			if data != nil {
-				fetch.Trace.RawInputData, _ = l.compactJSON(data.MarshalTo(nil))
+				prepared.trace.RawInputData, _ = l.compactJSON(data.MarshalTo(nil))
 			}
 		}
 	}
@@ -1990,7 +1991,7 @@ WithNextItem:
 					continue
 				}
 				if l.ctx.TracingOptions.Enable {
-					fetch.Trace.LoadSkipped = true
+					prepared.trace.LoadSkipped = true
 				}
 				return errors.WithStack(err)
 			}
@@ -2039,7 +2040,7 @@ WithNextItem:
 		// all items were skipped - discard fetch
 		res.fetchSkipped = true
 		if l.ctx.TracingOptions.Enable {
-			fetch.Trace.LoadSkipped = true
+			prepared.trace.LoadSkipped = true
 		} else {
 			prepared.skipLoad = true
 			return nil
@@ -2073,7 +2074,7 @@ WithNextItem:
 	}
 
 	if l.ctx.TracingOptions.Enable && res.fetchSkipped {
-		l.setTracingInput(fetchItem, fetchInput, fetch.Trace)
+		l.setTracingInput(fetchItem, fetchInput, prepared.trace)
 		prepared.skipLoad = true
 		return nil
 	}
@@ -2089,7 +2090,6 @@ WithNextItem:
 
 	prepared.source = fetch.DataSource
 	prepared.input = fetchInput
-	prepared.trace = fetch.Trace
 	return nil
 }
 
