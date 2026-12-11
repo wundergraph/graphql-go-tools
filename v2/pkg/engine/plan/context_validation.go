@@ -119,20 +119,52 @@ func validateContextSelectionFields(definition *ast.Document, dataSources []Data
 				continue
 			}
 			set := arg.selection.FragmentDefinitions[0].SelectionSet
+			var roots []string
 			for _, root := range providers.rootTypes(arg.ContextName) {
 				if _, ok := definition.NodeByNameStr(root); !ok {
 					continue
 				}
-				for _, message := range walkContextSelection(definition, arg.selection, set, root) {
+				roots = append(roots, root)
+				for _, message := range walkContextSelection(definition, arg.selection, set, root, true) {
 					out.add(ds.Id(), contextCoordinate(arg), message)
 				}
+			}
+			for _, message := range unusedContextConditions(definition, arg.selection, set, roots, arg.ContextName) {
+				out.add(ds.Id(), contextCoordinate(arg), message)
 			}
 		}
 	}
 	return errors.Join(out.errs...)
 }
 
-func walkContextSelection(definition, doc *ast.Document, set int, typeName string) (messages []string) {
+// unusedContextConditions reports top-level type conditions that apply to none of the provider roots.
+func unusedContextConditions(definition, doc *ast.Document, set int, roots []string, contextName string) (messages []string) {
+	if len(roots) == 0 {
+		return nil
+	}
+	for _, ref := range doc.SelectionSets[set].SelectionRefs {
+		selection := doc.Selections[ref]
+		if selection.Kind != ast.SelectionKindInlineFragment || !doc.InlineFragmentHasTypeCondition(selection.Ref) {
+			continue
+		}
+		condition := doc.InlineFragmentTypeConditionNameString(selection.Ref)
+		node, ok := definition.NodeByNameStr(condition)
+		if !ok {
+			continue
+		}
+		applies := slices.ContainsFunc(roots, func(root string) bool {
+			rootNode, _ := definition.NodeByNameStr(root)
+			return condition == root || definition.NodeFragmentIsAllowedOnNode(node, rootNode)
+		})
+		if !applies {
+			messages = append(messages, fmt.Sprintf("type condition %s applies to no provider of context %q", condition, contextName))
+		}
+	}
+	return messages
+}
+
+// top is true for the top-level selection set, where a condition may target another provider type.
+func walkContextSelection(definition, doc *ast.Document, set int, typeName string, top bool) (messages []string) {
 	parent, _ := definition.NodeByNameStr(typeName)
 	for _, ref := range doc.SelectionSets[set].SelectionRefs {
 		selection := doc.Selections[ref]
@@ -155,7 +187,7 @@ func walkContextSelection(definition, doc *ast.Document, set int, typeName strin
 				messages = append(messages, fmt.Sprintf("field %s.%s has type %s, which cannot have a selection", typeName, name, next))
 				continue
 			}
-			messages = append(messages, walkContextSelection(definition, doc, doc.Fields[selection.Ref].SelectionSet, next)...)
+			messages = append(messages, walkContextSelection(definition, doc, doc.Fields[selection.Ref].SelectionSet, next, false)...)
 		case ast.SelectionKindInlineFragment:
 			fragment := doc.InlineFragments[selection.Ref]
 			condition := typeName
@@ -166,12 +198,15 @@ func walkContextSelection(definition, doc *ast.Document, set int, typeName strin
 					messages = append(messages, fmt.Sprintf("unknown type %s in type condition", condition))
 					continue
 				}
-				// A condition that cannot apply here targets another provider type.
 				if condition != typeName && !definition.NodeFragmentIsAllowedOnNode(node, parent) {
+					// At the top level a condition may target another provider type.
+					if !top {
+						messages = append(messages, fmt.Sprintf("type condition %s is not allowed on %s", condition, typeName))
+					}
 					continue
 				}
 			}
-			messages = append(messages, walkContextSelection(definition, doc, fragment.SelectionSet, condition)...)
+			messages = append(messages, walkContextSelection(definition, doc, fragment.SelectionSet, condition, false)...)
 		}
 	}
 	return messages
