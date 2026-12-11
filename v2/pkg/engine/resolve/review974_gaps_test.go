@@ -3,18 +3,53 @@ package resolve
 import (
 	"encoding/json"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// Probes for ROUTER-974: the open items of the handoff doc (P01-P06)
-// and the bugs that tools/explore.mjs of the defer corpus found (P07-P10).
-// Each probe expects the correct behavior, so a failing probe is an open bug.
-// C1-C3 are controls with healthy data; they pass.
-// A failing probe means the item is still open.
-// Each frame is logged, so a run with -v shows the real output.
+// holdGroup makes the fetch of group wait until release is called.
+func holdGroup(group *DeferFetchGroup) (release func()) {
+	fetch := group.Fetches.Item.Fetch.(*SingleFetch)
+	held := newBlockingDataSource(fetch.DataSource.(*_fakeDataSource).data)
+	fetch.DataSource = held
+	return held.Release
+}
+
+// releaseWriter is a testDeferWriter that calls release when the first deferred frame is written.
+type releaseWriter struct {
+	testDeferWriter
+
+	release func()
+}
+
+func (w *releaseWriter) Flush(final bool) error {
+	err := w.testDeferWriter.Flush(final)
+	w.mu.Lock()
+	written := len(w.payloads)
+	w.mu.Unlock()
+	if written == 2 {
+		w.release()
+	}
+	return err
+}
+
+// countingRateLimiter is a deferTestRateLimiter that counts the fetches to errOnDataSourceID.
+// The rate limiter is asked before every fetch, so this counts fetch attempts.
+type countingRateLimiter struct {
+	deferTestRateLimiter
+
+	fetches atomic.Int32
+}
+
+func (l *countingRateLimiter) RateLimitPreFetch(ctx *Context, info *FetchInfo, input json.RawMessage) (*RateLimitDeny, error) {
+	if info != nil && info.DataSourceID == l.errOnDataSourceID {
+		l.fetches.Add(1)
+	}
+	return l.deferTestRateLimiter.RateLimitPreFetch(ctx, info, input)
+}
 
 func runLegacyProbe(t *testing.T, r *Resolver, ctx *Context, response *GraphQLDeferResponse) []string {
 	t.Helper()
@@ -42,7 +77,7 @@ func errorGroup(subgraphJSON string) *DeferFetchGroup {
 	}
 }
 
-// legacyItems returns every incremental item of a legacy stream as compact JSON, sorted,
+// legacyItems returns every incremental item of a legacy stream as compact JSON, in the order of the stream,
 // so that a probe does not depend on how items are grouped into frames.
 // It also checks that only the last frame has hasNext:false.
 func legacyItems(t *testing.T, payloads []string) []string {
@@ -62,21 +97,13 @@ func legacyItems(t *testing.T, payloads []string) []string {
 			items = append(items, string(it))
 		}
 	}
-	slices.Sort(items)
 	return items
-}
-
-func sortedCompact(t *testing.T, items ...string) []string {
-	t.Helper()
-	out := compactFrames(t, items...)
-	slices.Sort(out)
-	return out
 }
 
 func TestReview974Gaps(t *testing.T) {
 	t.Parallel()
 
-	// Control: same setup as the probe below, but both items are healthy.
+	// Control for P01: both items are healthy.
 	t.Run("C1 control: two healthy items", func(t *testing.T) {
 		t.Parallel()
 		response := itemsDeferResponse(`{"items":[{"id":"1","name":"A"},{"id":"2","name":"B"}]}`, simpleGroup(1, `{}`), true, false)
@@ -106,8 +133,7 @@ func TestReview974Gaps(t *testing.T) {
 		), got)
 	})
 
-	// Doc: "the first failed item receives all group errors".
-	// Contract: "each item errors under its own path".
+	// Doc: each failed item gets its own error, not the first failed item all of them.
 	t.Run("P06 errors: two failed items each get their own error", func(t *testing.T) {
 		t.Parallel()
 		response := itemsDeferResponse(`{"items":[{"id":"1"},{"id":"2"},{"id":"3","name":"C"}]}`, simpleGroup(1, `{}`), true, false)
@@ -126,7 +152,7 @@ func TestReview974Gaps(t *testing.T) {
 		), got)
 	})
 
-	// Control: one item, one group error without a path. The error goes on the item.
+	// Control for P02 with one item.
 	t.Run("C2 control: group error on a single item", func(t *testing.T) {
 		t.Parallel()
 		group := errorGroup(`{"data":{},"errors":[{"message":"partial failure"}]}`)
@@ -142,7 +168,8 @@ func TestReview974Gaps(t *testing.T) {
 		), got)
 	})
 
-	// Doc: "An error without a path belongs to the first item."
+	// Doc rule, kept on purpose: an error without a path goes on the first item.
+	// Apollo Router puts it on every item, each with the item path.
 	t.Run("P02 errors: group error without a path goes on the first item only", func(t *testing.T) {
 		t.Parallel()
 		group := errorGroup(`{"data":{},"errors":[{"message":"partial failure"}]}`)
@@ -183,9 +210,10 @@ func TestReview974Gaps(t *testing.T) {
 		), got)
 	})
 
-	// Doc: decision open. This probe expects the alternative from the doc:
-	// "writes those nullable fields as null and preserves the parent object".
-	t.Run("P04 open decision: hard fetch error on nullable fields in a list", func(t *testing.T) {
+	// The deferred fetch fails with no data.
+	// Each item gets {"name":null} and one error with the item path, as in Apollo Router.
+	// graphql-js does the same, but with the field path.
+	t.Run("P04 fetch error on nullable fields in a list: each item keeps its object and gets its error", func(t *testing.T) {
 		t.Parallel()
 		group := &DeferFetchGroup{
 			DeferID: 1,
@@ -202,15 +230,16 @@ func TestReview974Gaps(t *testing.T) {
 		assert.Equal(t, compactFrames(t,
 			`{"data":{"items":[{"id":"1"},{"id":"2"}]},"hasNext":true}`,
 			`{"incremental":[
-				{"data":{"name":null},"path":["items",0],"label":"d","errors":[{"message":"rate limiter hard error on ds"}]},
-				{"data":{"name":null},"path":["items",1],"label":"d"}
+				{"data":{"name":null},"path":["items",0],"label":"d","errors":[{"message":"rate limiter hard error on ds","path":["items",0]}]},
+				{"data":{"name":null},"path":["items",1],"label":"d","errors":[{"message":"rate limiter hard error on ds","path":["items",1]}]}
 			],"hasNext":false}`,
 		), got)
 	})
 
-	// Not in the doc. A failed fragment with no anchor gets no item, so its errors are dropped.
-	// v0.2 reports them in "completed". This probe expects the errors to reach the client.
-	t.Run("P05 no anchor: hard fetch error in an empty list keeps its errors", func(t *testing.T) {
+	// A fragment in an empty list has nothing to fetch.
+	// graphql-js and Apollo Router make no deferred fetch and send no error.
+	// The rate limiter fails and counts every fetch to ds; legacy drops that error, so the count catches it.
+	t.Run("P05 no anchor: a fragment in an empty list runs no deferred fetch", func(t *testing.T) {
 		t.Parallel()
 		group := &DeferFetchGroup{
 			DeferID: 1,
@@ -224,15 +253,18 @@ func TestReview974Gaps(t *testing.T) {
 			ctx := newLegacyDeferContext()
 			ctx.ExecutionOptions.DeferResponseFormat = format
 			ctx.RateLimitOptions = RateLimitOptions{Enable: true}
-			ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
+			limiter := &countingRateLimiter{deferTestRateLimiter: deferTestRateLimiter{errOnDataSourceID: "ds"}}
+			ctx.SetRateLimiter(limiter)
 			got := runLegacyProbe(t, newResolver(t.Context()), ctx, response)
 			require.Len(t, got, 2)
-			assert.Contains(t, got[1], "rate limiter hard error on ds", "format %d", format)
+			assert.NotContains(t, got[1], `"errors"`, "format %d", format)
+			assert.Zero(t, limiter.fetches.Load(), "fetches to ds, format %d", format)
 		}
 	})
 
-	// Explore: { matrix { id ... @defer { name } } } sends no deferred data at all.
-	t.Run("P07 nested list: every item of the inner lists gets its deferred data", func(t *testing.T) {
+	// As in Apollo Router: one item per inner list, with an array as data.
+	// graphql-js sends one item per object.
+	t.Run("P07 nested list: each inner list gets one item with the deferred data of its objects", func(t *testing.T) {
 		t.Parallel()
 		response := &GraphQLDeferResponse{
 			DeferDescriptors: map[int]DeferDescriptor{1: {ID: 1, Path: []string{"matrix"}}},
@@ -253,16 +285,18 @@ func TestReview974Gaps(t *testing.T) {
 			},
 		}
 		got := runLegacyProbe(t, newResolver(t.Context()), newLegacyDeferContext(), response)
-		assert.Equal(t, sortedCompact(t,
-			`{"data":{"name":"N1"},"path":["matrix",0,0]}`,
-			`{"data":{"name":"N2"},"path":["matrix",0,1]}`,
-			`{"data":{"name":"N3"},"path":["matrix",1,0]}`,
+		assert.Equal(t, compactFrames(t,
+			`{"data":[{"name":"N1"},{"name":"N2"}],"path":["matrix",0]}`,
+			`{"data":[{"name":"N3"}],"path":["matrix",1]}`,
 		), legacyItems(t, got))
 	})
 
-	// siblingsResponse builds { <field> { id ... @defer(label: "a") { rating } ... @defer(label: "b") { score } } }
-	// with nullable rating and non-null score.
-	siblingsResponse := func(field string, list bool, initialJSON string) *GraphQLDeferResponse {
+	// runSiblings runs { <field> { id ... @defer(label: "a") { rating } ... @defer(label: "b") { score } } }
+	// with nullable rating and non-null score; the groups a and b run in parallel.
+	// first names the defer whose frame comes first: the other fetch waits for that frame.
+	// An empty first leaves the order to the scheduler.
+	runSiblings := func(t *testing.T, field string, list bool, initialJSON, first string, a, b *DeferFetchGroup) []string {
+		t.Helper()
 		item := &Object{
 			Nullable: true,
 			Fields: []*Field{
@@ -277,75 +311,124 @@ func TestReview974Gaps(t *testing.T) {
 		} else {
 			item.Path = []string{field}
 		}
-		return &GraphQLDeferResponse{
+		w := &releaseWriter{release: func() {}}
+		switch first {
+		case "a":
+			w.release = holdGroup(b)
+		case "b":
+			w.release = holdGroup(a)
+		}
+		response := &GraphQLDeferResponse{
 			DeferDescriptors: map[int]DeferDescriptor{
 				1: {ID: 1, Label: "a", Path: []string{field}},
 				2: {ID: 2, Label: "b", Path: []string{field}},
 			},
-			DeferTree: DeferParallel(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
+			DeferTree: DeferParallel(DeferSingle(a), DeferSingle(b)),
 			Response: &GraphQLResponse{
 				Info:    deferQueryInfo(),
 				Fetches: simpleFetch(initialJSON),
 				Data:    &Object{Nullable: true, Fields: []*Field{{Name: []byte(field), Value: value}}},
 			},
 		}
+		_, err := newResolver(t.Context()).ResolveGraphQLDeferResponse(newLegacyDeferContext(), response, w)
+		require.NoError(t, err)
+		if first != "" {
+			for i, p := range w.payloads {
+				t.Logf("frame %d: %s", i, p)
+			}
+		}
+		return w.payloads
 	}
+	healthy := func() (*DeferFetchGroup, *DeferFetchGroup) { return simpleGroup(1, `{}`), simpleGroup(2, `{}`) }
 
-	// Control: the sibling setup and legacyItems with healthy data, in a list and on one object.
+	// Control for P08 and P09: healthy data, in a list and on one object.
 	t.Run("C3 control: siblings with healthy data", func(t *testing.T) {
 		t.Parallel()
-		got := runLegacyProbe(t, newResolver(t.Context()), newLegacyDeferContext(), siblingsResponse("items", true,
-			`{"items":[{"id":"1","rating":1,"score":10},{"id":"2","rating":2,"score":20}]}`))
-		assert.Equal(t, sortedCompact(t,
+		a, b := healthy()
+		got := runSiblings(t, "items", true, `{"items":[{"id":"1","rating":1,"score":10},{"id":"2","rating":2,"score":20}]}`, "a", a, b)
+		assert.Equal(t, compactFrames(t,
 			`{"data":{"rating":1},"path":["items",0],"label":"a"}`,
 			`{"data":{"rating":2},"path":["items",1],"label":"a"}`,
 			`{"data":{"score":10},"path":["items",0],"label":"b"}`,
 			`{"data":{"score":20},"path":["items",1],"label":"b"}`,
 		), legacyItems(t, got))
-		got = runLegacyProbe(t, newResolver(t.Context()), newLegacyDeferContext(), siblingsResponse("item", false,
-			`{"item":{"id":"2","rating":2,"score":20}}`))
-		assert.Equal(t, sortedCompact(t,
+		a, b = healthy()
+		got = runSiblings(t, "item", false, `{"item":{"id":"2","rating":2,"score":20}}`, "a", a, b)
+		assert.Equal(t, compactFrames(t,
 			`{"data":{"rating":2},"path":["item"],"label":"a"}`,
 			`{"data":{"score":20},"path":["item"],"label":"b"}`,
 		), legacyItems(t, got))
 	})
 
 	// Explore: Apollo Client 3 ends with [{rating:1}, null, {rating:3}], without id and score.
-	t.Run("P08 siblings: one failed item fails only its own item of its own fragment", func(t *testing.T) {
+	p08Initial := `{"items":[{"id":"1","rating":1,"score":10},{"id":"2","rating":2},{"id":"3","rating":3,"score":30}]}`
+	p08Failed := `{"data":null,"path":["items",1],"label":"b","errors":[
+		{"message":"Cannot return null for non-nullable field 'Query.items.score'.","path":["items",1,"score"]}
+	]}`
+
+	t.Run("P08 siblings, a then b: one failed item fails only its own item of its own fragment", func(t *testing.T) {
 		t.Parallel()
-		response := siblingsResponse("items", true,
-			`{"items":[{"id":"1","rating":1,"score":10},{"id":"2","rating":2},{"id":"3","rating":3,"score":30}]}`)
-		got := runLegacyProbe(t, newResolver(t.Context()), newLegacyDeferContext(), response)
-		assert.Equal(t, sortedCompact(t,
+		a, b := healthy()
+		got := runSiblings(t, "items", true, p08Initial, "a", a, b)
+		assert.Equal(t, compactFrames(t,
 			`{"data":{"rating":1},"path":["items",0],"label":"a"}`,
 			`{"data":{"rating":2},"path":["items",1],"label":"a"}`,
 			`{"data":{"rating":3},"path":["items",2],"label":"a"}`,
 			`{"data":{"score":10},"path":["items",0],"label":"b"}`,
-			`{"data":null,"path":["items",1],"label":"b","errors":[
-				{"message":"Cannot return null for non-nullable field 'Query.items.score'.","path":["items",1,"score"]}
-			]}`,
+			p08Failed,
 			`{"data":{"score":30},"path":["items",2],"label":"b"}`,
 		), legacyItems(t, got))
 	})
 
-	// Explore: the healthy sibling "a" was lost in 18 of 20 legacy runs, and 20 of 20 v0.2 runs.
-	t.Run("P09 siblings on one object: a failed fragment never drops the healthy sibling (50 runs)", func(t *testing.T) {
+	// As in graphql-js and Apollo Router.
+	t.Run("P08 siblings, b then a: a keeps its data for the item that got data:null from b", func(t *testing.T) {
 		t.Parallel()
-		want := sortedCompact(t,
-			`{"data":{"rating":2},"path":["item"],"label":"a"}`,
-			`{"data":null,"path":["item"],"label":"b","errors":[
-				{"message":"Cannot return null for non-nullable field 'Query.item.score'.","path":["item","score"]}
-			]}`,
-		)
+		a, b := healthy()
+		got := runSiblings(t, "items", true, p08Initial, "b", a, b)
+		assert.Equal(t, compactFrames(t,
+			`{"data":{"score":10},"path":["items",0],"label":"b"}`,
+			p08Failed,
+			`{"data":{"score":30},"path":["items",2],"label":"b"}`,
+			`{"data":{"rating":1},"path":["items",0],"label":"a"}`,
+			`{"data":{"rating":2},"path":["items",1],"label":"a"}`,
+			`{"data":{"rating":3},"path":["items",2],"label":"a"}`,
+		), legacyItems(t, got))
+	})
+
+	p09Initial := `{"item":{"id":"2","rating":2}}`
+	p09Healthy := `{"data":{"rating":2},"path":["item"],"label":"a"}`
+	p09Failed := `{"data":null,"path":["item"],"label":"b","errors":[
+		{"message":"Cannot return null for non-nullable field 'Query.item.score'.","path":["item","score"]}
+	]}`
+
+	t.Run("P09 siblings on one object, a then b: a failed fragment does not drop the healthy sibling", func(t *testing.T) {
+		t.Parallel()
+		a, b := healthy()
+		got := runSiblings(t, "item", false, p09Initial, "a", a, b)
+		assert.Equal(t, compactFrames(t, p09Healthy, p09Failed), legacyItems(t, got))
+	})
+
+	// Correct: matches graphql-js 17.0.0-alpha.2, the reference implementation of this format.
+	// A fragment that fails as a whole does not drop the data of other fragments.
+	// Apollo Router drops it here, but not in a list (P08) or at the root.
+	t.Run("P09 siblings on one object, b then a: a keeps its data after b got data:null", func(t *testing.T) {
+		t.Parallel()
+		a, b := healthy()
+		got := runSiblings(t, "item", false, p09Initial, "b", a, b)
+		assert.Equal(t, compactFrames(t, p09Failed, p09Healthy), legacyItems(t, got))
+	})
+
+	// The siblings run in parallel, so each run must give one of the two answers above.
+	t.Run("P09 siblings on one object, in parallel: every run gives one of the two orders (50 runs)", func(t *testing.T) {
+		t.Parallel()
+		aFirst, bFirst := compactFrames(t, p09Healthy, p09Failed), compactFrames(t, p09Failed, p09Healthy)
 		wrong := 0
 		for range 50 {
-			w := &testDeferWriter{}
-			_, err := newResolver(t.Context()).ResolveGraphQLDeferResponse(newLegacyDeferContext(),
-				siblingsResponse("item", false, `{"item":{"id":"2","rating":2}}`), w)
-			require.NoError(t, err)
-			if got := legacyItems(t, w.payloads); !slices.Equal(want, got) {
+			a, b := healthy()
+			payloads := runSiblings(t, "item", false, p09Initial, "", a, b)
+			if got := legacyItems(t, payloads); !slices.Equal(aFirst, got) && !slices.Equal(bFirst, got) {
 				if wrong == 0 {
-					t.Logf("first wrong answer: %v", w.payloads)
+					t.Logf("first wrong answer: %v", payloads)
 				}
 				wrong++
 			}
@@ -353,8 +436,62 @@ func TestReview974Gaps(t *testing.T) {
 		assert.Zero(t, wrong, "wrong answers out of 50")
 	})
 
-	// Explore: { item { id ... @defer { score } } } with score null sends no item and no error.
-	// The references send data:null at ["item"] with the error.
+	// nestedResponse builds { items { id ... @defer(label: "outer") { score ... @defer(label: "inner") { rating } } } }
+	// with non-null score and nullable rating.
+	nestedResponse := func(initialJSON string) *GraphQLDeferResponse {
+		return &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{
+				1: {ID: 1, Label: "outer", Path: []string{"items"}},
+				2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"items"}},
+			},
+			DeferTree: DeferSequence(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
+			Response: &GraphQLResponse{
+				Info:    deferQueryInfo(),
+				Fetches: simpleFetch(initialJSON),
+				Data: &Object{Nullable: true, Fields: []*Field{{
+					Name: []byte("items"),
+					Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{
+						Nullable: true,
+						Fields: []*Field{
+							{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+							deferredField("score", 1, &Integer{Path: []string{"score"}}, nil),
+							deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+						},
+					}},
+				}}},
+			},
+		}
+	}
+
+	// Control for P12: healthy data.
+	t.Run("C4 control: nested defers with healthy data", func(t *testing.T) {
+		t.Parallel()
+		got := runLegacyProbe(t, newResolver(t.Context()), newLegacyDeferContext(),
+			nestedResponse(`{"items":[{"id":"1","score":10,"rating":1},{"id":"2","score":20,"rating":2}]}`))
+		assert.Equal(t, compactFrames(t,
+			`{"data":{"score":10},"path":["items",0],"label":"outer"}`,
+			`{"data":{"score":20},"path":["items",1],"label":"outer"}`,
+			`{"data":{"rating":1},"path":["items",0],"label":"inner"}`,
+			`{"data":{"rating":2},"path":["items",1],"label":"inner"}`,
+		), legacyItems(t, got))
+	})
+
+	// As in graphql-js and Apollo Router.
+	t.Run("P12 nested: an item that got data:null from the outer fragment keeps its inner data", func(t *testing.T) {
+		t.Parallel()
+		got := runLegacyProbe(t, newResolver(t.Context()), newLegacyDeferContext(),
+			nestedResponse(`{"items":[{"id":"1","rating":1},{"id":"2","score":20,"rating":2}]}`))
+		assert.Equal(t, compactFrames(t,
+			`{"data":null,"path":["items",0],"label":"outer","errors":[
+				{"message":"Cannot return null for non-nullable field 'Query.items.score'.","path":["items",0,"score"]}
+			]}`,
+			`{"data":{"score":20},"path":["items",1],"label":"outer"}`,
+			`{"data":{"rating":1},"path":["items",0],"label":"inner"}`,
+			`{"data":{"rating":2},"path":["items",1],"label":"inner"}`,
+		), legacyItems(t, got))
+	})
+
+	// As in graphql-js and Apollo Router.
 	t.Run("P10 single object: a failed fragment keeps its error", func(t *testing.T) {
 		t.Parallel()
 		response := &GraphQLDeferResponse{
@@ -373,7 +510,7 @@ func TestReview974Gaps(t *testing.T) {
 			},
 		}
 		got := runLegacyProbe(t, newResolver(t.Context()), newLegacyDeferContext(), response)
-		assert.Equal(t, sortedCompact(t,
+		assert.Equal(t, compactFrames(t,
 			`{"data":null,"path":["item"],"errors":[
 				{"message":"Cannot return null for non-nullable field 'Query.item.score'.","path":["item","score"]}
 			]}`,

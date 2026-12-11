@@ -175,6 +175,19 @@ type Resolvable struct {
 	// on Init, so it never leaks across defer batches.
 	deferItemDataNull bool
 
+	// legacyDeferErrors holds the errors of the current defer frame in the deferSpec=20220824 format,
+	// grouped by incremental item. It is set by placeLegacyDeferErrors.
+	legacyDeferErrors legacyDeferErrorPlacement
+
+	// legacyDeferFailedAnchors holds the anchor objects of the current defer whose fragment failed
+	// in the deferSpec=20220824 format.
+	// Each one is written as data:null at its own path.
+	// The null does not go past the anchor, so other items and other defers keep their data.
+	legacyDeferFailedAnchors map[*astjson.Value]struct{}
+
+	// deferAnchorValue is the anchor object whose deferred fields the legacy pre-walk walks.
+	deferAnchorValue *astjson.Value
+
 	// cursor is an opaque resume cursor for the subscription event currently being
 	// rendered, emitted into extensions.streamsCursor when non-empty. Set per update by
 	// executeSubscriptionUpdate; empty for non-subscription resolves.
@@ -271,6 +284,9 @@ func (r *Resolvable) Reset() {
 	r.enableDeferRender = false
 	r.deferIncrementalItemWritten = false
 	r.deferItemDataNull = false
+	r.legacyDeferErrors.reset()
+	clear(r.legacyDeferFailedAnchors)
+	r.deferAnchorValue = nil
 }
 
 // initCostControl prepares typeNameStats collection for this walk when cost control is active.
@@ -483,6 +499,8 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 	r.enableDeferRender = false
 	r.deferIncrementalItemWritten = false
 	r.deferItemDataNull = false
+	clear(r.legacyDeferFailedAnchors)
+	r.deferAnchorValue = nil
 
 	_ = r.walkObject(rootData, r.data)
 	if r.authorizationError != nil {
@@ -492,6 +510,9 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 		r.addError(r.authorizationError.Error(), nil)
 		r.authorizationError = nil
 		r.deferItemDataNull = true
+	}
+	if isLegacyDefer {
+		r.placeLegacyDeferErrors(anchorPaths)
 	}
 
 	shouldSkipIncremental := r.deferItemDataNull
@@ -519,6 +540,9 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 			r.addError(r.printErr.Error(), nil)
 			r.printErr = nil
 			shouldSkipIncremental = true
+			if isLegacyDefer {
+				r.placeLegacyDeferErrors(anchorPaths)
+			}
 		} else {
 			incrementalItems = scratch.Bytes()
 		}
@@ -629,7 +653,9 @@ func (r *Resolvable) ResolveDeferError(rootData *Object, out io.Writer, message 
 	isLast := *outstanding == 0
 
 	if r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy {
-		r.printLegacyDeferFrame(nil, r.collectDeferAnchorPaths(rootData), !isLast)
+		anchorPaths := r.collectDeferAnchorPaths(rootData)
+		r.placeLegacyDeferErrors(anchorPaths)
+		r.printLegacyDeferFrame(nil, anchorPaths, !isLast)
 		return r.printErr
 	}
 
@@ -662,8 +688,7 @@ func (r *Resolvable) printLegacyDeferFrame(items []byte, failedAnchorPaths [][]f
 			if i > 0 {
 				r.printBytes(comma)
 			}
-			// The errors go on the first item only, so that the client does not get them once per list item.
-			r.printFailedDeferItem(path, i == 0 && r.hasErrors())
+			r.printFailedDeferItem(path, i)
 		}
 		r.printBytes(rBrack)
 		r.printBytes(comma)
@@ -672,8 +697,8 @@ func (r *Resolvable) printLegacyDeferFrame(items []byte, failedAnchorPaths [][]f
 	r.printBytes(rBrace)
 }
 
-// printFailedDeferItem writes `{"data":null,"path":[...],"label":"<l>","errors":[...]}` for the current defer.
-func (r *Resolvable) printFailedDeferItem(path []fastjsonext.PathElement, withErrors bool) {
+// printFailedDeferItem writes `{"data":null,"path":[...],"label":"<l>","errors":[...]}` for item i of the current defer.
+func (r *Resolvable) printFailedDeferItem(path []fastjsonext.PathElement, i int) {
 	r.printBytes(lBrace)
 	r.printBytes(quote)
 	r.printBytes(literalData)
@@ -682,15 +707,149 @@ func (r *Resolvable) printFailedDeferItem(path []fastjsonext.PathElement, withEr
 	r.printBytes(null)
 	r.printBytes(comma)
 	r.printDeferPathAndLabel(path)
-	if withErrors {
-		r.printBytes(comma)
-		r.printBytes(quote)
-		r.printBytes(literalErrors)
-		r.printBytes(quote)
-		r.printBytes(colon)
-		r.printNode(r.errors)
-	}
+	r.printLegacyDeferItemErrors(i)
 	r.printBytes(rBrace)
+}
+
+// legacyDeferErrorPlacement groups the errors of one defer frame by incremental item.
+type legacyDeferErrorPlacement struct {
+	// itemByPath maps the key of an item path to the item index.
+	itemByPath map[string]int
+	// errors holds the errors of each item, in the order of Resolvable.errors.
+	errors [][]*astjson.Value
+	keyBuf []byte
+}
+
+func (p *legacyDeferErrorPlacement) reset() {
+	clear(p.itemByPath)
+	clear(p.errors)
+	p.errors = p.errors[:0]
+}
+
+// legacyDeferPathKeyName and legacyDeferPathKeyIndex append one path element to a path key.
+// A name can not hold the 0 byte, so a key of names and indices is unique.
+func legacyDeferPathKeyName(key []byte, name []byte) []byte {
+	return append(append(key, 0, 'n'), name...)
+}
+
+func legacyDeferPathKeyIndex(key []byte, idx int) []byte {
+	return strconv.AppendInt(append(key, 0, 'i'), int64(idx), 10)
+}
+
+// appendLegacyDeferPathKey appends the key of path to key.
+func appendLegacyDeferPathKey(key []byte, path []fastjsonext.PathElement) []byte {
+	for _, el := range path {
+		if el.Name != "" {
+			key = legacyDeferPathKeyName(key, unsafebytes.StringToBytes(el.Name))
+		} else {
+			key = legacyDeferPathKeyIndex(key, el.Idx)
+		}
+	}
+	return key
+}
+
+// legacyDeferPathKey sets p.keyBuf to the key of path.
+func (p *legacyDeferErrorPlacement) legacyDeferPathKey(path []fastjsonext.PathElement) {
+	p.keyBuf = appendLegacyDeferPathKey(p.keyBuf[:0], path)
+}
+
+// placeLegacyDeferErrors gives each error of r.errors to one item of the current defer.
+// itemPaths are the item paths in the order the frame writes the items.
+// An error goes to the item with the longest path that is a prefix of the error path.
+// An error without a path, or with a path under no item, goes to the first item.
+func (r *Resolvable) placeLegacyDeferErrors(itemPaths [][]fastjsonext.PathElement) {
+	p := &r.legacyDeferErrors
+	p.reset()
+	if len(itemPaths) == 0 {
+		return
+	}
+	if p.itemByPath == nil {
+		p.itemByPath = make(map[string]int, len(itemPaths))
+	}
+	for i, path := range itemPaths {
+		p.legacyDeferPathKey(path)
+		if _, ok := p.itemByPath[string(p.keyBuf)]; !ok {
+			p.itemByPath[string(p.keyBuf)] = i
+		}
+	}
+	p.errors = slices.Grow(p.errors, len(itemPaths))[:len(itemPaths)]
+	if r.errors == nil {
+		return
+	}
+	for _, e := range r.errors.GetArray() {
+		i := r.legacyDeferErrorItem(e)
+		p.errors[i] = append(p.errors[i], e)
+	}
+}
+
+// legacyDeferErrorItem returns the index of the item that error e belongs to.
+func (r *Resolvable) legacyDeferErrorItem(e *astjson.Value) int {
+	p := &r.legacyDeferErrors
+	item := 0
+	path := e.Get("path")
+	if path == nil || path.Type() != astjson.TypeArray {
+		return item
+	}
+	p.keyBuf = p.keyBuf[:0]
+	if i, ok := p.itemByPath[""]; ok {
+		item = i
+	}
+	for _, el := range path.GetArray() {
+		switch el.Type() {
+		case astjson.TypeString:
+			p.keyBuf = legacyDeferPathKeyName(p.keyBuf, el.GetStringBytes())
+		case astjson.TypeNumber:
+			p.keyBuf = legacyDeferPathKeyIndex(p.keyBuf, el.GetInt())
+		default:
+			return item
+		}
+		if i, ok := p.itemByPath[string(p.keyBuf)]; ok {
+			item = i
+		}
+	}
+	return item
+}
+
+// printLegacyDeferItemErrors writes `,"errors":[...]` with the errors of item i, if it has any.
+func (r *Resolvable) printLegacyDeferItemErrors(i int) {
+	p := &r.legacyDeferErrors
+	if i < 0 || i >= len(p.errors) || len(p.errors[i]) == 0 {
+		return
+	}
+	r.printBytes(comma)
+	r.printBytes(quote)
+	r.printBytes(literalErrors)
+	r.printBytes(quote)
+	r.printBytes(colon)
+	r.printBytes(lBrack)
+	for j, e := range p.errors[i] {
+		if j > 0 {
+			r.printBytes(comma)
+		}
+		r.printNode(e)
+	}
+	r.printBytes(rBrack)
+}
+
+func (r *Resolvable) isLegacyDefer() bool {
+	return r.ctx != nil && r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy
+}
+
+func (r *Resolvable) markLegacyDeferAnchorFailed(anchor *astjson.Value) {
+	if r.legacyDeferFailedAnchors == nil {
+		r.legacyDeferFailedAnchors = make(map[*astjson.Value]struct{})
+	}
+	r.legacyDeferFailedAnchors[anchor] = struct{}{}
+}
+
+// legacyDeferItemIndex returns the index of the item at path, or -1.
+func (r *Resolvable) legacyDeferItemIndex(path []fastjsonext.PathElement) int {
+	p := &r.legacyDeferErrors
+	p.legacyDeferPathKey(path)
+	if i, ok := p.itemByPath[string(p.keyBuf)]; ok {
+		return i
+	}
+	return -1
 }
 
 // printDeferPathAndLabel writes `"path":[...]` and, when the current defer has a label, `,"label":"<l>"`.
@@ -906,16 +1065,17 @@ func (r *Resolvable) printDeferEnvelopeOpen() {
 func (r *Resolvable) printDeferItemLocationAndErrors() {
 	if r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy {
 		r.printDeferPathAndLabel(r.path)
-	} else {
-		r.printBytes(quote)
-		r.printBytes(literalId)
-		r.printBytes(quote)
-		r.printBytes(colon)
-		r.printBytes(quote)
-		r.printBytes([]byte(strconv.Itoa(r.currentDefer.ID)))
-		r.printBytes(quote)
-		r.printDeferSubPathIfAny()
+		r.printLegacyDeferItemErrors(r.legacyDeferItemIndex(r.path))
+		return
 	}
+	r.printBytes(quote)
+	r.printBytes(literalId)
+	r.printBytes(quote)
+	r.printBytes(colon)
+	r.printBytes(quote)
+	r.printBytes([]byte(strconv.Itoa(r.currentDefer.ID)))
+	r.printBytes(quote)
+	r.printDeferSubPathIfAny()
 	if r.hasErrors() {
 		r.printBytes(comma)
 		r.printBytes(quote)
@@ -1591,6 +1751,18 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 	if len(renderFields) > 0 {
 		startedRender := false
 
+		if !r.enableDeferRender && r.currentDefer != nil && r.enableRender && r.isLegacyDefer() {
+			if _, failed := r.legacyDeferFailedAnchors[value]; failed {
+				// A failed item is written as data:null, and only its errors.
+				if r.deferIncrementalItemWritten {
+					r.printBytes(comma)
+				}
+				r.printFailedDeferItem(r.path, r.legacyDeferItemIndex(r.path))
+				r.deferIncrementalItemWritten = true
+				return false
+			}
+		}
+
 		if !r.enableDeferRender {
 			r.enableDeferRender = true
 			startedRender = true
@@ -1601,6 +1773,9 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 
 			if r.currentDefer != nil {
 				r.printDeferEnvelopeOpen()
+				if !r.enableRender && r.isLegacyDefer() {
+					r.deferAnchorValue = value
+				}
 			}
 		}
 
@@ -1608,15 +1783,27 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 		hasErrors := r.walkFields(obj, value, parent, walkFieldsFilter{renderFields: renderFields, passThrough: false, enabled: true})
 
 		if startedRender {
+			anchorFailed := false
 			if r.currentDefer != nil {
 				if !r.enableRender && hasErrors {
-					// Pre-walk: null propagated through a non-nullable chain; signal render pass.
-					r.deferItemDataNull = true
+					// Pre-walk: null propagated through a non-nullable chain up to the anchor.
+					if r.isLegacyDefer() {
+						// Only this item fails.
+						r.markLegacyDeferAnchorFailed(value)
+						anchorFailed = true
+					} else {
+						// The whole fragment fails; signal the render pass.
+						r.deferItemDataNull = true
+					}
 				}
 				r.printDeferEnvelopeClose()
 				r.deferIncrementalItemWritten = true
 			}
 			r.enableDeferRender = false
+			r.deferAnchorValue = nil
+			if anchorFailed {
+				return false
+			}
 		}
 
 		if hasErrors {
@@ -1774,6 +1961,10 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 
 					continue
 				} else if obj.Nullable && len(obj.Path) > 0 {
+					if value == r.deferAnchorValue {
+						// A legacy defer anchor stays in the data; walkObject fails this item only.
+						return true
+					}
 					// if the field value is not nullable, but the object is nullable
 					// we can just set the whole object to null
 					astjson.SetNull(r.astjsonArena, parent, obj.Path...)
@@ -1809,11 +2000,9 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 				// Non-nullable parent: propagate error; caller closes the envelope.
 				return err
 			}
-			if obj.Nullable {
-				if len(obj.Path) > 0 {
-					astjson.SetNull(r.astjsonArena, parent, obj.Path...)
-					return false
-				}
+			if obj.Nullable && len(obj.Path) > 0 && value != r.deferAnchorValue {
+				astjson.SetNull(r.astjsonArena, parent, obj.Path...)
+				return false
 			}
 			return err
 		}

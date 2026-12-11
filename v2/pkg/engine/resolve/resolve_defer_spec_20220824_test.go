@@ -254,12 +254,17 @@ func TestLegacyDefer(t *testing.T) {
 			`{
 				"incremental": [
 					{
-						"data": null,
+						"data": {"name": null},
 						"path": ["items", 0],
 						"label": "d",
-						"errors": [{"message": "rate limiter hard error on ds"}]
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 0]}]
 					},
-					{"data": null, "path": ["items", 2], "label": "d"}
+					{
+						"data": {"name": null},
+						"path": ["items", 2],
+						"label": "d",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 2]}]
+					}
 				],
 				"hasNext": false
 			}`,
