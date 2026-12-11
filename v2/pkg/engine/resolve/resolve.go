@@ -596,7 +596,12 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 		}
 
 		loader.Init(ctx, response.Response.Info)
-		if info := response.Response.Info; info != nil && info.HasContextFetches {
+		trees := []*FetchTreeNode{response.Response.Fetches}
+		for _, group := range response.Defers {
+			trees = append(trees, group.Fetches)
+		}
+		loader.initContextMarks(trees...)
+		if loader.contextFetches {
 			// Deferred groups share this map, so it must exist before the first group starts.
 			loader.failedContextTargets = make(map[int]taintedObjects)
 		}
@@ -663,6 +668,8 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 				dc := &deferContext{
 					response:             response,
 					failedContextTargets: loader.failedContextTargets,
+					contextFetches:       loader.contextFetches,
+					contextMarks:         loader.contextMarks,
 					info:                 response.Response.Info,
 					db:                   db,
 					resolvable:           resolvable,
@@ -684,6 +691,8 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 // parallel branch) and is passed as its own arg.
 type deferContext struct {
 	failedContextTargets map[int]taintedObjects
+	contextFetches       bool
+	contextMarks         *ContextWriteMarks
 	response             *GraphQLDeferResponse
 	info                 *GraphQLResponseInfo
 	db                   *DataBuffer
@@ -715,6 +724,8 @@ func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *Def
 	groupLoader := NewLoader(r.options, r.allowedErrorExtensionFields, r.allowedErrorFields, r.subgraphRequestSingleFlight, dc.arena, dc.db, nil)
 	groupLoader.Init(ctx, dc.info) // fresh taintedObjs; errors=nil
 	groupLoader.failedContextTargets = dc.failedContextTargets
+	groupLoader.contextMarks = dc.contextMarks
+	groupLoader.contextFetches = dc.contextFetches
 
 	if fetchErr := groupLoader.ResolveFetchNode(group.Fetches); fetchErr != nil {
 		// A hard fetch-phase error (e.g. pre-fetch authorizer/rate-limiter error) is

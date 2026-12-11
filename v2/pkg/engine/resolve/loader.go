@@ -356,6 +356,10 @@ type Loader struct {
 	// Response objects left unresolved by a context group, keyed by fetch ID.
 	// Deferred loaders share this map under their DataBuffer lock.
 	failedContextTargets map[int]taintedObjects
+	// contextFetches reports whether the request has contextual fetches.
+	contextFetches bool
+	// contextMarks are derived for a plan without postprocess marks. Deferred loaders share them read-only.
+	contextMarks *ContextWriteMarks
 
 	// jsonArena is the arena for JSON allocation, supplied by the Resolver.
 	// Not thread safe — only use from the main goroutine.
@@ -379,11 +383,13 @@ func (l *Loader) Free() {
 	l.taintedObjs = nil
 	l.erroredFetchIDs = nil
 	l.failedContextTargets = nil
+	l.contextMarks = nil
 	l.subgraphErrors = nil
 }
 
 func (l *Loader) LoadGraphQLResponseData(ctx *Context, response *GraphQLResponse) (err error) {
 	l.Init(ctx, response.Info)
+	l.initContextMarks(response.Fetches)
 	defer l.appendSubgraphErrorsToContext()
 	// Start with fresh request-owned traces. Fetches append to them under the DataBuffer lock.
 	ctx.fetchTraces = nil
@@ -401,6 +407,8 @@ func (l *Loader) Init(ctx *Context, responseInfo *GraphQLResponseInfo) {
 	l.taintedObjs = make(taintedObjects)
 	l.erroredFetchIDs = nil
 	l.failedContextTargets = nil
+	l.contextFetches = responseInfo != nil && responseInfo.HasContextFetches
+	l.contextMarks = nil
 }
 
 func (l *Loader) ensureErrorsInitialized() {
@@ -942,7 +950,7 @@ func (l *Loader) setSkipErrors(res *result, items []*astjson.Value) {
 }
 
 func (l *Loader) mergeResult(fetchItem *FetchItem, res *result, items []*astjson.Value, fetchID int) error {
-	contextFetches := l.info != nil && l.info.HasContextFetches
+	contextFetches := l.contextFetches
 	// A failed request or unusable response supplies no context values. Keep its
 	// targets scoped to this producer's dependents, including subsequent patches.
 	unavailable := func(rendered error) error {
@@ -1944,7 +1952,7 @@ func (l *Loader) validatePreFetch(input []byte, info *FetchInfo, res *result) (a
 }
 
 func (l *Loader) prepareSingleFetch(fetchItem *FetchItem, fetch *SingleFetch, items []*astjson.Value, res *result, prepared *preparedFetch) error {
-	res.init(fetch.PostProcessing, fetch.Info)
+	res.init(l.contextPostProcessing(fetch.FetchID, fetch.PostProcessing), fetch.Info)
 	buf := bytes.NewBuffer(nil)
 
 	inputData := l.itemsData(items)
@@ -1994,7 +2002,7 @@ func (l *Loader) prepareSingleFetch(fetchItem *FetchItem, fetch *SingleFetch, it
 }
 
 func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, items []*astjson.Value, res *result, prepared *preparedFetch) error {
-	res.init(fetch.PostProcessing, fetch.Info)
+	res.init(l.contextPostProcessing(fetch.FetchID, fetch.PostProcessing), fetch.Info)
 	input := l.itemsData(items)
 	if l.ctx.TracingOptions.Enable {
 		prepared.trace = l.ctx.startFetchTrace(fetchItem)
@@ -2146,7 +2154,7 @@ var (
 )
 
 func (l *Loader) prepareBatchEntityFetch(fetchItem *FetchItem, fetch *BatchEntityFetch, items []*astjson.Value, res *result, prepared *preparedFetch) error {
-	res.init(fetch.PostProcessing, fetch.Info)
+	res.init(l.contextPostProcessing(fetch.FetchID, fetch.PostProcessing), fetch.Info)
 
 	if l.ctx.TracingOptions.Enable {
 		prepared.trace = l.ctx.startFetchTrace(fetchItem)
