@@ -3,6 +3,7 @@ package httpclient
 import (
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/sjson"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/quotes"
@@ -330,6 +332,42 @@ func TestAssembleGraphQLRequestInput(t *testing.T) {
 		input := AssembleGraphQLRequestInput(variables, query, []byte("null"), "https://example.com/graphql", "POST")
 		assert.Equal(t, `{"method":"POST","url":"https://example.com/graphql","body":{"query":"query{me{id}}","variables":{"representations":[$$0$$]}}}`, string(input))
 	})
+}
+
+func TestAssembleGraphQLRequestInputEscapesOperationText(t *testing.T) {
+	t.Parallel()
+
+	query := []byte(`{a @b(c: "{{ name }} $$0$$")}`)
+	variables := []byte(`{"d":$$0$$}`)
+
+	input := AssembleGraphQLRequestInput(variables, query, []byte(`{"Authorization":["{{ .request.headers.Authorization }}"]}`), "https://example.com/graphql", "POST")
+	assert.Equal(t,
+		`{"method":"POST","url":"https://example.com/graphql","header":{"Authorization":["{{ .request.headers.Authorization }}"]},"body":{"query":"{a @b(c: \"{\u007b name }} $\u00240$\u0024\")}","variables":{"d":$$0$$}}}`,
+		string(input),
+	)
+}
+
+func TestInputQueryRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	const query = `"Preview {{ name }} $$0$$"
+query Preview { title }`
+	for name, input := range map[string][]byte{
+		"fetch":        AssembleGraphQLRequestInput(nil, []byte(query), nil, "", ""),
+		"subscription": SetInputQuery(nil, []byte(query)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.NotContains(t, string(input), "{{")
+			assert.NotContains(t, string(input), "$$")
+			var envelope struct {
+				Body struct{ Query string }
+			}
+			require.NoError(t, json.Unmarshal(input, &envelope))
+			assert.Equal(t, query, envelope.Body.Query)
+		})
+	}
 }
 
 func TestAssembleGraphQLRequestInputSplitVariables(t *testing.T) {

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/tidwall/sjson"
+
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 )
 
@@ -13,8 +16,11 @@ import (
 //	{"method":M,"url":U,"header":H,"body":{"query":Q,"variables":V}}
 //
 // Empty components are omitted (a "null" header counts as empty); when every
-// component is empty the result is nil. Each component passes through
-// wrapQuotesIfString exactly like the sjson-based Set* helpers it replaces.
+// component is empty the result is nil.
+//
+// The query is text of the operation, so its template delimiters are escaped,
+// see escape.TemplateDelimiters. The variables hold the placeholders of the
+// planner and are written as they are.
 //
 // The order is constructed directly rather than via sjson because sjson's
 // placement of NEW keys is version-dependent (v1.0.4 prepends, v1.2.5
@@ -55,7 +61,7 @@ func AssembleGraphQLRequestInput(variables, query, header []byte, url, method st
 		buf.WriteByte('{')
 		if len(query) != 0 {
 			buf.WriteString(`"query":`)
-			buf.Write(wrapQuotesIfString(query))
+			buf.Write(queryString(query))
 		}
 		if len(variables) != 0 {
 			if len(query) != 0 {
@@ -101,4 +107,20 @@ func AssembleGraphQLRequestInputSplitVariables(query, header []byte, url, method
 	// closing braces form the suffix.
 	boundary := len(assembled) - len("}}}")
 	return string(assembled[:boundary]), string(assembled[boundary:]), nil
+}
+
+// queryString returns query as a JSON string in which text that looks like a
+// template is escaped. The delimiters are escaped after the string is encoded,
+// so that their escape sequences are not encoded again.
+func queryString(query []byte) []byte {
+	return escape.TemplateDelimiters(quoteJSONString(query))
+}
+
+// SetInputQuery sets the query of the body, see AssembleGraphQLRequestInput.
+func SetInputQuery(input, query []byte) []byte {
+	if len(query) == 0 {
+		return input
+	}
+	out, _ := sjson.SetRawBytes(input, BODY+".query", queryString(query))
+	return out
 }
