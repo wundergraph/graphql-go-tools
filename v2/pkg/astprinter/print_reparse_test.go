@@ -101,12 +101,22 @@ func FuzzPrintedDocumentParsesAsTheSameDocument(f *testing.F) {
 
 func TestAddedStringArgumentRoundTrip(t *testing.T) {
 	t.Parallel()
-	for _, value := range []string{
-		"plain", `a "quoted" word`, `a \ backslash`, `trailing \`,
-		"two\nlines\r\n", "controls\b\f\x00\x1f", `literal \n`,
-	} {
+
+	cases := []struct {
+		value string
+	}{
+		{"plain"},
+		{`a "quoted" word`},
+		{`a \ backslash`},
+		{`trailing \`},
+		{"two\nlines\r\n"},
+		{"controls\b\f\x00\x1f"},
+		{`literal \n`},
+	}
+
+	for _, tc := range cases {
 		doc := unsafeparser.ParseGraphqlDocumentString(`{ a }`)
-		doc.AddArgumentToField(0, doc.AddStringArgument("b", value))
+		doc.AddArgumentToField(0, doc.AddStringArgument("b", tc.value))
 		printed, err := PrintString(&doc)
 		require.NoError(t, err)
 		_, err = parser.ParseQuery(&gqlast.Source{Input: printed})
@@ -118,13 +128,17 @@ func TestAddedStringArgumentRoundTrip(t *testing.T) {
 		require.Len(t, args, 1, printed)
 		arg := reparsed.ArgumentValue(args[0])
 		require.Equal(t, ast.ValueKindString, arg.Kind, printed)
-		assert.Equal(t, value, reparsed.StringValueAsString(arg.Ref), printed)
+		assert.Equal(t, tc.value, reparsed.StringValueAsString(arg.Ref), printed)
 	}
 }
 
 func TestStringValueAsString(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ literal, want string }{
+
+	cases := []struct {
+		literal string
+		want    string
+	}{
 		{`"a \"b\" \\ \/ \t\n"`, "a \"b\" \\ / \t\n"},
 		{`"a\\nb"`, `a\nb`},
 		{`"\u0041\uD83D\uDE00\u{1F600}"`, "A😀😀"},
@@ -133,7 +147,9 @@ func TestStringValueAsString(t *testing.T) {
 		{`"\uDF00\u{110000}\u12"`, `\uDF00\u{110000}\u12`},
 		{`"""a\nb"""`, `a\nb`},
 		{"\"\"\"\n    a\n      b\n    \"\"\"", "a\n  b"},
-	} {
+	}
+
+	for _, tc := range cases {
 		doc := unsafeparser.ParseGraphqlDocumentString(`{ a(b: ` + tc.literal + `) }`)
 		assert.Equal(t, tc.want, doc.StringValueAsString(0), "%s", tc.literal)
 	}
