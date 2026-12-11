@@ -125,6 +125,9 @@ type Resolvable struct {
 	// initial response frame).
 	currentDefer *DeferDescriptor
 
+	// deferErrorPrinted marks the errors of the current defer that an incremental entry printed.
+	deferErrorPrinted []bool
+
 	// deferDescriptors holds every defer descriptor for the operation, keyed by defer id.
 	deferDescriptors map[int]DeferDescriptor
 
@@ -500,6 +503,7 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 		r.enableRender = true
 		r.deferIncrementalItemWritten = false
 		r.enableDeferRender = false
+		r.deferErrorPrinted = r.deferErrorPrinted[:0]
 
 		_ = r.walkObject(rootData, r.data)
 
@@ -538,10 +542,14 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 		r.printBytes(comma)
 	}
 
-	// Always emit completed for this defer id. Errors are attached only when the
-	// fragment had no deliverable incremental data (they ride in incremental[]
-	// otherwise).
-	r.renderCompleted(shouldSkipIncremental && r.hasErrors())
+	// Always emit completed for this defer id. Errors ride in incremental[] when
+	// the fragment had deliverable data, so completed carries only the errors
+	// that match no incremental entry.
+	if shouldSkipIncremental {
+		r.renderCompleted(r.errors)
+	} else {
+		r.renderCompleted(r.deferErrorsWithoutEntry())
+	}
 
 	// Announce the surviving direct children (lazy nested pending). No-op when
 	// there are none.
@@ -557,10 +565,8 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 }
 
 // renderCompleted writes `"completed":[{"id":"<n>"[,"errors":[...]]}]` for the
-// current defer. When withErrors is true the accumulated r.errors are attached
-// to the completed entry (used when the fragment had no deliverable incremental
-// data, e.g. it null-bubbled or failed before/around its render).
-func (r *Resolvable) renderCompleted(withErrors bool) {
+// current defer. A non-empty errors array is attached to the completed entry.
+func (r *Resolvable) renderCompleted(errors *astjson.Value) {
 	r.printBytes(quote)
 	r.printBytes(literalCompleted)
 	r.printBytes(quote)
@@ -575,13 +581,13 @@ func (r *Resolvable) renderCompleted(withErrors bool) {
 	r.printBytes(quote)
 	r.printBytes([]byte(strconv.Itoa(r.currentDefer.ID)))
 	r.printBytes(quote)
-	if withErrors {
+	if errors != nil && len(errors.GetArray()) > 0 {
 		r.printBytes(comma)
 		r.printBytes(quote)
 		r.printBytes(literalErrors)
 		r.printBytes(quote)
 		r.printBytes(colon)
-		r.printNode(r.errors)
+		r.printNode(errors)
 	}
 	r.printBytes(rBrace)
 	r.printBytes(rBrack)
@@ -607,7 +613,7 @@ func (r *Resolvable) ResolveDeferError(out io.Writer, message string, outstandin
 
 	// {"completed":[{"id":"<n>","errors":[...]}],"hasNext":<bool>}
 	r.printBytes(lBrace)
-	r.renderCompleted(true)
+	r.renderCompleted(r.errors)
 	r.printHasNext(!isLast)
 	r.printBytes(rBrace)
 
@@ -767,14 +773,82 @@ func (r *Resolvable) printDeferIdAndErrors() {
 	r.printBytes([]byte(strconv.Itoa(r.currentDefer.ID)))
 	r.printBytes(quote)
 	r.printDeferSubPathIfAny()
-	if r.hasErrors() {
+	if errors := r.deferEntryErrors(); errors != nil {
 		r.printBytes(comma)
 		r.printBytes(quote)
 		r.printBytes(literalErrors)
 		r.printBytes(quote)
 		r.printBytes(colon)
-		r.printNode(r.errors)
+		r.printNode(errors)
 	}
+}
+
+// deferEntryErrors returns the errors of the current defer at or below the
+// destination of the current incremental entry, or nil.
+func (r *Resolvable) deferEntryErrors() *astjson.Value {
+	if !r.hasErrors() {
+		return nil
+	}
+	values := r.errors.GetArray()
+	for len(r.deferErrorPrinted) < len(values) {
+		r.deferErrorPrinted = append(r.deferErrorPrinted, false)
+	}
+	var entry *astjson.Value
+	for i, value := range values {
+		if !errorPathReaches(value.GetArray("path"), r.path) {
+			continue
+		}
+		if entry == nil {
+			entry = astjson.ArrayValue(r.astjsonArena)
+		}
+		astjson.AppendToArray(r.astjsonArena, entry, value)
+		r.deferErrorPrinted[i] = true
+	}
+	return entry
+}
+
+// deferErrorsWithoutEntry returns the errors of the current defer that no
+// incremental entry printed, or nil.
+func (r *Resolvable) deferErrorsWithoutEntry() *astjson.Value {
+	if !r.hasErrors() {
+		return nil
+	}
+	var rest *astjson.Value
+	for i, value := range r.errors.GetArray() {
+		if i < len(r.deferErrorPrinted) && r.deferErrorPrinted[i] {
+			continue
+		}
+		if rest == nil {
+			rest = astjson.ArrayValue(r.astjsonArena)
+		}
+		astjson.AppendToArray(r.astjsonArena, rest, value)
+	}
+	return rest
+}
+
+// errorPathReaches reports whether an error with errorPath can belong to the
+// response position at path. An error path that ends above that position, or
+// that has no list index where path has one, applies to every position below it.
+func errorPathReaches(errorPath []*astjson.Value, path []fastjsonext.PathElement) bool {
+	for i, element := range path {
+		if i >= len(errorPath) {
+			return true
+		}
+		segment := errorPath[i]
+		if element.Name == "" {
+			if segment.Type() != astjson.TypeNumber {
+				return true
+			}
+			if segment.GetInt() != element.Idx {
+				return false
+			}
+			continue
+		}
+		if segment.Type() != astjson.TypeString || string(segment.GetStringBytes()) != element.Name {
+			return false
+		}
+	}
+	return true
 }
 
 // printDeferSubPathIfAny writes ,"subPath":[...] when the resolver's runtime
