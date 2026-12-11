@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 // RPCTransport abstracts the transport protocol for RPC calls.
@@ -37,9 +38,15 @@ func (t *grpcTransport) Invoke(ctx context.Context, method string, input, output
 	if t.cc == nil {
 		return errors.New("grpc transport: nil client connection")
 	}
-	// grpc.ClientConnInterface.Invoke accepts (ctx, method, args any, reply any, opts ...grpc.CallOption).
-	// protoref.Message satisfies the any constraint; variadic opts can be omitted.
-	// This wrapper intentionally does not forward grpc.CallOption, as RPCTransport
-	// is protocol-agnostic. The existing grpc_datasource code does not use any CallOption at the Invoke site.
-	return t.cc.Invoke(ctx, method, input, output, grpc.ForceCodecV2(&connectCodec{}))
+	m := callMetadataFrom(ctx)
+	if m == nil {
+		return t.cc.Invoke(ctx, method, input, output, grpc.ForceCodecV2(&connectCodec{}))
+	}
+	// Metadata carries the response's cache directives and tags.
+	var header, trailer metadata.MD
+	err := t.cc.Invoke(ctx, method, input, output, grpc.ForceCodecV2(&connectCodec{}), grpc.Header(&header), grpc.Trailer(&trailer))
+	if err == nil {
+		m.recordGRPC(header, trailer)
+	}
+	return err
 }

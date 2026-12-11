@@ -36,6 +36,8 @@ type fetchResult struct {
 	responsePath    ast.Path
 	entityIndexMap  entityIndexMap
 	skipped         bool
+	// metadata is the call's response metadata; nil when skipped.
+	metadata *callMetadata
 }
 
 // Verify DataSource implements the resolve.DataSource interface
@@ -55,6 +57,8 @@ type DataSource struct {
 
 	pool    *arena.Pool
 	program *program
+	// answersEntities is whether the program answers _entities.
+	answersEntities bool
 }
 
 type DataSourceConfig struct {
@@ -111,6 +115,7 @@ func NewDataSource(transport RPCTransport, config DataSourceConfig) (*DataSource
 		useProtoReflect:   config.UseProtoReflect,
 		pool:              arena.NewArenaPool(),
 		program:           program,
+		answersEntities:   program.answersEntities(),
 	}, nil
 }
 
@@ -123,16 +128,6 @@ func NewDataSource(transport RPCTransport, config DataSourceConfig) (*DataSource
 // The input is expected to contain the necessary information to make
 // a gRPC call, including service name, method name, and request data.
 func (d *DataSource) Load(ctx context.Context, headers http.Header, input []byte) (data []byte, err error) {
-	// If the datasource is disabled we will return an error message instead of executing the query.
-	if d.disabled {
-		return newJSONBuilder(nil, d.mapping).writeErrorBytes(fmt.Errorf("gRPC / connect datasource needs to be enabled to be used")), nil
-	}
-
-	// If the transport is nil we will return the following error message instead
-	if d.transport == nil {
-		return nil, fmt.Errorf("gRPC / connect configuration requires an rpc transport")
-	}
-
 	// convert headers to grpc metadata and attach to ctx
 	if len(headers) > 0 {
 		// assume that each header has exactly one value for default pairs size
@@ -146,15 +141,66 @@ func (d *DataSource) Load(ctx context.Context, headers http.Header, input []byte
 		ctx = metadata.AppendToOutgoingContext(ctx, pairs...)
 	}
 
+	// If the datasource is disabled we will return an error message instead of executing the query.
+	if d.disabled {
+		reportResponse(ctx, headers, nil, false)
+		return newJSONBuilder(nil, d.mapping).writeErrorBytes(fmt.Errorf("gRPC / connect datasource needs to be enabled to be used")), nil
+	}
+
+	// If the transport is nil we will return the following error message instead
+	if d.transport == nil {
+		reportResponse(ctx, headers, nil, false)
+		return nil, fmt.Errorf("gRPC / connect configuration requires an rpc transport")
+	}
+
+	var called []*callMetadata
+	var ok bool
 	switch d.transport.(type) {
 	case *grpcTransport:
-		return d.loadWithGRPC(ctx, input)
+		data, called, ok, err = d.loadWithGRPC(ctx, input)
 	default:
-		return d.loadWithConnect(ctx, input)
+		data, called, ok, err = d.loadWithConnect(ctx, input)
 	}
+	reportResponse(ctx, headers, called, ok && err == nil)
+	return data, err
 }
 
-func (d *DataSource) loadWithGRPC(ctx context.Context, input []byte) (data []byte, err error) {
+// reportResponse gives the loader each call's headers, the metadata sent, and
+// whether every call succeeded.
+func reportResponse(ctx context.Context, sent http.Header, called []*callMetadata, ok bool) {
+	rc := httpclient.GetResponseContext(ctx)
+	if rc == nil {
+		return
+	}
+	g := &httpclient.GRPCResponse{OK: ok, Sent: sentRequestHeaders(ctx, sent)}
+	if ok {
+		g.Calls = make([]http.Header, 0, len(called))
+		for _, m := range called {
+			g.Calls = append(g.Calls, m.header)
+		}
+	}
+	rc.GRPC = g
+}
+
+// sentRequestHeaders is what every call went out with: the outgoing metadata,
+// context metadata included. Transport interceptors' changes are not seen.
+func sentRequestHeaders(ctx context.Context, sent http.Header) http.Header {
+	// FromOutgoingContext returns a copy: its values are ours to keep.
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		if out := sent.Clone(); out != nil {
+			return out
+		}
+		return make(http.Header)
+	}
+	out := make(http.Header, len(md))
+	for name, values := range md {
+		out[http.CanonicalHeaderKey(name)] = values
+	}
+	return out
+}
+
+func (d *DataSource) loadWithGRPC(ctx context.Context, input []byte) ([]byte, []*callMetadata, bool, error) {
 	builder := wireRequestBuilder
 	if d.useProtoReflect {
 		builder = messageRequestBuilder
@@ -167,14 +213,15 @@ func (d *DataSource) loadWithGRPC(ctx context.Context, input []byte) (data []byt
 // program stages (same as loadWithGRPC) but builds real protoref.Message values
 // instead of raw wire bytes, so transports that need proto.Marshal /
 // protojson.Marshal (e.g. the Connect client) can serialize them directly.
-func (d *DataSource) loadWithConnect(ctx context.Context, input []byte) (data []byte, err error) {
+func (d *DataSource) loadWithConnect(ctx context.Context, input []byte) ([]byte, []*callMetadata, bool, error) {
 	return d.execute(ctx, input, messageRequestBuilder)
 }
 
 // execute walks the precompiled program stages, running each stage's fetches in
 // parallel via runFetch and merging their responses into a single result object.
 // The only thing that varies between transports is buildRequest.
-func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest requestBuilder) (data []byte, err error) {
+// Also returns the metadata of the calls made and whether all succeeded.
+func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest requestBuilder) (data []byte, called []*callMetadata, ok bool, err error) {
 	var poolItems []*arena.PoolItem
 	defer func() {
 		d.pool.ReleaseMany(poolItems)
@@ -185,7 +232,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 
 	value, err := astjson.ParseBytesWithArena(item.Arena, input)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 
 	if value.Exists("body") {
@@ -197,6 +244,8 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 
 	root := astjson.ObjectValue(nil)
 	callMap := make(map[int]fetchResult)
+	// Calls made, in program order, for their metadata.
+	var tagged []callTags
 
 	for _, stage := range d.program.stages {
 		results := make([]fetchResult, len(stage.fetches))
@@ -229,7 +278,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 		}
 
 		if err := errGrp.Wait(); err != nil {
-			return builder.writeErrorBytes(err), nil
+			return builder.writeErrorBytes(err), nil, false, nil
 		}
 
 		// Populate callMap and merge into root serially — no concurrent map access.
@@ -240,20 +289,35 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 				continue
 			}
 
+			var positions []int
 			switch result.kind {
 			case CallKindResolve, CallKindRequired:
-				err = builder.mergeWithPath(root, result.response, result.responsePath, result.entityIndexMap)
+				positions, err = builder.mergeWithPath(root, result.response, result.responsePath, result.entityIndexMap, result.metadata.declaresTags())
 			default:
 				root, err = builder.mergeValues(root, result)
+				if result.kind == CallKindEntity {
+					positions = result.entityIndexMap
+				}
 			}
+			tagged = append(tagged, callTags{metadata: result.metadata, positions: positions})
 			if err != nil {
-				return builder.writeErrorBytes(err), nil
+				return builder.writeErrorBytes(err), nil, false, nil
 			}
 		}
 	}
 
 	resultValue := builder.toDataObject(root)
-	return resultValue.MarshalTo(nil), err
+	flat, perEntity := cacheTags(tagged, len(getRepresentations(astJsonVariables)), d.answersEntities)
+	builder.setCacheTags(resultValue, flat, perEntity)
+	return resultValue.MarshalTo(nil), metadataOf(tagged), true, err
+}
+
+func metadataOf(calls []callTags) []*callMetadata {
+	out := make([]*callMetadata, len(calls))
+	for i, c := range calls {
+		out[i] = c.metadata
+	}
+	return out
 }
 
 // runFetch executes one fetch: build request → invoke transport → marshal response → validate entity.
@@ -288,6 +352,7 @@ func (d *DataSource) runFetch(
 	}
 
 	responseMessage := dynamicpb.NewMessage(fetch.response.responseType.desc)
+	ctx, md := withCallMetadata(ctx)
 	if err := d.transport.Invoke(ctx, fetch.methodFullName, request, responseMessage); err != nil {
 		return fetchResult{}, err
 	}
@@ -302,6 +367,7 @@ func (d *DataSource) runFetch(
 		response:        responseJson,
 		responseMessage: responseMessage,
 		responsePath:    fetch.responsePath,
+		metadata:        md,
 	}
 
 	// A resolver below _entities only gets the entities of one type as context.
