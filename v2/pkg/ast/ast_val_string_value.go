@@ -39,10 +39,11 @@ func (d *Document) StringValueContentString(ref int) string {
 
 // StringValueAsString returns the GraphQL value of a regular or block string.
 func (d *Document) StringValueAsString(ref int) string {
-	if d.StringValues[ref].BlockString {
+	value := d.StringValues[ref]
+	if value.BlockString {
 		return d.BlockStringValueContentString(ref)
 	}
-	return escape.UnescapeGraphQLString(d.StringValueContentString(ref))
+	return escape.UnescapeGraphQLString(d.Input.ByteSliceString(value.Content))
 }
 
 func (d *Document) StringValueIsBlockString(ref int) bool {
