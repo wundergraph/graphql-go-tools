@@ -19,66 +19,71 @@ func UnescapeGraphQLString(s string) string {
 	if slash < 0 {
 		return s
 	}
+
 	var out strings.Builder
 	out.Grow(len(s))
 	for slash >= 0 {
 		out.WriteString(s[:slash])
-		s = s[slash:]
-		if len(s) == 1 {
-			break
-		}
-		switch {
-		case quotedStringEscapes[s[1]] != 0:
-			out.WriteByte(quotedStringEscapes[s[1]])
-			s = s[2:]
-		case s[1] == 'u':
-			r, size := unicodeEscape(s[2:])
-			if size == 0 {
-				out.WriteString(s[:2])
-			} else {
-				out.WriteRune(r)
-			}
-			s = s[2+size:]
-		default:
-			out.WriteString(s[:2])
-			s = s[2:]
-		}
+		decoded, rest := readEscapedRune(s[slash:])
+		out.WriteRune(decoded)
+		s = rest
 		slash = strings.IndexByte(s, '\\')
 	}
 	out.WriteString(s)
 	return out.String()
 }
 
-// unicodeEscape reads the text after \u. A zero size leaves the escape intact.
-func unicodeEscape(s string) (rune, int) {
-	if strings.HasPrefix(s, "{") {
-		end := strings.IndexAny(s, "}\\")
-		if end < 0 || s[end] != '}' {
-			return 0, 0
-		}
-		value, err := strconv.ParseUint(s[1:end], 16, 32)
-		if err != nil || !utf8.ValidRune(rune(value)) {
-			return 0, 0
-		}
-		return rune(value), end + 1
+// readEscapedRune reads one escape starting at the backslash and returns the
+// remaining source. For an invalid escape it consumes only the literal backslash.
+func readEscapedRune(s string) (rune, string) {
+	if len(s) == 1 {
+		return '\\', ""
 	}
-	if len(s) < 4 {
-		return 0, 0
+	if decoded := quotedStringEscapes[s[1]]; decoded != 0 {
+		return rune(decoded), s[2:]
 	}
-	first, err := strconv.ParseUint(s[:4], 16, 16)
+	if decoded, rest, ok := readBracedScalar(s); ok {
+		return decoded, rest
+	}
+	if first, rest, ok := readUTF16Escape(s); ok {
+		if !utf16.IsSurrogate(first) {
+			return first, rest
+		}
+		second, tail, ok := readUTF16Escape(rest)
+		if decoded := utf16.DecodeRune(first, second); ok && decoded != utf8.RuneError {
+			return decoded, tail
+		}
+	}
+	return '\\', s[1:]
+}
+
+// readBracedScalar reads one Unicode scalar in the \u{...} form.
+func readBracedScalar(s string) (rune, string, bool) {
+	digits, ok := strings.CutPrefix(s, `\u{`)
+	if !ok {
+		return 0, s, false
+	}
+	// Stop at the next backslash if the closing brace is missing.
+	end := strings.IndexAny(digits, `}\`)
+	if end < 0 || digits[end] != '}' {
+		return 0, s, false
+	}
+	value, err := strconv.ParseUint(digits[:end], 16, 32)
+	if err != nil || !utf8.ValidRune(rune(value)) {
+		return 0, s, false
+	}
+	return rune(value), digits[end+1:], true
+}
+
+// readUTF16Escape reads one fixed-width \uXXXX code unit.
+func readUTF16Escape(s string) (rune, string, bool) {
+	digits, ok := strings.CutPrefix(s, `\u`)
+	if !ok || len(digits) < 4 {
+		return 0, s, false
+	}
+	unit, err := strconv.ParseUint(digits[:4], 16, 16)
 	if err != nil {
-		return 0, 0
+		return 0, s, false
 	}
-	if !utf16.IsSurrogate(rune(first)) {
-		return rune(first), 4
-	}
-	if len(s) < 10 || s[4:6] != `\u` {
-		return 0, 0
-	}
-	second, err := strconv.ParseUint(s[6:10], 16, 16)
-	r := utf16.DecodeRune(rune(first), rune(second))
-	if err != nil || r == utf8.RuneError {
-		return 0, 0
-	}
-	return r, 10
+	return rune(unit), digits[4:], true
 }
