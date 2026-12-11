@@ -21,6 +21,14 @@ func TestResponseCacheOnlyIfCached(t *testing.T) {
 		return ctx, out.String()
 	}
 
+	t.Run("cache-only requests bypass inbound deduplication", func(t *testing.T) {
+		ctx := NewContext(context.Background())
+		ctx.SetResponseCache(ResponseCacheOptions{Store: newTestCache(), OnlyIfCached: true})
+		flight, err := NewRequestSingleFlight(1).GetOrCreate(ctx, singleFetchResponse(privateDataSource{}))
+		require.NoError(t, err)
+		require.Nil(t, flight)
+	})
+
 	t.Run("a miss is not fetched", func(t *testing.T) {
 		calls := &atomic.Int32{}
 		ds := privateDataSource{cacheControl: "public, max-age=60", calls: calls}

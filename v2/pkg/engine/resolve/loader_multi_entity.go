@@ -83,7 +83,7 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 	itemInput := arena.NewArenaBuffer(res.tools.a)
 
 	// One subgraph answers the whole merged fetch, so one check covers every entry.
-	cacheItems := l.responseCacheEnabledFor(res.ds.Name)
+	cacheItems := l.responseCacheSettings(res.ds.Name).enabled
 
 	for k := range fetch.Input.Entries {
 		entry := &fetch.Input.Entries[k]
@@ -363,8 +363,8 @@ func (l *Loader) assembleMultiEntity(opts *assembleMultiEntityOptions) (*assembl
 // setResponseCacheKeys derives and sets a key per unique representation of every
 // entry. Nothing is set for a subgraph the cache is off for.
 func (l *Loader) setResponseCacheKeys(subgraph string, entries []preparedMultiEntry, assembled *assembleMultiEntityResult) {
-	sub, ok := l.responseCacheSubgraph(subgraph)
-	if !ok {
+	settings := l.responseCacheSettings(subgraph)
+	if !settings.enabled {
 		return
 	}
 
@@ -382,7 +382,7 @@ func (l *Loader) setResponseCacheKeys(subgraph string, entries []preparedMultiEn
 			assembled.entryVariables[i],
 			assembled.footer,
 		)
-		multiEntry.responseCacheKeys, multiEntry.responseCachePrivateKeys = l.responseCacheKeys(sub, selection, multiEntry.representations)
+		multiEntry.responseCacheKeys, multiEntry.responseCachePrivateKeys = l.responseCacheKeys(settings, selection, multiEntry.representations)
 	}
 }
 
