@@ -2215,19 +2215,35 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 		return l.loadByContextDirect(ctx, source, headers, input, res)
 	}
 
+	// A request whose ctx is done must not lead a flight: its followers would have to fetch again.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	item, shared := l.singleFlight.GetOrCreateItem(fetchItem, input, extraKey)
 	if res.singleFlightStats != nil {
 		res.singleFlightStats.used = true
 		res.singleFlightStats.shared = shared
 	}
-
-	if shared {
+	for shared {
 		select {
 		case <-item.loaded:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		if !item.leaderCancelled {
+			break
+		}
+		// select picks at random when ctx is done too: do not fetch again then.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		item, shared = l.singleFlight.GetOrCreateItem(fetchItem, input, extraKey)
+		if res.singleFlightStats != nil {
+			res.singleFlightStats.shared = shared
+		}
+	}
 
+	if shared {
 		if item.err != nil {
 			return item.err
 		}
@@ -2259,6 +2275,11 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 
 	// Perform the actual load
 	err := l.loadByContextDirect(ctx, source, headers, input, res)
+	// Followers fetch again when the ctx this fetch ran with was cancelled.
+	// Check ctx, not err: a data source may report a cancel as an error body and no error (gRPC).
+	// Only a cancel counts. A timeout is still shared: a subgraph client timeout does not end ctx,
+	// and a ctx deadline (e.g. the subscription fetch timeout) would hit the followers too.
+	item.leaderCancelled = goerrors.Is(ctx.Err(), context.Canceled)
 	if err != nil {
 		item.err = err
 		return err

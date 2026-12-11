@@ -453,16 +453,31 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 				lead.abort(errDeduplicatedLeaderPanicked)
 				panic(p)
 			}
+			if ctx.ctx.Err() != nil {
+				// The leader's ctx is done (cancel or deadline) before it published:
+				// its result is not the followers', so they join again.
+				lead.abort(errDeduplicatedLeaderCancelled)
+				return
+			}
 			lead.abort(err)
 		}()
 	}
 
 	start := time.Now()
-	<-r.maxConcurrency
+	select {
+	case <-r.maxConcurrency:
+		defer func() {
+			r.maxConcurrency <- struct{}{}
+		}()
+		// select picks at random when ctx is done too
+		if err := ctx.ctx.Err(); err != nil {
+			return nil, err
+		}
+	case <-ctx.ctx.Done():
+		// A leader's followers join again at once, not after this request got a slot.
+		return nil, ctx.ctx.Err()
+	}
 	resp.ResolveAcquireWaitTime = time.Since(start)
-	defer func() {
-		r.maxConcurrency <- struct{}{}
-	}()
 
 	resolveArena := r.resolveArenaPool.Acquire(ctx.Request.ID)
 	// we're intentionally not using defer Release to have more control over the timing (see below)
@@ -480,6 +495,7 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	db := &DataBuffer{data: resolvable.data}
 	loader := NewLoader(r.options, r.allowedErrorExtensionFields, r.allowedErrorFields, r.subgraphRequestSingleFlight, resolveArena.Arena, db, authorization)
 
+	loadedWhileCancelled := false
 	if !ctx.ExecutionOptions.SkipLoader {
 		// Pre-fetch field authorization only matters when fetches actually run. When the loader is
 		// skipped (e.g. query-plan-only responses) there are no origin fetches, so we must not invoke
@@ -489,6 +505,9 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 			return nil, err
 		}
 		err = loader.LoadGraphQLResponseData(ctx, response)
+		// A data source may report a cancel as an error body and no error (gRPC),
+		// so only the leader's ctx tells whether the loaded data is the followers' too.
+		loadedWhileCancelled = ctx.ctx.Err() != nil
 		if err != nil {
 			r.resolveArenaPool.Release(resolveArena)
 			return nil, err
@@ -497,6 +516,10 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 		resolvable.errors = loader.errors
 		resolvable.subgraphExtensions = loader.subgraphExtensions
 		resolvable.skipValueCompletion = loader.skipValueCompletion
+	}
+	if lead != nil && loadedWhileCancelled {
+		// Nothing will be published: release the followers before render and write.
+		lead.abort(errDeduplicatedLeaderCancelled)
 	}
 
 	// only when loading is done, acquire an arena for the response buffer
@@ -528,10 +551,10 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	// Publish before the response buffer is released: the body lives in it.
 	// This runs after the leader has fully resolved and written its response, so all
 	// subgraph response headers have been accumulated on the leader's context.
-	//
-	// TODO(ROUTER-1010): when the leader's client cancels, followers still get
-	// the leader's error body instead of running on their own.
-	if lead != nil {
+	// A cancel after loading does not change the body: the engine renders without ctx.
+	// A custom FieldValueRenderer gets ctx: if it renders differently on a cancel,
+	// followers get that body.
+	if lead != nil && !loadedWhileCancelled {
 		sfResult := inboundResult{body: buf.Bytes()}
 		if ctx.GetDeduplicationData != nil {
 			sfResult.sharedData = ctx.GetDeduplicationData(ctx.ctx)

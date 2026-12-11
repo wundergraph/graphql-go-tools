@@ -45,6 +45,9 @@ const defaultRequestSingleFlightShardCount = 8
 // no error.
 var errDeduplicatedLeaderNoResult = errors.New("deduplicated request failed: leader request ended without a response")
 
+// errDeduplicatedLeaderCancelled tells followers that their leader's own request was cancelled.
+var errDeduplicatedLeaderCancelled = errors.New("deduplicated request: the leader request was cancelled")
+
 // NewRequestSingleFlight creates a InboundRequestSingleFlight with the provided number of shards.
 func NewRequestSingleFlight(shardCount int) *InboundRequestSingleFlight {
 	if shardCount <= 0 {
@@ -99,6 +102,7 @@ type inboundFlight struct {
 // The first request gets the flight to lead.
 // A later one waits and gets the leader's result, or an error when the leader
 // failed or ctx is done.
+// When the leader's own request was cancelled, the later one joins again.
 // All results are nil when the request is not eligible for deduplication.
 func (r *InboundRequestSingleFlight) join(ctx *Context, response *GraphQLResponse) (lead *inboundFlight, shared *inboundResult, err error) {
 	if ctx.ExecutionOptions.DisableInboundRequestDeduplication || !response.SingleFlightAllowed() {
@@ -116,26 +120,36 @@ func (r *InboundRequestSingleFlight) join(ctx *Context, response *GraphQLRespons
 	// The hash only picks a shard. A hash collision costs contention.
 	hash := maphash.Comparable(r.seed, key)
 	shard := &r.shards[hash%uint64(len(r.shards))]
-	shard.mu.Lock()
-	flight, found := shard.flights[key]
-	if !found {
-		// Leader is formed:
-		flight = &inboundFlight{key: key, shard: shard, done: make(chan struct{})}
-		shard.flights[key] = flight
-		shard.mu.Unlock()
-		return flight, nil, nil
-	}
-	flight.followers++
-	shard.mu.Unlock()
-
-	select {
-	case <-flight.done:
-		if flight.result.err != nil {
-			return nil, nil, flight.result.err
+	for {
+		shard.mu.Lock()
+		flight, found := shard.flights[key]
+		if !found {
+			// Leader is formed:
+			flight = &inboundFlight{key: key, shard: shard, done: make(chan struct{})}
+			shard.flights[key] = flight
+			shard.mu.Unlock()
+			return flight, nil, nil
 		}
-		return nil, &flight.result, nil
-	case <-ctx.ctx.Done():
-		return nil, nil, ctx.ctx.Err()
+		flight.followers++
+		shard.mu.Unlock()
+
+		select {
+		case <-flight.done:
+		case <-ctx.ctx.Done():
+			return nil, nil, ctx.ctx.Err()
+		}
+		switch {
+		case errors.Is(flight.result.err, errDeduplicatedLeaderCancelled):
+			// select picks at random when ctx is done too: do not join again then.
+			if ctxErr := ctx.ctx.Err(); ctxErr != nil {
+				return nil, nil, ctxErr
+			}
+			continue
+		case flight.result.err != nil:
+			return nil, nil, flight.result.err
+		default:
+			return nil, &flight.result, nil
+		}
 	}
 }
 
