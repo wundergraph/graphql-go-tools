@@ -3,6 +3,7 @@ package astparser
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,40 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/position"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
 )
+
+func TestParser_ConstantDefaults(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+	}{
+		{"variable default", `query($source: Int = 1, $target: Int = $source) { __typename }`},
+		{"list element", `query($source: Int = 1, $target: [Int] = [$source]) { __typename }`},
+		{"object field", `query($source: Int = 1, $target: Filter = {limit: $source}) { __typename }`},
+		{"nested schema input default", `input Filter { limits: [Int] = [$source] }`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, report := ParseGraphqlDocumentString(tt.input)
+			require.Empty(t, report.InternalErrors)
+			require.Len(t, report.ExternalErrors, 1)
+			assert.Equal(t, "Default values must be constant.", report.ExternalErrors[0].Message)
+			assert.Equal(t, []operationreport.Location{{
+				Line:   1,
+				Column: uint32(strings.LastIndex(tt.input, "$source") + 1),
+			}}, report.ExternalErrors[0].Locations)
+		})
+	}
+
+	t.Run("constant defaults and variables in nested arguments", func(t *testing.T) {
+		_, report := ParseGraphqlDocumentString(`
+			input Filter { limits: [Int] = [1, null] }
+			query($limit: Int = 2, $filter: Filter = {limits: [1, null]}) {
+				a: search(filter: $filter)
+				b: search(filter: {limits: [$limit]})
+			}
+		`)
+		require.False(t, report.HasErrors(), report.Error())
+	})
+}
 
 func TestParser_Parse(t *testing.T) {
 

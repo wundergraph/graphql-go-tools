@@ -21,6 +21,55 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
 )
 
+func TestValuesRejectNonConstantDefaultsInPrebuiltAST(t *testing.T) {
+	definition := unsafeparser.ParseGraphqlDocumentString(`
+		schema { query: Query }
+		scalar Int
+		type Query { pick(a: Int, b: Int): Int }
+	`)
+	operation := unsafeparser.ParseGraphqlDocumentString(`
+		query($source: Int = 1, $target: Int = 2) { pick(a: $source, b: $target) }
+	`)
+	validator := DefaultOperationValidator()
+	var report operationreport.Report
+	validator.Validate(&operation, &definition, &report)
+	require.False(t, report.HasErrors(), report.Error())
+
+	// Keep the reference acyclic so this test fails normally without the guard.
+	operation.VariableDefinitions[1].DefaultValue.Value = operation.Arguments[0].Value
+	target := operation.Arguments[1].Value
+	inputType := definition.InputValueDefinitions[1].Type
+
+	for _, tt := range []struct {
+		name  string
+		check func(*testing.T, *valuesVisitor)
+	}{
+		{"variable definition", func(_ *testing.T, v *valuesVisitor) {
+			v.EnterVariableDefinition(1)
+		}},
+		{"argument definition type", func(t *testing.T, v *valuesVisitor) {
+			assert.False(t, v.variableValueSatisfiesDefinitionType(target, inputType))
+		}},
+		{"argument named type", func(t *testing.T, v *valuesVisitor) {
+			assert.False(t, v.variableValueHasMatchingTypeName(target, inputType, []byte("Int")))
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var report operationreport.Report
+			walker := astvisitor.NewWalker(1)
+			walker.Report = &report
+			walker.Ancestors = append(walker.Ancestors, ast.Node{Kind: ast.NodeKindOperationDefinition, Ref: 0})
+			visitor := valuesVisitor{Walker: &walker, operation: &operation, definition: &definition}
+
+			tt.check(t, &visitor)
+
+			require.Empty(t, report.InternalErrors)
+			require.Len(t, report.ExternalErrors, 1)
+			assert.Equal(t, "Default values must be constant.", report.ExternalErrors[0].Message)
+		})
+	}
+}
+
 func TestOperationValidatorErrorPath(t *testing.T) {
 	t.Run("preserves the response when the validator and document are reused", func(t *testing.T) {
 		definition := unsafeparser.ParseGraphqlDocumentString(`

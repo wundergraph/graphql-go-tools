@@ -45,7 +45,18 @@ func (v *valuesVisitor) EnterVariableDefinition(ref int) {
 		return // variable has no default value, deep type check not required
 	}
 
-	v.valueSatisfiesOperationType(v.operation.VariableDefinitions[ref].DefaultValue.Value, v.operation.VariableDefinitions[ref].Type)
+	variable := v.operation.VariableDefinitions[ref]
+	if v.defaultValueIsConstant(variable.DefaultValue) {
+		v.valueSatisfiesOperationType(variable.DefaultValue.Value, variable.Type)
+	}
+}
+
+func (v *valuesVisitor) defaultValueIsConstant(defaultValue ast.DefaultValue) bool {
+	if v.operation.ValueContainsVariable(defaultValue.Value) {
+		v.Report.AddExternalError(operationreport.ErrDefaultValueMustBeConstant(defaultValue.Equals))
+		return false
+	}
+	return true
 }
 
 func (v *valuesVisitor) EnterArgument(ref int) {
@@ -192,7 +203,9 @@ func (v *valuesVisitor) variableValueSatisfiesDefinitionType(value ast.Value, de
 	}
 
 	if hasDefaultValue {
-		return v.valueSatisfiesInputValueDefinitionType(v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue.Value, definitionTypeRef)
+		defaultValue := v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue
+		return v.defaultValueIsConstant(defaultValue) &&
+			v.valueSatisfiesInputValueDefinitionType(defaultValue.Value, definitionTypeRef)
 	}
 
 	return true
@@ -596,7 +609,9 @@ func (v *valuesVisitor) variableValueHasMatchingTypeName(value ast.Value, defini
 	}
 
 	if v.operation.VariableDefinitionHasDefaultValue(variableDefinitionRef) {
-		return v.valueSatisfiesInputValueDefinitionType(v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue.Value, definitionTypeRef)
+		defaultValue := v.operation.VariableDefinitions[variableDefinitionRef].DefaultValue
+		return v.defaultValueIsConstant(defaultValue) &&
+			v.valueSatisfiesInputValueDefinitionType(defaultValue.Value, definitionTypeRef)
 	}
 
 	if !bytes.Equal(actualTypeName, expectedTypeName) {
