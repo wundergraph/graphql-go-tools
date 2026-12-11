@@ -14,6 +14,8 @@ type FederationMetaData struct {
 	Provides         FederationFieldConfigurations
 	EntityInterfaces []EntityInterfaceConfiguration
 	InterfaceObjects []EntityInterfaceConfiguration
+	ContextProviders []ContextProvider // the types marked with @context
+	ContextArguments []ContextArgument // the arguments marked with @fromContext
 
 	entityTypeNames map[string]struct{}
 }
@@ -26,6 +28,8 @@ type FederationInfo interface {
 	HasInterfaceObject(typeName string) bool
 	HasEntityInterface(typeName string) bool
 	EntityInterfaceNames() []string
+	ContextArgumentsForField(typeName, fieldName string) []ContextArgument
+	ContextProviderTypeNames(contextName string) []string
 }
 
 func (d *FederationMetaData) HasKeyRequirement(typeName, requiresFields string) bool {

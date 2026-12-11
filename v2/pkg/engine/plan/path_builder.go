@@ -55,8 +55,8 @@ func (p *PathBuilder) CreatePlanningPaths(operation, definition *ast.Document, r
 		p.selectionsConfig.dataSources, p.selectionsConfig.nodeSuggestions
 
 	// set fields dependencies information
-	p.visitor.fieldDependsOn, p.visitor.fieldRequirementsConfigs =
-		p.selectionsConfig.fieldDependsOn, p.selectionsConfig.fieldRequirementsConfigs
+	p.visitor.fieldDependsOn, p.visitor.fieldRequirementsConfigs, p.visitor.fieldContextArguments =
+		p.selectionsConfig.fieldDependsOn, p.selectionsConfig.fieldRequirementsConfigs, p.selectionsConfig.fieldContextArguments
 
 	p.visitor.firstRun = true
 	p.walker.Walk(operation, definition, report)
