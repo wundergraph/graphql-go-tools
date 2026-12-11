@@ -982,10 +982,7 @@ func (p *Parser) parseInputValueDefinition() int {
 	inputValueDefinition.Colon = p.mustRead(keyword.COLON).TextPosition
 	inputValueDefinition.Type = p.ParseType()
 	if p.peekEquals(keyword.EQUALS) {
-		equals := p.read()
-		inputValueDefinition.DefaultValue.IsDefined = true
-		inputValueDefinition.DefaultValue.Equals = equals.TextPosition
-		inputValueDefinition.DefaultValue.Value = p.ParseValue()
+		inputValueDefinition.DefaultValue = p.parseDefaultValue()
 	}
 	if p.peekEquals(keyword.AT) {
 		inputValueDefinition.Directives = p.parseDirectiveList()
@@ -1249,6 +1246,10 @@ func (p *Parser) parseDirectiveDefinition(description *ast.Description) {
 	}
 
 	directiveDefinition.On = p.mustReadIdentKey(identkeyword.ON).TextPosition
+	if p.report.HasErrors() {
+		// The tokens that follow a failed definition are not its locations.
+		return
+	}
 	p.parseDirectiveLocations(&directiveDefinition.DirectiveLocations)
 	p.document.DirectiveDefinitions = append(p.document.DirectiveDefinitions, directiveDefinition)
 	ref := len(p.document.DirectiveDefinitions) - 1
@@ -1611,7 +1612,12 @@ func (p *Parser) parseVariableDefinition(description *ast.Description) int {
 
 func (p *Parser) parseDefaultValue() ast.DefaultValue {
 	equals := p.mustRead(keyword.EQUALS).TextPosition
+	// ParseValue appends variable references in source order, including nested ones.
+	numVariables := len(p.document.VariableValues)
 	value := p.ParseValue()
+	if len(p.document.VariableValues) > numVariables && !p.report.HasErrors() {
+		p.report.AddExternalError(operationreport.ErrDefaultValueMustBeConstant(p.document.VariableValues[numVariables].Dollar))
+	}
 	return ast.DefaultValue{
 		IsDefined: true,
 		Equals:    equals,
