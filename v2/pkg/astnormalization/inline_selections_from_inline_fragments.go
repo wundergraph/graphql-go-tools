@@ -27,6 +27,12 @@ func (m *inlineSelectionsFromInlineFragmentsVisitor) EnterDocument(operation, de
 }
 
 func (m *inlineSelectionsFromInlineFragmentsVisitor) couldInline(inlineFragmentRef int) bool {
+	// Without a selection set there is nothing to inline, and the unset reference
+	// would alias selection set 0.
+	selectionSetRef, exists := m.operation.InlineFragmentSelectionSet(inlineFragmentRef)
+	if !exists {
+		return false
+	}
 	if m.operation.InlineFragmentHasDirectives(inlineFragmentRef) {
 		return false
 	}
@@ -44,11 +50,6 @@ func (m *inlineSelectionsFromInlineFragmentsVisitor) couldInline(inlineFragmentR
 
 	// check that enclosing type implements interface type of the fragment type
 	if !m.definition.TypeDefinitionContainsImplementsInterface(enclosingTypeName, inlineFragmentTypeName) {
-		return false
-	}
-
-	selectionSetRef, exists := m.operation.InlineFragmentSelectionSet(inlineFragmentRef)
-	if !exists {
 		return false
 	}
 
