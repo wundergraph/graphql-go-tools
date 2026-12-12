@@ -149,27 +149,60 @@ func (r *Request) IsIntrospectionQuery() (result bool, err error) {
 		return
 	}
 
-	selectionSet := r.document.SelectionSets[operationDef.SelectionSet]
-	if len(selectionSet.SelectionRefs) == 0 {
-		return
+	return r.isIntrospectionOnly(operationDef.SelectionSet), nil
+}
+
+// isIntrospectionOnly reports whether the selection set selects at least one
+// __schema or __type field and no other root fields. Inline fragments and
+// fragment spreads are followed, so a data field cannot hide behind them.
+// An undefined fragment makes the result false.
+func (r *Request) isIntrospectionOnly(selectionSetRef int) bool {
+	var (
+		foundIntrospection bool
+		visitedFragments   = make(map[int]struct{})
+		walk               func(selectionSetRef int) bool
+	)
+
+	walk = func(selectionSetRef int) bool {
+		for _, ref := range r.document.SelectionSets[selectionSetRef].SelectionRefs {
+			selection := r.document.Selections[ref]
+			switch selection.Kind {
+			case ast.SelectionKindField:
+				switch r.document.FieldNameUnsafeString(selection.Ref) {
+				case schemaIntrospectionFieldName, typeIntrospectionFieldName:
+					foundIntrospection = true
+				default:
+					return false
+				}
+			case ast.SelectionKindInlineFragment:
+				fragment := r.document.InlineFragments[selection.Ref]
+				if !fragment.HasSelections || !walk(fragment.SelectionSet) {
+					return false
+				}
+			case ast.SelectionKindFragmentSpread:
+				fragmentRef, exists :=
+					r.document.FragmentDefinitionRef(r.document.FragmentSpreadNameBytes(selection.Ref))
+				if !exists {
+					return false
+				}
+				// Already checked or a cycle: the fields are being checked
+				// by the outer call, so there is nothing new to see.
+				if _, visited := visitedFragments[fragmentRef]; visited {
+					continue
+				}
+				visitedFragments[fragmentRef] = struct{}{}
+				fragment := r.document.FragmentDefinitions[fragmentRef]
+				if !fragment.HasSelections || !walk(fragment.SelectionSet) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
 	}
 
-	for i := 0; i < len(selectionSet.SelectionRefs); i++ {
-		selection := r.document.Selections[selectionSet.SelectionRefs[i]]
-		if selection.Kind != ast.SelectionKindField {
-			continue
-		}
-
-		fieldName := r.document.FieldNameUnsafeString(selection.Ref)
-		switch fieldName {
-		case schemaIntrospectionFieldName, typeIntrospectionFieldName:
-			continue
-		default:
-			return
-		}
-	}
-
-	return true, nil
+	return walk(selectionSetRef) && foundIntrospection
 }
 
 func (r *Request) OperationType() (OperationType, error) {
