@@ -169,15 +169,12 @@ func TestResolveInlineFragments(t *testing.T) {
 		// A valid operation with one inline fragment directly in the query.
 		operation := unsafeparser.ParseGraphqlDocumentString(`{ ... on Query { __typename } }`)
 		fragment := &operation.InlineFragments[0]
-		querySelectionSet := operation.OperationDefinitions[0].SelectionSet
 
-		// Remove the fragment's selection set, leaving `{ ... on Query }`.
+		// Mark the fragment as having no selection set, leaving `{ ... on Query }`.
 		// The parser rejects that operation, so the document is edited directly.
-		// The selection set reference must not be read when HasSelections is false.
-		// It is pointed at the query's own selection set, so that reading it
-		// would inline the fragment into itself without end.
+		// The fragment still references `{ __typename }`, which must not be read
+		// when HasSelections is false.
 		fragment.HasSelections = false
-		fragment.SelectionSet = querySelectionSet
 
 		report := operationreport.Report{}
 		walker := astvisitor.NewWalker(48)
