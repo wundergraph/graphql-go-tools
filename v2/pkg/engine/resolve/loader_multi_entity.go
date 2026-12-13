@@ -83,7 +83,7 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 	itemInput := arena.NewArenaBuffer(res.tools.a)
 
 	// One subgraph answers the whole merged fetch, so one check covers every entry.
-	cacheItems := l.responseCacheSettings(res.ds.Name).enabled
+	cacheSettings := l.responseCacheSettings(res.ds.Name)
 
 	for k := range fetch.Input.Entries {
 		entry := &fetch.Input.Entries[k]
@@ -100,7 +100,7 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 			continue
 		}
 
-		result, err := l.renderEntryRepresentations(entry, entryRes, items, itemInput, res.tools, cacheItems)
+		result, err := l.renderEntryRepresentations(entry, entryRes, items, itemInput, res.tools, cacheSettings.enabled)
 		if err != nil {
 			return err
 		}
@@ -137,7 +137,10 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 
 	// Derived here, under the data lock, because the keys are what the lookup in
 	// the load phase asks for. The lookup itself stays out of the lock.
-	l.setResponseCacheKeys(res.ds.Name, entries, assembled)
+	if cacheSettings.enabled {
+		prepared.responseCacheFallbackTTL = cacheSettings.fallbackTTL
+		l.setMultiEntityCacheKeys(cacheSettings, entries, assembled)
+	}
 
 	allowed, err := l.rateLimitFetch(assembled.inputBuffer, fetch.Info, res)
 	if err != nil {
@@ -360,14 +363,8 @@ func (l *Loader) assembleMultiEntity(opts *assembleMultiEntityOptions) (*assembl
 	}, nil
 }
 
-// setResponseCacheKeys derives and sets a key per unique representation of every
-// entry. Nothing is set for a subgraph the cache is off for.
-func (l *Loader) setResponseCacheKeys(subgraph string, entries []preparedMultiEntry, assembled *assembleMultiEntityResult) {
-	settings := l.responseCacheSettings(subgraph)
-	if !settings.enabled {
-		return
-	}
-
+// setMultiEntityCacheKeys derives a key for each unique representation in each entry.
+func (l *Loader) setMultiEntityCacheKeys(settings responseCacheSettings, entries []preparedMultiEntry, assembled *assembleMultiEntityResult) {
 	for i := range entries {
 		multiEntry := &entries[i]
 		if len(multiEntry.representations) == 0 {

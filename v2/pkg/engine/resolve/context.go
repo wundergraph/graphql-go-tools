@@ -273,11 +273,12 @@ type responseCache struct {
 	store        caching.Cache
 	onError      func(error)
 	invalidation ResponseCacheTagIndexOptions
-	// Subgraphs without an explicit entry use defaults.
+	// Each named entry contains the resolved settings for that subgraph.
+	// Only names missing from the map use defaults.
 	defaults  responseCacheSettings
 	subgraphs map[string]responseCacheSettings
-	// singleFlightID tells requests acting for different users apart. It covers
-	// every id in play, the default and each entry's.
+	// singleFlightID distinguishes inbound requests with different private
+	// IDs across any of the subgraphs they might fetch.
 	singleFlightID    caching.Digest
 	hasSingleFlightID bool
 	// surrogateKeys is the union over every fetch of the request, merged under
@@ -297,8 +298,8 @@ func (rc *responseCache) settingsForSubgraph(name string) responseCacheSettings 
 	return rc.defaults
 }
 
-// responseCacheSingleFlightID is what keeps two users' resolutions apart in the
-// inbound single flight. Absent when no private id is configured anywhere.
+// responseCacheSingleFlightID returns the private identity used for inbound
+// deduplication. It is absent when no enabled subgraph uses a private ID.
 func (c *Context) responseCacheSingleFlightID() (caching.Digest, bool) {
 	if c.responseCache == nil || !c.responseCache.hasSingleFlightID {
 		return caching.Digest{}, false
@@ -344,22 +345,22 @@ func DefaultResponseCacheTagIndexOptions() ResponseCacheTagIndexOptions {
 	return ResponseCacheTagIndexOptions{CacheTag: true, Subgraph: true, Type: true}
 }
 
-// ResponseCacheOptions is everything the cache needs, set in one call so no
-// part of it depends on being set before or after another.
+// ResponseCacheOptions configures the response cache for one request.
 type ResponseCacheOptions struct {
-	Store      caching.Cache
+	Store caching.Cache
+	// DefaultTTL is the fallback lifetime when the response has no explicit
+	// freshness lifetime. Zero disables the fallback.
 	DefaultTTL time.Duration
 	OnError    func(error)
 	// Invalidation is taken as given; the zero value builds no indexes.
 	Invalidation ResponseCacheTagIndexOptions
-	// PrivateID is the id of the user this request acts for.
+	// PrivateID identifies the user for private responses from subgraphs
+	// without an entry in Subgraphs.
 	PrivateID string
 	// DefaultDisabled limits caching to enabled entries in Subgraphs. Those
 	// entries can still inherit DefaultTTL.
 	DefaultDisabled bool
-	// Subgraphs configures caching per FetchInfo.DataSourceName. An entry with a nil
-	// DefaultTTL inherits the global TTL. Each entry supplies its own PrivateID.
-	// SetResponseCache snapshots these settings for the request.
+	// Subgraphs overrides the defaults by FetchInfo.DataSourceName.
 	Subgraphs map[string]ResponseCacheSubgraphOptions
 	// OnlyIfCached fails every fetch the cache cannot answer instead of sending
 	// it (RFC 9111 §5.2.1.7). Fetches of uncached subgraphs fail too.
@@ -368,17 +369,20 @@ type ResponseCacheOptions struct {
 	TraceDetails func(surrogateKeys []caching.SurrogateKey) any
 }
 
-// ResponseCacheSubgraphOptions is the cache's settings for one subgraph.
+// ResponseCacheSubgraphOptions configures one subgraph. The zero value
+// enables caching, inherits the fallback TTL and skips private responses.
 type ResponseCacheSubgraphOptions struct {
-	// Disabled caches nothing of this subgraph.
+	// Disabled skips cache reads and writes for this subgraph.
 	Disabled bool
 	// DefaultTTL overrides the global fallback. Nil inherits it and zero disables the fallback.
 	DefaultTTL *time.Duration
-	// PrivateID empty means private responses of this subgraph are not cached,
-	// whatever ResponseCacheOptions.PrivateID says.
+	// PrivateID identifies the user for this subgraph. An empty value disables
+	// private caching even when ResponseCacheOptions.PrivateID is set.
 	PrivateID string
 }
 
+// SetResponseCache snapshots the subgraph settings for this request. Callers
+// may reuse the Subgraphs map and its TTL values after this call returns.
 func (c *Context) SetResponseCache(opts ResponseCacheOptions) {
 	if opts.Store == nil {
 		return

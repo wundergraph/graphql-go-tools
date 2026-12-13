@@ -128,21 +128,15 @@ func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 	return bytes.Equal(fetch.DataSourceIdentifier, graphqlDataSourceIdentifier)
 }
 
-// responseCacheSetKeys builds the keys of a fetch, one per entity, and
-// their per-user twins when the request carries a user id for this subgraph.
-// The response is not known yet, so both are looked up and the response
-// decides which one is written. A subgraph the cache is off for gets no keys,
-// and so no lookup and no write.
-func (l *Loader) responseCacheSetKeys(prepared *preparedFetch, selection caching.Digest, entities []caching.Digest) {
-	settings := l.responseCacheSettings(prepared.res.ds.Name)
-	if !settings.enabled {
-		return
-	}
+// responseCacheSetKeys saves the fallback TTL alongside the keys so collection
+// can apply the response headers without looking up the subgraph again.
+func (l *Loader) responseCacheSetKeys(prepared *preparedFetch, settings responseCacheSettings, selection caching.Digest, entities []caching.Digest) {
+	prepared.responseCacheFallbackTTL = settings.fallbackTTL
 	prepared.responseCacheKeys, prepared.responseCachePrivateKeys = l.responseCacheKeys(settings, selection, entities)
 }
 
-// responseCacheKeys is responseCacheSetKeys for a caller that keeps the keys
-// itself. privateKeys is nil when the subgraph has no user id.
+// responseCacheKeys builds a public key per entity and a matching private key
+// when the subgraph has a private ID. The response determines which key to store.
 func (l *Loader) responseCacheKeys(settings responseCacheSettings, selection caching.Digest, entities []caching.Digest) (keys, privateKeys []string) {
 	// Forwarded client extensions reach the subgraph beside the input.
 	if len(l.ctx.Extensions) > 0 {
@@ -527,14 +521,9 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 		return nil
 	}
 
-	settings := l.responseCacheSettings(res.ds.Name)
-	if !settings.enabled {
-		return nil
-	}
-
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, settings.fallbackTTL)
+	policy := caching.CachePolicyOf(headers, res.sentHeaders, prepared.responseCacheFallbackTTL)
 	if policy.Decision != caching.StoreDecisionStored {
 		res.responseCache.StoreDecision = policy.Decision
 		return nil
@@ -820,17 +809,12 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 		return
 	}
 
-	settings := l.responseCacheSettings(res.ds.Name)
-	if !settings.enabled {
-		return
-	}
-
 	// One HTTP response, one Cache-Control: the lifetime is genuinely shared,
 	// and so is being private. Checked per entry, after its errors, as the
 	// single-fetch path does.
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, settings.fallbackTTL)
+	policy := caching.CachePolicyOf(headers, res.sentHeaders, prepared.responseCacheFallbackTTL)
 	headerDecision := policy.Decision
 
 	// One Vary as well: what the merged answer varied on covers every entry in
