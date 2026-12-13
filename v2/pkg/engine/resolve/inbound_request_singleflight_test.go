@@ -6,8 +6,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 )
+
+func TestInboundSingleFlight_PlanEligibility(t *testing.T) {
+	response := &GraphQLResponse{Info: &GraphQLResponseInfo{
+		OperationType: ast.OperationTypeQuery,
+		AuthorizationCoordinates: []AuthorizationCoordinate{
+			{Coordinate: GraphCoordinate{TypeName: "Query", FieldName: "name"}},
+		},
+	}}
+	sf := NewRequestSingleFlight(1)
+	request, err := sf.GetOrCreate(NewContext(t.Context()), response)
+	require.NoError(t, err)
+	assert.Nil(t, request, "expected the request to run independently")
+}
 
 // TestInboundSingleFlight_ConcurrentFollowerTimeout exercises the scenario where
 // multiple followers time out concurrently. Before the fix, each follower wrote

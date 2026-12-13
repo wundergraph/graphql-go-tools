@@ -3,6 +3,7 @@ package astparser
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,67 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/position"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
 )
+
+func TestParser_ConstantDefaults(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+	}{
+		{"variable default", `query($source: Int = 1, $target: Int = $source) { __typename }`},
+		{"self reference", `query($source: Int = $source) { __typename }`},
+		{"list element", `query($source: Int = 1, $target: [Int] = [$source]) { __typename }`},
+		{"object field", `query($source: Int = 1, $target: Filter = {limit: $source}) { __typename }`},
+		{"schema input field default", `input Filter { limit: Int = $source }`},
+		{"schema input field list default", `input Filter { limits: [Int] = [$source] }`},
+		{"schema input field object default", `input Filter { nested: Filter = {limit: $source} }`},
+		{"schema field argument default", `type Query { search(limit: Int = $source): Int }`},
+		{"schema field argument list default", `type Query { search(limits: [Int] = [$source]): Int }`},
+		{"schema field argument object default", `type Query { search(filter: Filter = {limit: $source}): Int }`},
+		{"schema interface field argument default", `interface Node { search(limit: Int = $source): Int }`},
+		{"schema directive argument default", `directive @limit(max: Int = $source) on FIELD`},
+		{"schema directive argument list default", `directive @limit(max: [Int] = [$source]) on FIELD`},
+		{"schema directive argument object default", `directive @limit(filter: Filter = {limit: $source}) on FIELD`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, report := ParseGraphqlDocumentString(tt.input)
+			require.Empty(t, report.InternalErrors)
+			require.Len(t, report.ExternalErrors, 1)
+			assert.Equal(t, "Default values must be constant.", report.ExternalErrors[0].Message)
+			assert.Equal(t, []operationreport.Location{{
+				Line:   1,
+				Column: uint32(strings.LastIndex(tt.input, "$source") + 1),
+			}}, report.ExternalErrors[0].Locations)
+		})
+	}
+
+	t.Run("mutual reference", func(t *testing.T) {
+		_, report := ParseGraphqlDocumentString(`query($a: Int = $b, $b: Int = $a) { __typename }`)
+		require.Empty(t, report.InternalErrors)
+		require.Len(t, report.ExternalErrors, 1)
+		assert.Equal(t, "Default values must be constant.", report.ExternalErrors[0].Message)
+		assert.Equal(t, []operationreport.Location{{Line: 1, Column: 17}}, report.ExternalErrors[0].Locations)
+	})
+
+	t.Run("constant defaults and variables in nested arguments", func(t *testing.T) {
+		_, report := ParseGraphqlDocumentString(`
+			input Filter {
+				limit: Int = 1
+				limits: [Int] = [1, null]
+				nested: Filter = {limit: 1, limits: []}
+				order: Order = ASC
+			}
+			directive @limit(max: Int = 1, limits: [Int] = [1, null], filter: Filter = {limit: 1}) on FIELD
+			type Query {
+				search(limit: Int = 1, limits: [Int] = [1, null], filter: Filter = {limit: 1}, order: Order = ASC): Int
+			}
+			query($limit: Int = 2, $filter: Filter = {limits: [1, null]}) {
+				a: search(filter: $filter)
+				b: search(filter: {limits: [$limit]})
+			}
+		`)
+		require.False(t, report.HasErrors(), report.Error())
+	})
+}
 
 func TestParser_Parse(t *testing.T) {
 

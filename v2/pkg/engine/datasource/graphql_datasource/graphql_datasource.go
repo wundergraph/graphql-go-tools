@@ -30,6 +30,7 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/plan"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/quotes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
@@ -309,6 +310,8 @@ func (p *Planner[T]) buildUpstreamVariablesAndOperation() (variables, operation 
 
 	if opVarsBytes != nil {
 		err := jsonparser.ObjectEach(opVarsBytes, func(key, value []byte, dataType jsonparser.ValueType, offset int) (err error) {
+			// These values are literals of the operation, not templates.
+			value = escape.TemplateDelimiters(value)
 			if dataType == jsonparser.String {
 				upstreamVariables, err = p.setUpstreamVariable(upstreamVariables, string(key), quotes.WrapBytes(value))
 			} else {
@@ -354,7 +357,7 @@ func (p *Planner[T]) createInputForQuery() (input, operation []byte) {
 	upstreamVariables, opBytes := p.buildUpstreamVariablesAndOperation()
 
 	input = httpclient.SetInputBodyWithPath(input, upstreamVariables, "variables")
-	input = httpclient.SetInputBodyWithPath(input, opBytes, "query")
+	input = httpclient.SetInputQuery(input, opBytes)
 
 	return input, opBytes
 }
