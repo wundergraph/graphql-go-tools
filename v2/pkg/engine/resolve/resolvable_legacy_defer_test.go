@@ -1,0 +1,1193 @@
+package resolve
+
+import (
+	"context"
+	"encoding/json"
+	"runtime/debug"
+	"slices"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The tests in this file pin the deferSpec=20220824 format where it differs from v0.2.
+
+// legacyRun resolves response into w.
+// A panic fails the test, not the binary.
+// A panic inside a parallel group runs in its own goroutine and still stops the binary.
+func legacyRun(t *testing.T, r *Resolver, ctx *Context, response *GraphQLDeferResponse, w DeferResponseWriter) {
+	t.Helper()
+	defer func() {
+		if p := recover(); p != nil {
+			t.Fatalf("panic: %v\n%s", p, debug.Stack())
+		}
+	}()
+	_, err := r.ResolveGraphQLDeferResponse(ctx, response, w)
+	require.NoError(t, err)
+}
+
+// legacyAssertFrames checks that each frame is valid JSON, that the frames equal want, and that the stream completed.
+func legacyAssertFrames(t *testing.T, w *testDeferWriter, want ...string) {
+	t.Helper()
+	for i, p := range w.payloads {
+		assert.True(t, json.Valid([]byte(p)), "frame %d is not valid JSON: %s", i, p)
+	}
+	assert.Equal(t, compactFrames(t, want...), w.payloads)
+	assert.True(t, w.complete, "the stream did not complete")
+}
+
+// legacyItems returns every incremental item of a legacy stream as compact JSON, in the order of the stream,
+// so that a test does not depend on how items are grouped into frames.
+// It also checks that only the last frame has hasNext:false.
+func legacyItems(t *testing.T, payloads []string) []string {
+	t.Helper()
+	var items []string
+	for i, p := range payloads {
+		var frame struct {
+			HasNext     bool              `json:"hasNext"`
+			Incremental []json.RawMessage `json:"incremental"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(p), &frame))
+		require.Equal(t, i < len(payloads)-1, frame.HasNext, "frame %d: %s", i, p)
+		if i == 0 {
+			continue
+		}
+		for _, it := range frame.Incremental {
+			items = append(items, string(it))
+		}
+	}
+	return items
+}
+
+// holdGroup makes the fetch of group wait until release is called.
+func holdGroup(group *DeferFetchGroup) (release func()) {
+	fetch := group.Fetches.Item.Fetch.(*SingleFetch)
+	held := newBlockingDataSource(fetch.DataSource.(*_fakeDataSource).data)
+	fetch.DataSource = held
+	return held.Release
+}
+
+// releaseWriter is a testDeferWriter that calls release when the first deferred frame is written.
+type releaseWriter struct {
+	testDeferWriter
+
+	release func()
+}
+
+func (w *releaseWriter) Flush(final bool) error {
+	err := w.testDeferWriter.Flush(final)
+	w.mu.Lock()
+	written := len(w.payloads)
+	w.mu.Unlock()
+	if written == 2 {
+		w.release()
+	}
+	return err
+}
+
+func errorGroup(subgraphJSON string) *DeferFetchGroup {
+	return &DeferFetchGroup{
+		DeferID: 1,
+		Fetches: Single(&SingleFetch{
+			FetchConfiguration: FetchConfiguration{
+				DataSource: FakeDataSource(subgraphJSON),
+				PostProcessing: PostProcessingConfiguration{
+					SelectResponseDataPath:   []string{"data"},
+					SelectResponseErrorsPath: []string{"errors"},
+				},
+			},
+		}),
+	}
+}
+
+// countingAuthorizer counts the calls to AuthorizeObjectField.
+type countingAuthorizer struct {
+	deferTestAuthorizer
+
+	calls atomic.Int32
+}
+
+func (a *countingAuthorizer) AuthorizeObjectField(ctx *Context, dataSourceID string, data json.RawMessage, coordinate GraphCoordinate) (*AuthorizationDeny, error) {
+	a.calls.Add(1)
+	return a.deferTestAuthorizer.AuthorizeObjectField(ctx, dataSourceID, data, coordinate)
+}
+
+// passThroughResolver keeps the message and path of subgraph errors.
+func passThroughResolver(t *testing.T) *Resolver {
+	return New(t.Context(), ResolverOptions{
+		MaxConcurrency:               1024,
+		PropagateSubgraphErrors:      true,
+		SubgraphErrorPropagationMode: SubgraphErrorPropagationModePassThrough,
+		AsyncErrorWriter:             &TestErrorWriter{},
+	})
+}
+
+// failingGroup fetches from "ds". A rate limiter that fails "ds" makes it fail.
+func failingGroup(deferID int) *DeferFetchGroup {
+	return &DeferFetchGroup{
+		DeferID: deferID,
+		Fetches: Single(&SingleFetch{
+			FetchConfiguration: FetchConfiguration{DataSource: FakeDataSource(`{}`)},
+			Info:               &FetchInfo{DataSourceID: "ds", DataSourceName: "ds"},
+		}),
+	}
+}
+
+// legacyKidsResponse builds
+//
+//	{
+//	  items {
+//	    id
+//	    ... @defer(label: "outer") {
+//	      meta { note }   # meta: Meta!
+//	      kids {          # kids: [Item], or [Item!]! when strict
+//	        id
+//	        ... @defer(label: "inner") { rating }
+//	      }
+//	    }
+//	  }
+//	}
+func legacyKidsResponse(data string, strict bool) *GraphQLDeferResponse {
+	return &GraphQLDeferResponse{
+		DeferDescriptors: map[int]DeferDescriptor{
+			1: {ID: 1, Label: "outer", Path: []string{"items"}},
+			2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"items"}},
+		},
+		DeferTree: DeferSequence(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
+		Response: &GraphQLResponse{
+			Info:    deferQueryInfo(),
+			Fetches: simpleFetch(data),
+			Data: &Object{Nullable: true, Fields: []*Field{{
+				Name: []byte("items"),
+				Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{Nullable: true, Fields: []*Field{
+					{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+					deferredField("meta", 1, &Object{Path: []string{"meta"}, Fields: []*Field{
+						deferredField("note", 1, &String{Path: []string{"note"}, Nullable: true}, nil),
+					}}, nil),
+					deferredField("kids", 1, &Array{Path: []string{"kids"}, Nullable: !strict, Item: &Object{Nullable: !strict, Fields: []*Field{
+						deferredField("id", 1, &String{Path: []string{"id"}}, nil),
+						deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+					}}}, nil),
+				}}},
+			}}},
+		},
+	}
+}
+
+// legacyMatrixResponse builds
+//
+//	{
+//	  matrix {   # matrix: [[Item]]
+//	    id
+//	    ... @defer(label: "outer") {
+//	      name   # name: String!
+//	      ... @defer(label: "inner") { rating }
+//	    }
+//	  }
+//	}
+//
+// Element matrix[0][1] has no name.
+func legacyMatrixResponse() *GraphQLDeferResponse {
+	return &GraphQLDeferResponse{
+		DeferDescriptors: map[int]DeferDescriptor{
+			1: {ID: 1, Label: "outer", Path: []string{"matrix"}},
+			2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"matrix"}},
+		},
+		DeferTree: DeferSequence(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
+		Response: &GraphQLResponse{
+			Info: deferQueryInfo(),
+			Fetches: simpleFetch(`{
+				"matrix": [
+					[{"id": "1", "name": "N1", "rating": 1}, {"id": "2", "rating": 2}],
+					[{"id": "3", "name": "N3", "rating": 3}]
+				]
+			}`),
+			Data: &Object{Nullable: true, Fields: []*Field{{
+				Name: []byte("matrix"),
+				Value: &Array{Path: []string{"matrix"}, Nullable: true, Item: &Array{Nullable: true, Item: &Object{
+					Nullable: true,
+					Fields: []*Field{
+						{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+						deferredField("name", 1, &String{Path: []string{"name"}}, nil),
+						deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+					},
+				}}},
+			}}},
+		},
+	}
+}
+
+// legacySameDeferResponse builds
+//
+//	{
+//	  user {
+//	    name
+//	    info { email }
+//	    ... @defer(label: "d") {
+//	      title            # title: String!, missing in the data
+//	      info { phone }
+//	    }
+//	  }
+//	}
+//
+// info is also selected outside the defer, so the defer has two anchors: user and user.info.
+// The deferred fetch returns an error at user.info.phone.
+func legacySameDeferResponse() *GraphQLDeferResponse {
+	return &GraphQLDeferResponse{
+		DeferDescriptors: map[int]DeferDescriptor{1: {ID: 1, Label: "d", Path: []string{"user"}}},
+		DeferTree: DeferSingle(errorGroup(`{
+			"data": {},
+			"errors": [{"message": "bad phone", "path": ["user", "info", "phone"]}]
+		}`)),
+		Response: &GraphQLResponse{
+			Info:    deferQueryInfo(),
+			Fetches: simpleFetch(`{"user": {"name": "Black", "info": {"email": "e"}}}`),
+			Data: &Object{Nullable: true, Fields: []*Field{{
+				Name: []byte("user"),
+				Value: &Object{Path: []string{"user"}, Nullable: true, Fields: []*Field{
+					{Name: []byte("name"), Value: &String{Path: []string{"name"}}},
+					{Name: []byte("info"), Value: &Object{Path: []string{"info"}, Nullable: true, Fields: []*Field{
+						{Name: []byte("email"), Value: &String{Path: []string{"email"}}},
+						deferredField("phone", 1, &String{Path: []string{"phone"}, Nullable: true}, nil),
+					}}},
+					deferredField("title", 1, &String{Path: []string{"title"}}, nil),
+				}},
+			}}},
+		},
+	}
+}
+
+// legacyDeniedParentResponse builds
+//
+//	{
+//	  item {
+//	    id
+//	    ... @defer(label: "outer") {
+//	      secret {   # secret: Secret!, with an authorization rule
+//	        name
+//	        ... @defer(label: "inner") { code }
+//	      }
+//	      ... @defer(label: "late") { extra }
+//	    }
+//	  }
+//	}
+//
+// late runs after inner.
+func legacyDeniedParentResponse() *GraphQLDeferResponse {
+	info := &FieldInfo{
+		Name:                 "secret",
+		HasAuthorizationRule: true,
+		Source:               TypeFieldSource{IDs: []string{"ds"}, Names: []string{"ds"}},
+	}
+	return &GraphQLDeferResponse{
+		DeferDescriptors: map[int]DeferDescriptor{
+			1: {ID: 1, Label: "outer", Path: []string{"item"}},
+			2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"item", "secret"}},
+			3: {ID: 3, ParentID: 1, Label: "late", Path: []string{"item"}},
+		},
+		DeferTree: DeferSequence(
+			DeferSingle(simpleGroup(1, `{}`)),
+			DeferSingle(simpleGroup(2, `{}`)),
+			DeferSingle(simpleGroup(3, `{}`)),
+		),
+		Response: &GraphQLResponse{
+			Info:    deferQueryInfo(),
+			Fetches: simpleFetch(`{"item": {"id": "1", "secret": {"name": "n", "code": "LEAKED"}, "extra": "x"}}`),
+			Data: &Object{Nullable: true, Fields: []*Field{{
+				Name: []byte("item"),
+				Value: &Object{Path: []string{"item"}, Nullable: true, Fields: []*Field{
+					{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+					deferredField("secret", 1, &Object{Path: []string{"secret"}, Fields: []*Field{
+						deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, nil),
+						deferredField("code", 2, &String{Path: []string{"code"}, Nullable: true}, nil),
+					}}, info),
+					deferredField("extra", 3, &String{Path: []string{"extra"}, Nullable: true}, nil),
+				}},
+			}}},
+		},
+	}
+}
+
+// legacyHardErrorResponse builds
+//
+//	{
+//	  items {
+//	    id
+//	    ... @defer(label: "outer") {
+//	      name
+//	      ... @defer(label: "inner") { rating }
+//	    }
+//	  }
+//	}
+//
+// The fetch of outer fails with a hard error.
+func legacyHardErrorResponse() *GraphQLDeferResponse {
+	return &GraphQLDeferResponse{
+		DeferDescriptors: map[int]DeferDescriptor{
+			1: {ID: 1, Label: "outer", Path: []string{"items"}},
+			2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"items"}},
+		},
+		DeferTree: DeferSequence(DeferSingle(failingGroup(1)), DeferSingle(simpleGroup(2, `{}`))),
+		Response: &GraphQLResponse{
+			Info:    deferQueryInfo(),
+			Fetches: simpleFetch(`{"items": [{"id": "1", "rating": 1}, {"id": "2", "rating": 2}]}`),
+			Data: &Object{Nullable: true, Fields: []*Field{{
+				Name: []byte("items"),
+				Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{
+					Nullable: true,
+					Fields: []*Field{
+						{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+						deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, nil),
+						deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+					},
+				}},
+			}}},
+		},
+	}
+}
+
+// legacyAuthErrorResponse builds
+//
+//	{
+//	  items {
+//	    id
+//	    ... @defer(label: "a") { secret }   # secret has an authorization rule
+//	    ... @defer(label: "b") { score }
+//	  }
+//	}
+//
+// items has three elements. The fetch of b waits until the frame of a is written.
+func legacyAuthErrorResponse() (*GraphQLDeferResponse, *releaseWriter) {
+	info := &FieldInfo{
+		Name:                 "secret",
+		HasAuthorizationRule: true,
+		Source:               TypeFieldSource{IDs: []string{"ds"}, Names: []string{"ds"}},
+	}
+	item := &Object{
+		Nullable: true,
+		Fields: []*Field{
+			{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+			deferredField("secret", 1, &String{Path: []string{"secret"}, Nullable: true}, info),
+			deferredField("score", 2, &Integer{Path: []string{"score"}, Nullable: true}, nil),
+		},
+	}
+	a, b := simpleGroup(1, `{}`), simpleGroup(2, `{}`)
+	w := &releaseWriter{release: holdGroup(b)}
+	return &GraphQLDeferResponse{
+		DeferDescriptors: map[int]DeferDescriptor{
+			1: {ID: 1, Label: "a", Path: []string{"items"}},
+			2: {ID: 2, Label: "b", Path: []string{"items"}},
+		},
+		DeferTree: DeferParallel(DeferSingle(a), DeferSingle(b)),
+		Response: &GraphQLResponse{
+			Info: deferQueryInfo(),
+			Fetches: simpleFetch(`{
+				"items": [
+					{"id": "1", "secret": "s1", "score": 1},
+					{"id": "2", "secret": "s2", "score": 2},
+					{"id": "3", "secret": "s3", "score": 3}
+				]
+			}`),
+			Data: &Object{Nullable: true, Fields: []*Field{{
+				Name:  []byte("items"),
+				Value: &Array{Path: []string{"items"}, Nullable: true, Item: item},
+			}}},
+		},
+	}, w
+}
+
+func TestLegacyDeferRules(t *testing.T) {
+	t.Parallel()
+
+	// Control for P01: both items are healthy.
+	t.Run("C1 control: two healthy items", func(t *testing.T) {
+		t.Parallel()
+		response := itemsDeferResponse(`{
+			"items": [{"id": "1", "name": "A"}, {"id": "2", "name": "B"}]
+		}`, simpleGroup(1, `{}`), true, false)
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{"data": {"name": "A"}, "path": ["items", 0], "label": "d"},
+					{"data": {"name": "B"}, "path": ["items", 1], "label": "d"}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// Doc: "The required correction preserves the second item's deferred data."
+	t.Run("P01 per-item: one failed item keeps the healthy item", func(t *testing.T) {
+		t.Parallel()
+		response := itemsDeferResponse(`{
+			"items": [{"id": "1"}, {"id": "2", "name": "B"}]
+		}`, simpleGroup(1, `{}`), true, false)
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": null,
+						"path": ["items", 0],
+						"label": "d",
+						"errors": [
+							{
+								"message": "Cannot return null for non-nullable field 'Query.items.name'.",
+								"path": ["items", 0, "name"]
+							}
+						]
+					},
+					{"data": {"name": "B"}, "path": ["items", 1], "label": "d"}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// Doc: each failed item gets its own error, not the first failed item all of them.
+	t.Run("P06 errors: two failed items each get their own error", func(t *testing.T) {
+		t.Parallel()
+		response := itemsDeferResponse(`{
+			"items": [{"id": "1"}, {"id": "2"}, {"id": "3", "name": "C"}]
+		}`, simpleGroup(1, `{}`), true, false)
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": null,
+						"path": ["items", 0],
+						"label": "d",
+						"errors": [
+							{
+								"message": "Cannot return null for non-nullable field 'Query.items.name'.",
+								"path": ["items", 0, "name"]
+							}
+						]
+					},
+					{
+						"data": null,
+						"path": ["items", 1],
+						"label": "d",
+						"errors": [
+							{
+								"message": "Cannot return null for non-nullable field 'Query.items.name'.",
+								"path": ["items", 1, "name"]
+							}
+						]
+					},
+					{"data": {"name": "C"}, "path": ["items", 2], "label": "d"}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// Control for P02 with one item.
+	t.Run("C2 control: group error on a single item", func(t *testing.T) {
+		t.Parallel()
+		group := errorGroup(`{"data": {}, "errors": [{"message": "partial failure"}]}`)
+		response := itemsDeferResponse(`{"items": [{"id": "1", "name": "A"}]}`, group, true, true)
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": {"name": "A"},
+						"path": ["items", 0],
+						"label": "d",
+						"errors": [
+							{
+								"message": "Failed to fetch from Subgraph.",
+								"extensions": {"errors": [{"message": "partial failure"}]}
+							}
+						]
+					}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// Doc rule, kept on purpose: an error without a path goes on the first item.
+	t.Run("P02 errors: group error without a path goes on the first item only", func(t *testing.T) {
+		t.Parallel()
+		group := errorGroup(`{"data": {}, "errors": [{"message": "partial failure"}]}`)
+		response := itemsDeferResponse(`{
+			"items": [{"id": "1", "name": "A"}, {"id": "2", "name": "B"}, {"id": "3", "name": "C"}]
+		}`, group, true, true)
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": {"name": "A"},
+						"path": ["items", 0],
+						"label": "d",
+						"errors": [
+							{
+								"message": "Failed to fetch from Subgraph.",
+								"extensions": {"errors": [{"message": "partial failure"}]}
+							}
+						]
+					},
+					{"data": {"name": "B"}, "path": ["items", 1], "label": "d"},
+					{"data": {"name": "C"}, "path": ["items", 2], "label": "d"}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// Doc: "The required contract gives each item errors under its own path."
+	t.Run("P03 errors: an error with a path goes on its own item only", func(t *testing.T) {
+		t.Parallel()
+		group := errorGroup(`{"data": {}, "errors": [{"message": "bad B", "path": ["items", 1, "name"]}]}`)
+		response := itemsDeferResponse(`{
+			"items": [{"id": "1", "name": "A"}, {"id": "2", "name": null}]
+		}`, group, true, true)
+		w := &testDeferWriter{}
+		legacyRun(t, passThroughResolver(t), newLegacyDeferContext(), response, w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{"data": {"name": "A"}, "path": ["items", 0], "label": "d"},
+					{
+						"data": {"name": null},
+						"path": ["items", 1],
+						"label": "d",
+						"errors": [{"message": "bad B", "path": ["items", 1, "name"]}]
+					}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// The deferred fetch fails with no data.
+	// Each item gets {"name":null} and one error with the item path.
+	// graphql-js does the same, but with the field path.
+	t.Run("P04 fetch error on nullable fields in a list: each item keeps its object and gets its error", func(t *testing.T) {
+		t.Parallel()
+		response := itemsDeferResponse(`{"items": [{"id": "1"}, {"id": "2"}]}`, failingGroup(1), true, true)
+		ctx := newLegacyDeferContext()
+		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
+		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), ctx, response, w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": {"name": null},
+						"path": ["items", 0],
+						"label": "d",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 0]}]
+					},
+					{
+						"data": {"name": null},
+						"path": ["items", 1],
+						"label": "d",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 1]}]
+					}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// runSiblings runs
+	//
+	//	{
+	//	  <field> {
+	//	    id
+	//	    ... @defer(label: "a") { rating }   # rating: Int
+	//	    ... @defer(label: "b") { score }    # score: Int!
+	//	  }
+	//	}
+	//
+	// The groups a and b run in parallel.
+	// first names the defer whose frame comes first: the other fetch waits for that frame.
+	// An empty first leaves the order to the scheduler.
+	runSiblings := func(t *testing.T, field string, list bool, initialJSON, first string, a, b *DeferFetchGroup) []string {
+		t.Helper()
+		item := &Object{
+			Nullable: true,
+			Fields: []*Field{
+				{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+				deferredField("rating", 1, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+				deferredField("score", 2, &Integer{Path: []string{"score"}}, nil),
+			},
+		}
+		var value Node = item
+		if list {
+			value = &Array{Path: []string{field}, Nullable: true, Item: item}
+		} else {
+			item.Path = []string{field}
+		}
+		w := &releaseWriter{release: func() {}}
+		switch first {
+		case "a":
+			w.release = holdGroup(b)
+		case "b":
+			w.release = holdGroup(a)
+		}
+		response := &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{
+				1: {ID: 1, Label: "a", Path: []string{field}},
+				2: {ID: 2, Label: "b", Path: []string{field}},
+			},
+			DeferTree: DeferParallel(DeferSingle(a), DeferSingle(b)),
+			Response: &GraphQLResponse{
+				Info:    deferQueryInfo(),
+				Fetches: simpleFetch(initialJSON),
+				Data:    &Object{Nullable: true, Fields: []*Field{{Name: []byte(field), Value: value}}},
+			},
+		}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
+		return w.payloads
+	}
+	healthy := func() (*DeferFetchGroup, *DeferFetchGroup) { return simpleGroup(1, `{}`), simpleGroup(2, `{}`) }
+
+	// Control for P08 and P09: healthy data, in a list and on one object.
+	t.Run("C3 control: siblings with healthy data", func(t *testing.T) {
+		t.Parallel()
+		a, b := healthy()
+		got := runSiblings(t, "items", true, `{
+			"items": [{"id": "1", "rating": 1, "score": 10}, {"id": "2", "rating": 2, "score": 20}]
+		}`, "a", a, b)
+		assert.Equal(t, compactFrames(t,
+			`{"data": {"rating": 1}, "path": ["items", 0], "label": "a"}`,
+			`{"data": {"rating": 2}, "path": ["items", 1], "label": "a"}`,
+			`{"data": {"score": 10}, "path": ["items", 0], "label": "b"}`,
+			`{"data": {"score": 20}, "path": ["items", 1], "label": "b"}`,
+		), legacyItems(t, got))
+		a, b = healthy()
+		got = runSiblings(t, "item", false, `{"item": {"id": "2", "rating": 2, "score": 20}}`, "a", a, b)
+		assert.Equal(t, compactFrames(t,
+			`{"data": {"rating": 2}, "path": ["item"], "label": "a"}`,
+			`{"data": {"score": 20}, "path": ["item"], "label": "b"}`,
+		), legacyItems(t, got))
+	})
+
+	p08Initial := `{
+		"items": [
+			{"id": "1", "rating": 1, "score": 10},
+			{"id": "2", "rating": 2},
+			{"id": "3", "rating": 3, "score": 30}
+		]
+	}`
+	p08Failed := `{
+		"data": null,
+		"path": ["items", 1],
+		"label": "b",
+		"errors": [
+			{"message": "Cannot return null for non-nullable field 'Query.items.score'.", "path": ["items", 1, "score"]}
+		]
+	}`
+
+	t.Run("P08 siblings, a then b: one failed item fails only its own item of its own fragment", func(t *testing.T) {
+		t.Parallel()
+		a, b := healthy()
+		got := runSiblings(t, "items", true, p08Initial, "a", a, b)
+		assert.Equal(t, compactFrames(t,
+			`{"data": {"rating": 1}, "path": ["items", 0], "label": "a"}`,
+			`{"data": {"rating": 2}, "path": ["items", 1], "label": "a"}`,
+			`{"data": {"rating": 3}, "path": ["items", 2], "label": "a"}`,
+			`{"data": {"score": 10}, "path": ["items", 0], "label": "b"}`,
+			p08Failed,
+			`{"data": {"score": 30}, "path": ["items", 2], "label": "b"}`,
+		), legacyItems(t, got))
+	})
+
+	// As in graphql-js.
+	t.Run("P08 siblings, b then a: a keeps its data for the item that got data:null from b", func(t *testing.T) {
+		t.Parallel()
+		a, b := healthy()
+		got := runSiblings(t, "items", true, p08Initial, "b", a, b)
+		assert.Equal(t, compactFrames(t,
+			`{"data": {"score": 10}, "path": ["items", 0], "label": "b"}`,
+			p08Failed,
+			`{"data": {"score": 30}, "path": ["items", 2], "label": "b"}`,
+			`{"data": {"rating": 1}, "path": ["items", 0], "label": "a"}`,
+			`{"data": {"rating": 2}, "path": ["items", 1], "label": "a"}`,
+			`{"data": {"rating": 3}, "path": ["items", 2], "label": "a"}`,
+		), legacyItems(t, got))
+	})
+
+	p09Initial := `{"item": {"id": "2", "rating": 2}}`
+	p09Healthy := `{"data": {"rating": 2}, "path": ["item"], "label": "a"}`
+	p09Failed := `{
+		"data": null,
+		"path": ["item"],
+		"label": "b",
+		"errors": [
+			{"message": "Cannot return null for non-nullable field 'Query.item.score'.", "path": ["item", "score"]}
+		]
+	}`
+
+	t.Run("P09 siblings on one object, a then b: a failed fragment does not drop the healthy sibling", func(t *testing.T) {
+		t.Parallel()
+		a, b := healthy()
+		got := runSiblings(t, "item", false, p09Initial, "a", a, b)
+		assert.Equal(t, compactFrames(t, p09Healthy, p09Failed), legacyItems(t, got))
+	})
+
+	// Correct: matches graphql-js 17.0.0-alpha.2, the reference implementation of this format.
+	// A fragment that fails as a whole does not drop the data of other fragments.
+	t.Run("P09 siblings on one object, b then a: a keeps its data after b got data:null", func(t *testing.T) {
+		t.Parallel()
+		a, b := healthy()
+		got := runSiblings(t, "item", false, p09Initial, "b", a, b)
+		assert.Equal(t, compactFrames(t, p09Failed, p09Healthy), legacyItems(t, got))
+	})
+
+	// The siblings run in parallel, so each run must give one of the two answers above.
+	t.Run("P09 siblings on one object, in parallel: every run gives one of the two orders (50 runs)", func(t *testing.T) {
+		t.Parallel()
+		aFirst, bFirst := compactFrames(t, p09Healthy, p09Failed), compactFrames(t, p09Failed, p09Healthy)
+		wrong := 0
+		for range 50 {
+			a, b := healthy()
+			payloads := runSiblings(t, "item", false, p09Initial, "", a, b)
+			if got := legacyItems(t, payloads); !slices.Equal(aFirst, got) && !slices.Equal(bFirst, got) {
+				if wrong == 0 {
+					t.Logf("first wrong answer: %v", payloads)
+				}
+				wrong++
+			}
+		}
+		assert.Zero(t, wrong, "wrong answers out of 50")
+	})
+
+	// nestedResponse builds
+	//
+	//	{
+	//	  items {
+	//	    id
+	//	    ... @defer(label: "outer") {
+	//	      score   # score: Int!
+	//	      ... @defer(label: "inner") { rating }
+	//	    }
+	//	  }
+	//	}
+	nestedResponse := func(initialJSON string) *GraphQLDeferResponse {
+		return &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{
+				1: {ID: 1, Label: "outer", Path: []string{"items"}},
+				2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"items"}},
+			},
+			DeferTree: DeferSequence(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
+			Response: &GraphQLResponse{
+				Info:    deferQueryInfo(),
+				Fetches: simpleFetch(initialJSON),
+				Data: &Object{Nullable: true, Fields: []*Field{{
+					Name: []byte("items"),
+					Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{
+						Nullable: true,
+						Fields: []*Field{
+							{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+							deferredField("score", 1, &Integer{Path: []string{"score"}}, nil),
+							deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+						},
+					}},
+				}}},
+			},
+		}
+	}
+
+	// Control for P12: healthy data.
+	t.Run("C4 control: nested defers with healthy data", func(t *testing.T) {
+		t.Parallel()
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(),
+			nestedResponse(`{
+				"items": [{"id": "1", "score": 10, "rating": 1}, {"id": "2", "score": 20, "rating": 2}]
+			}`), w)
+		assert.Equal(t, compactFrames(t,
+			`{"data": {"score": 10}, "path": ["items", 0], "label": "outer"}`,
+			`{"data": {"score": 20}, "path": ["items", 1], "label": "outer"}`,
+			`{"data": {"rating": 1}, "path": ["items", 0], "label": "inner"}`,
+			`{"data": {"rating": 2}, "path": ["items", 1], "label": "inner"}`,
+		), legacyItems(t, w.payloads))
+	})
+
+	// As in graphql-js.
+	t.Run("P12 nested: an item that got data:null from the outer fragment keeps its inner data", func(t *testing.T) {
+		t.Parallel()
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(),
+			nestedResponse(`{"items": [{"id": "1", "rating": 1}, {"id": "2", "score": 20, "rating": 2}]}`), w)
+		assert.Equal(t, compactFrames(t,
+			`{
+				"data": null,
+				"path": ["items", 0],
+				"label": "outer",
+				"errors": [
+					{
+						"message": "Cannot return null for non-nullable field 'Query.items.score'.",
+						"path": ["items", 0, "score"]
+					}
+				]
+			}`,
+			`{"data": {"score": 20}, "path": ["items", 1], "label": "outer"}`,
+			`{"data": {"rating": 1}, "path": ["items", 0], "label": "inner"}`,
+			`{"data": {"rating": 2}, "path": ["items", 1], "label": "inner"}`,
+		), legacyItems(t, w.payloads))
+	})
+
+	// As in graphql-js.
+	t.Run("P10 single object: a failed fragment keeps its error", func(t *testing.T) {
+		t.Parallel()
+		response := &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{1: {ID: 1, Path: []string{"item"}}},
+			DeferTree:        DeferSingle(simpleGroup(1, `{}`)),
+			Response: &GraphQLResponse{
+				Info:    deferQueryInfo(),
+				Fetches: simpleFetch(`{"item": {"id": "2"}}`),
+				Data: &Object{Nullable: true, Fields: []*Field{{
+					Name: []byte("item"),
+					Value: &Object{Path: []string{"item"}, Nullable: true, Fields: []*Field{
+						{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+						deferredField("score", 1, &Integer{Path: []string{"score"}}, nil),
+					}},
+				}}},
+			},
+		}
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
+		assert.Equal(t, compactFrames(t,
+			`{
+				"data": null,
+				"path": ["item"],
+				"errors": [
+					{
+						"message": "Cannot return null for non-nullable field 'Query.item.score'.",
+						"path": ["item", "score"]
+					}
+				]
+			}`,
+		), legacyItems(t, w.payloads))
+	})
+
+	// R2: the failed object fails only its own item, and the data is not changed, so inner still gets it.
+	// An object in a list of lists is an anchor like any other.
+	t.Run("list of lists with a failed object", func(t *testing.T) {
+		t.Parallel()
+		t.Run("legacy", func(t *testing.T) {
+			t.Parallel()
+			w := &testDeferWriter{}
+			legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), legacyMatrixResponse(), w)
+			legacyAssertFrames(t, w,
+				`{"data": {"matrix": [[{"id": "1"}, {"id": "2"}], [{"id": "3"}]]}, "hasNext": true}`,
+				`{
+					"incremental": [
+						{"data": {"name": "N1"}, "path": ["matrix", 0, 0], "label": "outer"},
+						{
+							"data": null,
+							"path": ["matrix", 0, 1],
+							"label": "outer",
+							"errors": [
+								{
+									"message": "Cannot return null for non-nullable field 'Query.matrix.name'.",
+									"path": ["matrix", 0, 1, "name"]
+								}
+							]
+						},
+						{"data": {"name": "N3"}, "path": ["matrix", 1, 0], "label": "outer"}
+					],
+					"hasNext": true
+				}`,
+				`{
+					"incremental": [
+						{"data": {"rating": 1}, "path": ["matrix", 0, 0], "label": "inner"},
+						{"data": {"rating": 2}, "path": ["matrix", 0, 1], "label": "inner"},
+						{"data": {"rating": 3}, "path": ["matrix", 1, 0], "label": "inner"}
+					],
+					"hasNext": false
+				}`,
+			)
+		})
+		// v0.2 does not go through nested lists, so it writes no item.
+		t.Run("v0.2 control", func(t *testing.T) {
+			t.Parallel()
+			w := &testDeferWriter{}
+			legacyRun(t, newResolver(t.Context()), NewContext(context.Background()), legacyMatrixResponse(), w)
+			legacyAssertFrames(t, w,
+				`{
+					"data": {"matrix": [[{"id": "1"}, {"id": "2"}], [{"id": "3"}]]},
+					"pending": [{"id": "1", "path": ["matrix"], "label": "outer"}],
+					"hasNext": true
+				}`,
+				`{
+					"incremental": [],
+					"completed": [{"id": "1"}],
+					"pending": [{"id": "2", "path": ["matrix"], "label": "inner"}],
+					"hasNext": true
+				}`,
+				`{"incremental": [], "completed": [{"id": "2"}], "hasNext": false}`,
+			)
+		})
+	})
+
+	// R2b: in the inner frame, the bad spot of a failed outer item ends the walk of that object or list.
+	// Kids after it get no inner item.
+	t.Run("bad spot below a failed item", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name, data, err string
+			strict          bool
+		}{
+			{
+				name: "null non-null field before kids",
+				data: `{
+					"items": [
+						{"id": "1", "meta": {"note": "m1"}, "kids": [{"id": "11", "rating": 11}]},
+						{"id": "2", "meta": null, "kids": [{"id": "21", "rating": 21}, {"id": "22", "rating": 22}]}
+					]
+				}`,
+				err: `{
+					"message": "Cannot return null for non-nullable field 'Query.items.meta'.",
+					"path": ["items", 1, "meta"]
+				}`,
+			},
+			{
+				name: "null element in a non-null list",
+				data: `{
+					"items": [
+						{"id": "1", "meta": {"note": "m1"}, "kids": [{"id": "11", "rating": 11}]},
+						{"id": "2", "meta": {"note": "m2"}, "kids": [null, {"id": "22", "rating": 22}]}
+					]
+				}`,
+				err: `{
+					"message": "Cannot return null for non-nullable field 'Query.items.kids'.",
+					"path": ["items", 1, "kids", 0]
+				}`,
+				strict: true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				w := &testDeferWriter{}
+				legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), legacyKidsResponse(tc.data, tc.strict), w)
+				legacyAssertFrames(t, w,
+					`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+					`{
+						"incremental": [
+							{
+								"data": {"meta": {"note": "m1"}, "kids": [{"id": "11"}]},
+								"path": ["items", 0],
+								"label": "outer"
+							},
+							{"data": null, "path": ["items", 1], "label": "outer", "errors": [`+tc.err+`]}
+						],
+						"hasNext": true
+					}`,
+					`{
+						"incremental": [{"data": {"rating": 11}, "path": ["items", 0, "kids", 0], "label": "inner"}],
+						"hasNext": false
+					}`,
+				)
+			})
+		}
+	})
+
+	// R2b: no walk goes into the denied field, so inner sends no data.
+	// No walk nulls item either, so late keeps its item.
+	t.Run("child defer under a denied field", func(t *testing.T) {
+		t.Parallel()
+		t.Run("denied", func(t *testing.T) {
+			t.Parallel()
+			ctx := newLegacyDeferContext()
+			ctx.SetAuthorizer(&deferTestAuthorizer{denyOnField: "secret"})
+			w := &testDeferWriter{}
+			legacyRun(t, newResolver(t.Context()), ctx, legacyDeniedParentResponse(), w)
+			for i, p := range w.payloads {
+				assert.NotContains(t, p, "LEAKED", "frame %d", i)
+			}
+			legacyAssertFrames(t, w,
+				`{"data": {"item": {"id": "1"}}, "hasNext": true}`,
+				`{
+					"incremental": [
+						{
+							"data": null,
+							"path": ["item"],
+							"label": "outer",
+							"errors": [
+								{
+									"message": "Unauthorized to load field 'Query.item.secret', Reason: missing scope.",
+									"path": ["item", "secret"],
+									"extensions": {"code": "UNAUTHORIZED_FIELD_OR_TYPE"}
+								}
+							]
+						}
+					],
+					"hasNext": true
+				}`,
+				`{"hasNext": true}`,
+				`{"incremental": [{"data": {"extra": "x"}, "path": ["item"], "label": "late"}], "hasNext": false}`,
+			)
+		})
+		// Positive control: with nothing denied, inner sends code.
+		t.Run("allowed control", func(t *testing.T) {
+			t.Parallel()
+			ctx := newLegacyDeferContext()
+			ctx.SetAuthorizer(&deferTestAuthorizer{})
+			w := &testDeferWriter{}
+			legacyRun(t, newResolver(t.Context()), ctx, legacyDeniedParentResponse(), w)
+			legacyAssertFrames(t, w,
+				`{"data": {"item": {"id": "1"}}, "hasNext": true}`,
+				`{
+					"incremental": [{"data": {"secret": {"name": "n"}}, "path": ["item"], "label": "outer"}],
+					"hasNext": true
+				}`,
+				`{
+					"incremental": [{"data": {"code": "LEAKED"}, "path": ["item", "secret"], "label": "inner"}],
+					"hasNext": true
+				}`,
+				`{"incremental": [{"data": {"extra": "x"}, "path": ["item"], "label": "late"}], "hasNext": false}`,
+			)
+		})
+	})
+
+	// R2c: the item at user.info is dropped under the failed item at user.
+	// Its errors go on user, after the errors of user.
+	t.Run("nested item of the same defer under a failed item", func(t *testing.T) {
+		t.Parallel()
+		w := &testDeferWriter{}
+		legacyRun(t, passThroughResolver(t), newLegacyDeferContext(), legacySameDeferResponse(), w)
+		legacyAssertFrames(t, w,
+			`{"data": {"user": {"name": "Black", "info": {"email": "e"}}}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": null,
+						"path": ["user"],
+						"label": "d",
+						"errors": [
+							{
+								"message": "Cannot return null for non-nullable field 'Query.user.title'.",
+								"path": ["user", "title"]
+							},
+							{"message": "bad phone", "path": ["user", "info", "phone"]}
+						]
+					}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// R4: each item gets a copy of the hard error and renders from the data; the nested defer is cancelled.
+	t.Run("hard error with a nested defer", func(t *testing.T) {
+		t.Parallel()
+		ctx := newLegacyDeferContext()
+		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
+		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), ctx, legacyHardErrorResponse(), w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": {"name": null},
+						"path": ["items", 0],
+						"label": "outer",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 0]}]
+					},
+					{
+						"data": {"name": null},
+						"path": ["items", 1],
+						"label": "outer",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 1]}]
+					}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// R6: an authorizer error fails every item of a, goes on item 0, and the authorizer runs once.
+	// R2: the anchors stay in the data, so b keeps all three items.
+	// a and b run in parallel: a panic in a group stops the binary.
+	t.Run("authorizer error over three items", func(t *testing.T) {
+		t.Parallel()
+		response, w := legacyAuthErrorResponse()
+		auth := &countingAuthorizer{deferTestAuthorizer: deferTestAuthorizer{errOnField: "secret"}}
+		ctx := newLegacyDeferContext()
+		ctx.SetAuthorizer(auth)
+		legacyRun(t, newResolver(t.Context()), ctx, response, w)
+		legacyAssertFrames(t, &w.testDeferWriter,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": null,
+						"path": ["items", 0],
+						"label": "a",
+						"errors": [{"message": "authorizer hard error on secret"}]
+					},
+					{"data": null, "path": ["items", 1], "label": "a"},
+					{"data": null, "path": ["items", 2], "label": "a"}
+				],
+				"hasNext": true
+			}`,
+			`{
+				"incremental": [
+					{"data": {"score": 1}, "path": ["items", 0], "label": "b"},
+					{"data": {"score": 2}, "path": ["items", 1], "label": "b"},
+					{"data": {"score": 3}, "path": ["items", 2], "label": "b"}
+				],
+				"hasNext": false
+			}`,
+		)
+		assert.Equal(t, int32(1), auth.calls.Load(), "authorizer calls")
+	})
+
+	// R6: a render error fails every item of the frame and goes on the first item.
+	t.Run("render error", func(t *testing.T) {
+		t.Parallel()
+		response := itemsDeferResponse(`{
+			"items": [{"id": "1", "name": "A"}, {"id": "2", "name": "B"}]
+		}`, simpleGroup(1, `{}`), true, true)
+		// The field renderer needs the name of every rendered field.
+		fields := response.Response.Data.Fields[0].Value.(*Array).Item.(*Object).Fields
+		fields[0].Info, fields[1].Info = &FieldInfo{Name: "id"}, &FieldInfo{Name: "name"}
+		ctx := newLegacyDeferContext()
+		ctx.SetFieldValueRenderer(&deferTestFieldRenderer{errOnField: "name"})
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), ctx, response, w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": null,
+						"path": ["items", 0],
+						"label": "d",
+						"errors": [{"message": "field renderer error on name"}]
+					},
+					{"data": null, "path": ["items", 1], "label": "d"}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+}
