@@ -471,8 +471,8 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, hardErr 
 	r.out = out
 	r.printErr = nil
 	r.authorizationError = nil
-	legacy := r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy
-	if legacy {
+	legacyDefer := r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy
+	if legacyDefer {
 		r.startLegacyFrame(hardErr)
 	}
 
@@ -486,6 +486,10 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, hardErr 
 	r.deferItemDataNull = false
 
 	_ = r.walkObject(rootData, r.data)
+	if legacyDefer {
+		// An authorizer error outside an item fails the frame.
+		r.takeLegacyFragmentError()
+	}
 	if r.authorizationError != nil {
 		// Scope the authorizer error to this defer: record it as the fragment's
 		// error and route it to the completed-with-errors form, completing the
@@ -495,7 +499,8 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, hardErr 
 		r.deferItemDataNull = true
 	}
 
-	shouldSkipIncremental := r.deferItemDataNull || len(r.legacyFrame.fragErr) > 0
+	// The walk of a legacy frame already checked and wrote each item.
+	shouldSkipIncremental := r.deferItemDataNull || legacyDefer
 
 	// Second pass: render incremental data into a scratch buffer first so a
 	// render-phase error (e.g. a custom field-value renderer failing) never leaves
@@ -508,8 +513,6 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, hardErr 
 		// keeping the intermediate bytes on the engine's memory model.
 		scratch := arena.NewArenaBuffer(r.astjsonArena)
 		r.out = scratch
-		// Legacy items keep their data offsets in it.
-		r.legacyFrame.data = scratch
 
 		r.enableRender = true
 		r.deferIncrementalItemWritten = false
@@ -519,12 +522,8 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, hardErr 
 
 		r.out = savedOut
 		if r.printErr != nil {
-			if legacy {
-				r.takeLegacyFragmentError()
-			} else {
-				r.addError(r.printErr.Error(), nil)
-				r.printErr = nil
-			}
+			r.addError(r.printErr.Error(), nil)
+			r.printErr = nil
 			shouldSkipIncremental = true
 		} else {
 			incrementalItems = scratch.Bytes()
@@ -534,7 +533,7 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, hardErr 
 	// Direct children whose anchor survived the render are announced now (lazily)
 	// and scheduled by the caller; the rest are cancelled.
 	// In the legacy format, a failed fetch or a fragment error cancels all of them.
-	if !legacy || len(r.legacyFrame.hardErr) == 0 && len(r.legacyFrame.fragErr) == 0 {
+	if !legacyDefer || r.legacyFrame.hardErr == "" && r.legacyFrame.fragErr == "" {
 		liveChildren = r.liveChildDescriptors(r.currentDefer.ID)
 	}
 
@@ -545,8 +544,7 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, hardErr 
 	*outstanding += int64(len(liveChildren)) - 1
 	isLast := *outstanding == 0
 
-	if legacy {
-		r.legacyFrame.walking = false
+	if legacyDefer {
 		r.printLegacyDeferFrame(!isLast)
 		return liveChildren, r.printErr
 	}
@@ -1467,38 +1465,32 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 
 	renderFields, passThroughFields := r.collectDeferFields(obj)
 
-	item := -1
-	if len(renderFields) > 0 {
+	if len(renderFields) > 0 && r.legacyOutsideItem() {
+		if !r.walkLegacyItem(obj, value, renderFields) {
+			// The items of the same defer below a failed item are not sent.
+			return false
+		}
+	} else if len(renderFields) > 0 {
 		startedRender := false
-		walk, walkParent := true, parent
 
 		if !r.enableDeferRender {
 			r.enableDeferRender = true
 			startedRender = true
 
-			if r.legacyFrame.walking {
-				// A legacy item fails alone: a nil parent keeps its anchor in the data.
-				item, walk = r.openLegacyItem()
-				walkParent = nil
-			} else {
-				if r.enableRender && r.deferIncrementalItemWritten {
-					r.printBytes(comma)
-				}
+			if r.enableRender && r.deferIncrementalItemWritten {
+				r.printBytes(comma)
+			}
 
-				if r.currentDefer != nil {
-					r.printDeferEnvelopeOpen()
-				}
+			if r.currentDefer != nil {
+				r.printDeferEnvelopeOpen()
 			}
 		}
 
 		// render the initial batch of fields
-		hasErrors := walk && r.walkFields(obj, value, walkParent, walkFieldsFilter{renderFields: renderFields, passThrough: false, enabled: true})
+		hasErrors := r.walkFields(obj, value, parent, walkFieldsFilter{renderFields: renderFields, passThrough: false, enabled: true})
 
 		if startedRender {
-			if item >= 0 {
-				r.closeLegacyItem(item, walk, hasErrors)
-				hasErrors = false
-			} else if r.currentDefer != nil {
+			if r.currentDefer != nil {
 				if !r.enableRender && hasErrors {
 					// Pre-walk: null propagated through a non-nullable chain; signal render pass.
 					r.deferItemDataNull = true
@@ -1516,12 +1508,9 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 
 	// we do not search for the other fields when defer is 0 because it is impossible to have non-deferred fields under the deferred parent
 	if r.currentDefer != nil && len(passThroughFields) > 0 {
-		if r.legacyOutsideItem() {
-			r.walkLegacyPassThrough(obj, value, parent, passThroughFields, item)
-			return false
-		}
 		// look for additional nested fields which may have matching defer id
-		if r.walkFields(obj, value, parent, walkFieldsFilter{passThroughFields: passThroughFields, passThrough: true, enabled: true}) {
+		// Outside a legacy item, an error ends the walk of this object only.
+		if r.walkFields(obj, value, parent, walkFieldsFilter{passThroughFields: passThroughFields, passThrough: true, enabled: true}) && !r.legacyOutsideItem() {
 			return true
 		}
 	}
@@ -1742,34 +1731,34 @@ func (r *Resolvable) shouldSkipFieldByTypeCondition(field *Field) bool {
 }
 
 func (r *Resolvable) authorizeField(value *astjson.Value, field *Field) (skipField bool) {
-	if r.legacyOutsideItem() {
-		return r.legacyFieldDenied(value, field)
+	if field.Info == nil {
+		return false
 	}
-	result, authErr := r.decideField(value, field)
+	if !field.Info.HasAuthorizationRule {
+		return false
+	}
+	if r.ctx.authorizer == nil && !r.authorization.preFetchEnabled() {
+		return false
+	}
+	if len(field.Info.Source.IDs) == 0 {
+		return false
+	}
+	dataSourceID := field.Info.Source.IDs[0]
+	dataSourceName := field.Info.Source.Names[0]
+	gc := r.fieldAuthorizationCoordinate(value, field)
+	result, authErr := r.authorization.decide(value, dataSourceID, gc)
 	if authErr != nil {
 		r.authorizationError = authErr
 		return true
 	}
 	if result != nil {
 		r.addRejectFieldError(result.Reason, DataSourceInfo{
-			ID:   field.Info.Source.IDs[0],
-			Name: field.Info.Source.Names[0],
+			ID:   dataSourceID,
+			Name: dataSourceName,
 		}, field)
 		return true
 	}
 	return false
-}
-
-// decideField asks the authorizer about field of the object value.
-// It adds no error. A field with nothing to check gets no deny and no error.
-func (r *Resolvable) decideField(value *astjson.Value, field *Field) (*AuthorizationDeny, error) {
-	if field.Info == nil || !field.Info.HasAuthorizationRule || len(field.Info.Source.IDs) == 0 {
-		return nil, nil
-	}
-	if r.ctx.authorizer == nil && !r.authorization.preFetchEnabled() {
-		return nil, nil
-	}
-	return r.authorization.decide(value, field.Info.Source.IDs[0], r.fieldAuthorizationCoordinate(value, field))
 }
 
 // fieldAuthorizationCoordinate derives the graph coordinate under which authorization

@@ -1,7 +1,6 @@
 package resolve
 
 import (
-	"slices"
 	"strconv"
 
 	"github.com/wundergraph/astjson"
@@ -11,130 +10,80 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 )
 
-// This file writes defer frames in the deferSpec=20220824 format:
-// `{"incremental":[item,...],"hasNext":b}`, where each item is
-// `{"data":...,"path":[...],"label":"l","errors":[...]}` for one anchor object of the defer.
+// This file writes defer frames in the deferSpec=20220824 format. A frame looks like this:
 //
-// The frame runs the two passes of ResolveDeferBatch. At each anchor, the check pass adds an item
-// and checks it; the write pass writes the data of an item that passed. A failed item fails alone.
-// Outside an item the walk only reads the data. An object in a list of lists is an anchor like any other.
-// The items (data, path, label, errors) are written after the walk, when all items are known.
+//	{
+//	  "incremental": [
+//	    {"data": {"name": "A"}, "path": ["items", 0], "label": "d"},
+//	    {"data": null, "path": ["items", 1], "label": "d", "errors": [...]}
+//	  ],
+//	  "hasNext": false
+//	}
+//
+// It is a frame of the query
+//
+//	{ items { id ... @defer(label: "d") { name } } }
+//
+// An anchor is an object in the data that the deferred fragment is on.
+// Here each object in items is an anchor.
+// The frame has one item for each anchor, and "path" is the full path of the anchor, with the list indices.
+// "label" and "errors" are left out when empty.
+// A frame with no item has only "hasNext".
+//
+// The frame walks the data once. Each anchor is resolved on its own, like a whole defer in v0.2:
+// a check walk of its deferred fields, then a write walk if the check passed.
+// So a failed item fails alone, and it keeps its anchor in the data.
+// Outside an item the walk only reads the data.
 
 // legacyDeferFrame holds the items of one frame. The Resolvable reuses it for every frame.
 type legacyDeferFrame struct {
+	// items holds one item for each anchor, in the order of the walk.
 	items []legacyDeferItem
 	// paths holds the item paths back to back.
 	paths []fastjsonext.PathElement
-	// data is the buffer of the write pass; it holds the item data back to back.
-	data *arena.Buffer
-	// next is the item that the write pass finds next.
-	next int
+	// dataBuf holds the data of all items back to back.
+	dataBuf *arena.Buffer
 
 	// fetchErrs are the loader errors of the group.
 	fetchErrs []*astjson.Value
-	// fetchErrNext links the fetch errors of one item in order; -1 ends the list.
-	fetchErrNext []int
+	// hardErr is the message of a failed group fetch; every item gets a copy.
+	hardErr string
+	// fragErr is the message of the first error returned by the authorizer or the field value renderer.
+	// A denied field is not such an error: it is an error of its own item.
+	// With fragErr, every item of the frame is written as null, and the first item gets this error.
+	fragErr string
 
-	// hardErr is the JSON message of a failed group fetch; every written item gets a copy.
-	hardErr []byte
-	// fragErr is the JSON message of the first authorizer or render error; it fails every item.
-	fragErr []byte
-
-	// walking is set while the walk of the frame runs.
-	walking bool
-	// inItem is set below an item: the items found there are nested.
-	inItem bool
-	// inFailed is set below a failed item: anchors there are only listed.
-	inFailed bool
-
-	// itemByPath maps the path key of each item to the item.
-	// It is built only when a fetch error has a path.
 	itemByPath map[string]int
 	keyBuf     []byte
 }
 
 type legacyDeferItem struct {
-	pathStart, pathEnd int
-	dataStart, dataEnd int
-	// ownStart and ownEnd index the errors of the item check in r.errors.
-	ownStart, ownEnd int
-	// nested marks an item inside another item of the same defer.
-	nested bool
-	// end is the index after the last item inside this one.
-	end int
-	// firstFetchErr is the first fetch error of the item, or -1.
-	firstFetchErr int
-	failed        bool
-	// dropped marks an item below a failed item.
-	// It is not written; its errors go to the written item that holds it.
-	dropped bool
+	// path is a copy of the anchor path, saved when the walk finds the anchor.
+	// The item is printed after the walk, when r.path points elsewhere.
+	path []fastjsonext.PathElement
+
+	// data is the written data of the item, or nil when the item is null.
+	// It is a part of the frame dataBuf. dataBuf only grows, so these bytes do not change.
+	data []byte
+
+	// errs is the list of the item errors, or nil when there are none.
+	errs *astjson.Value
 }
 
 func (f *legacyDeferFrame) reset() {
 	f.items = f.items[:0]
 	f.paths = f.paths[:0]
-	f.data = nil
-	f.next = 0
+	f.dataBuf = nil
 	f.fetchErrs = nil
-	f.hardErr = f.hardErr[:0]
-	f.fragErr = f.fragErr[:0]
-	f.walking = false
-	f.inItem = false
-	f.inFailed = false
-}
-
-// listOnly reports whether anchors are only listed, with no check and no data.
-func (f *legacyDeferFrame) listOnly() bool {
-	return f.inFailed || len(f.fragErr) > 0
-}
-
-// fail records the first fragment error.
-func (f *legacyDeferFrame) fail(message string) {
-	if len(f.fragErr) == 0 {
-		f.fragErr = appendJSONString(f.fragErr, message)
-	}
-}
-
-// written reports whether item k is written to the frame.
-// After a fragment error only the outermost items are written.
-func (f *legacyDeferFrame) written(k int) bool {
-	it := &f.items[k]
-	return !it.nested || (len(f.fragErr) == 0 && !it.dropped)
-}
-
-func (f *legacyDeferFrame) addItem(path []fastjsonext.PathElement) int {
-	start := len(f.paths)
-	f.paths = append(f.paths, path...)
-	f.items = append(f.items, legacyDeferItem{
-		pathStart:     start,
-		pathEnd:       len(f.paths),
-		end:           len(f.items) + 1,
-		nested:        f.inItem,
-		firstFetchErr: -1,
-		dropped:       f.inFailed,
-	})
-	return len(f.items) - 1
-}
-
-func (f *legacyDeferFrame) itemPath(k int) []fastjsonext.PathElement {
-	return f.paths[f.items[k].pathStart:f.items[k].pathEnd]
-}
-
-// enter makes the items found below item k nested in it.
-func (f *legacyDeferFrame) enter(k int) {
-	f.inItem = true
-	f.inFailed = f.inFailed || f.items[k].failed
-}
-
-// appendJSONString appends s as a JSON string.
-func appendJSONString(dst []byte, s string) []byte {
-	return astjson.StringValue(nil, s).MarshalTo(dst)
+	f.hardErr = ""
+	f.fragErr = ""
 }
 
 // legacyOutsideItem reports whether the walk of a legacy frame is outside an item.
-// There it only reads the data: an error nulls nothing and ends the walk of that object or list.
 func (r *Resolvable) legacyOutsideItem() bool {
-	return r.legacyFrame.walking && !r.enableDeferRender
+	return r.currentDefer != nil &&
+		r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy &&
+		!r.enableDeferRender
 }
 
 // startLegacyFrame starts the frame of r.currentDefer.
@@ -142,129 +91,93 @@ func (r *Resolvable) legacyOutsideItem() bool {
 func (r *Resolvable) startLegacyFrame(hardErr string) {
 	f := &r.legacyFrame
 	f.reset()
-	if hardErr != "" {
-		f.hardErr = appendJSONString(f.hardErr, hardErr)
-	} else {
+	f.dataBuf = arena.NewArenaBuffer(r.astjsonArena)
+	f.hardErr = hardErr
+	if hardErr == "" {
 		f.fetchErrs = r.errors.GetArray()
 	}
-	// From here on, r.errors holds the errors of the item checks.
-	// Errors added outside an item are in no item range, so they are not written.
-	r.errors = nil
-	f.walking = true
 }
 
-// openLegacyItem starts the item of an anchor and reports whether the walk goes into its deferred fields.
-// The check pass adds the item. The write pass starts the data of an item that passed.
-func (r *Resolvable) openLegacyItem() (k int, walk bool) {
+// walkLegacyItem adds the item of the anchor obj, whose data is value, and reports whether it has data.
+func (r *Resolvable) walkLegacyItem(obj *Object, value *astjson.Value, fields map[int]struct{}) bool {
 	f := &r.legacyFrame
-	if r.enableRender {
-		k = f.next
-		f.next++
-		if f.items[k].failed || !f.written(k) {
-			return k, false
+	start := len(f.paths)
+	f.paths = append(f.paths, r.path...)
+	it := legacyDeferItem{path: f.paths[start:]}
+	// After a fragment error the items are only listed.
+	if f.fragErr == "" {
+		r.errors = nil
+		if f.hardErr != "" {
+			r.addError(f.hardErr, nil)
 		}
-		f.items[k].dataStart = f.data.Len()
-		r.printBytes(lBrace)
-		return k, true
+		// The root item of a failed fetch is null.
+		if f.hardErr == "" || len(r.path) > 0 {
+			r.enableDeferRender = true
+			it.data = r.walkLegacyItemFields(obj, value, fields)
+			r.enableDeferRender = false
+		}
+		it.errs, r.errors = r.errors, nil
 	}
-	k = f.addItem(r.path)
-	if f.listOnly() {
-		return k, false
-	}
-	if len(f.hardErr) > 0 && len(r.path) == 0 {
-		// The root item of a failed fetch is null and not checked.
-		f.items[k].failed = true
-		return k, false
-	}
-	f.items[k].ownStart = r.errorCount()
-	return k, true
+	f.items = append(f.items, it)
+	return it.data != nil
 }
 
-// closeLegacyItem ends item k. walked tells whether the walk went into it, and failed whether its check failed.
-func (r *Resolvable) closeLegacyItem(k int, walked, failed bool) {
+// walkLegacyItemFields checks the deferred fields and then writes them if the check passed.
+// It returns the written data, or nil when the item is null.
+// A nil parent keeps the anchor in the data.
+func (r *Resolvable) walkLegacyItemFields(obj *Object, value *astjson.Value, fields map[int]struct{}) []byte {
+	filter := walkFieldsFilter{renderFields: fields, enabled: true}
+	failed := r.walkFields(obj, value, nil, filter)
+	if r.takeLegacyFragmentError() || failed {
+		return nil
+	}
 	f := &r.legacyFrame
-	if !walked {
-		return
+	out := r.out
+	r.out, r.enableRender = f.dataBuf, true
+	start := f.dataBuf.Len()
+	r.printBytes(lBrace)
+	r.walkFields(obj, value, nil, filter)
+	r.printBytes(rBrace)
+	r.out, r.enableRender = out, false
+	if r.takeLegacyFragmentError() {
+		return nil
 	}
-	it := &f.items[k]
-	if r.enableRender {
-		r.printBytes(rBrace)
-		it.dataEnd = f.data.Len()
-		return
-	}
-	it.ownEnd = r.errorCount()
-	it.failed = failed || r.authorizationError != nil
-	r.takeLegacyFragmentError()
-}
-
-// walkLegacyPassThrough walks the fields that lead to other anchors, outside an item.
-// The anchors found below item k are nested in it.
-// An error ends the walk of this object only, so its result is not used.
-func (r *Resolvable) walkLegacyPassThrough(obj *Object, value, parent *astjson.Value, passThrough map[int]struct{}, k int) {
-	f := &r.legacyFrame
-	inItem, inFailed := f.inItem, f.inFailed
-	if k >= 0 {
-		f.enter(k)
-	}
-	r.walkFields(obj, value, parent, walkFieldsFilter{passThroughFields: passThrough, passThrough: true, enabled: true})
-	if k >= 0 && !r.enableRender {
-		f.items[k].end = len(f.items)
-	}
-	f.inItem, f.inFailed = inItem, inFailed
-}
-
-// legacyFieldDenied asks the authorizer whether field is denied. It adds no error.
-// An authorizer error is a fragment error.
-// When anchors are only listed, it reads only cached decisions and does not call the authorizer.
-func (r *Resolvable) legacyFieldDenied(value *astjson.Value, field *Field) bool {
-	if r.legacyFrame.listOnly() {
-		return r.fieldHasDenyDecision(value, field)
-	}
-	deny, err := r.decideField(value, field)
-	if err != nil {
-		r.legacyFrame.fail(err.Error())
-		return false
-	}
-	return deny != nil
+	return f.dataBuf.Bytes()[start:]
 }
 
 // takeLegacyFragmentError moves an authorizer or render error into the frame and reports it.
 func (r *Resolvable) takeLegacyFragmentError() bool {
-	switch {
-	case r.authorizationError != nil:
-		r.legacyFrame.fail(r.authorizationError.Error())
-		r.authorizationError = nil
-	case r.printErr != nil:
-		r.legacyFrame.fail(r.printErr.Error())
-		r.printErr = nil
-	default:
+	err := r.authorizationError
+	if err == nil {
+		err = r.printErr
+	}
+	if err == nil {
 		return false
 	}
+	if r.legacyFrame.fragErr == "" {
+		r.legacyFrame.fragErr = err.Error()
+	}
+	r.authorizationError, r.printErr = nil, nil
 	return true
-}
-
-func (r *Resolvable) errorCount() int {
-	return len(r.errors.GetArray())
 }
 
 // printLegacyDeferFrame writes `{"incremental":[...],"hasNext":b}`, or `{"hasNext":b}` with no item.
 // With no item, the errors are dropped: the format has no other place for them.
 func (r *Resolvable) printLegacyDeferFrame(hasNext bool) {
 	f := &r.legacyFrame
-	f.placeFetchErrors()
 	r.printBytes(lBrace)
 	if len(f.items) > 0 {
+		r.placeLegacyFetchErrors()
+		if f.fragErr != "" {
+			r.appendLegacyError(&f.items[0], fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.fragErr, nil))
+		}
 		r.printLegacyKey(literalIncremental)
 		r.printBytes(lBrack)
 		for k := range f.items {
-			if !f.written(k) {
-				continue
-			}
-			// Item 0 is always written.
 			if k > 0 {
 				r.printBytes(comma)
 			}
-			r.printLegacyDeferItem(k)
+			r.printLegacyDeferItem(&f.items[k])
 		}
 		r.printBytes(rBrack)
 		r.printBytes(comma)
@@ -274,87 +187,28 @@ func (r *Resolvable) printLegacyDeferFrame(hasNext bool) {
 }
 
 // printLegacyDeferItem writes `{"data":...,"path":[...],"label":"l","errors":[...]}`.
-// The errors come in this order: the copy of a failed fetch, the fetch errors, the errors of the check,
-// the errors of the items inside it that are not written, and on item 0 the fragment error.
-func (r *Resolvable) printLegacyDeferItem(k int) {
+func (r *Resolvable) printLegacyDeferItem(it *legacyDeferItem) {
 	f := &r.legacyFrame
-	it := &f.items[k]
-	path := f.itemPath(k)
 	r.printBytes(lBrace)
 	r.printLegacyKey(literalData)
-	if it.failed || len(f.fragErr) > 0 {
-		r.printBytes(null)
+	if it.data != nil && f.fragErr == "" {
+		r.printBytes(it.data)
 	} else {
-		r.printBytes(f.data.Bytes()[it.dataStart:it.dataEnd])
+		r.printBytes(null)
 	}
 	r.printBytes(comma)
 	r.printLegacyKey(literalPath)
-	r.renderPath(path)
+	r.renderPath(it.path)
 	if label := r.currentDefer.Label; label != "" {
 		r.printBytes(comma)
 		r.printLegacyKey(literalLabel)
 		r.marshalBuf = strconv.AppendQuote(r.marshalBuf[:0], label)
 		r.printBytes(r.marshalBuf)
 	}
-	n := 0
-	if len(f.hardErr) > 0 {
-		r.printLegacyErrorSeparator(&n)
-		r.printLegacyError(f.hardErr, path)
-	}
-	r.printLegacyItemErrors(k, &n)
-	for j := k + 1; j < it.end; {
-		if f.written(j) {
-			j = f.items[j].end
-			continue
-		}
-		r.printLegacyItemErrors(j, &n)
-		j++
-	}
-	if k == 0 && len(f.fragErr) > 0 {
-		r.printLegacyErrorSeparator(&n)
-		r.printLegacyError(f.fragErr, nil)
-	}
-	if n > 0 {
-		r.printBytes(rBrack)
-	}
-	r.printBytes(rBrace)
-}
-
-// printLegacyItemErrors writes the fetch errors and the errors of the check of item k.
-func (r *Resolvable) printLegacyItemErrors(k int, n *int) {
-	f := &r.legacyFrame
-	it := &f.items[k]
-	for e := it.firstFetchErr; e >= 0; e = f.fetchErrNext[e] {
-		r.printLegacyErrorSeparator(n)
-		r.printNode(f.fetchErrs[e])
-	}
-	for _, e := range r.errors.GetArray()[it.ownStart:it.ownEnd] {
-		r.printLegacyErrorSeparator(n)
-		r.printNode(e)
-	}
-}
-
-// printLegacyErrorSeparator opens the errors of an item before the first one, and separates the others.
-func (r *Resolvable) printLegacyErrorSeparator(n *int) {
-	if *n == 0 {
+	if it.errs != nil {
 		r.printBytes(comma)
 		r.printLegacyKey(literalErrors)
-		r.printBytes(lBrack)
-	} else {
-		r.printBytes(comma)
-	}
-	*n++
-}
-
-// printLegacyError writes `{"message":m,"path":[...]}`, without "path" when it is empty.
-func (r *Resolvable) printLegacyError(message []byte, path []fastjsonext.PathElement) {
-	r.printBytes(lBrace)
-	r.printLegacyKey(literalMessage)
-	r.printBytes(message)
-	if len(path) > 0 {
-		r.printBytes(comma)
-		r.printLegacyKey(literalPath)
-		r.renderPath(path)
+		r.printNode(it.errs)
 	}
 	r.printBytes(rBrace)
 }
@@ -366,83 +220,74 @@ func (r *Resolvable) printLegacyKey(key []byte) {
 	r.printBytes(colon)
 }
 
-// placeFetchErrors gives each fetch error to the deepest item whose path is a prefix of the error path.
+func (r *Resolvable) appendLegacyError(it *legacyDeferItem, e *astjson.Value) {
+	if it.errs == nil {
+		it.errs = astjson.ArrayValue(r.astjsonArena)
+	}
+	astjson.AppendToArray(r.astjsonArena, it.errs, e)
+}
+
+// placeLegacyFetchErrors gives each fetch error to the deepest item whose path is a prefix of the error path.
 // An error without a path, or under no item, goes to the first item.
-func (f *legacyDeferFrame) placeFetchErrors() {
-	if len(f.items) == 0 || len(f.fetchErrs) == 0 {
-		return
-	}
-	withPath := slices.ContainsFunc(f.fetchErrs, func(e *astjson.Value) bool {
-		return e.Get("path") != nil
-	})
-	if withPath {
-		if f.itemByPath == nil {
-			f.itemByPath = make(map[string]int, len(f.items))
-		}
-		clear(f.itemByPath)
-		for k := range f.items {
-			f.keyBuf = appendLegacyDeferPathKey(f.keyBuf[:0], f.itemPath(k))
-			if _, ok := f.itemByPath[string(f.keyBuf)]; !ok {
-				f.itemByPath[string(f.keyBuf)] = k
-			}
-		}
-	}
-	f.fetchErrNext = slices.Grow(f.fetchErrNext[:0], len(f.fetchErrs))[:len(f.fetchErrs)]
-	// Going backwards and adding at the head keeps each list in order.
-	for e := len(f.fetchErrs) - 1; e >= 0; e-- {
+func (r *Resolvable) placeLegacyFetchErrors() {
+	f := &r.legacyFrame
+	clear(f.itemByPath)
+	for _, e := range f.fetchErrs {
 		k := 0
-		if withPath {
-			k = f.deepestItem(f.fetchErrs[e])
+		if path := e.GetArray("path"); len(path) > 0 {
+			if len(f.itemByPath) == 0 {
+				f.indexItemPaths()
+			}
+			k = f.deepestItem(path)
 		}
-		f.fetchErrNext[e] = f.items[k].firstFetchErr
-		f.items[k].firstFetchErr = e
+		r.appendLegacyError(&f.items[k], e)
 	}
 }
 
-// deepestItem returns the index of the deepest item whose path is a prefix of the path of error e, or 0.
-func (f *legacyDeferFrame) deepestItem(e *astjson.Value) int {
-	path := e.Get("path")
-	if path == nil || path.Type() != astjson.TypeArray {
-		return 0
-	}
-	item := 0
+// deepestItem returns the deepest item whose path is a prefix of the error path, or 0.
+// It stops at an element that is not a name or an index.
+func (f *legacyDeferFrame) deepestItem(path []*astjson.Value) int {
+	k := 0
 	f.keyBuf = f.keyBuf[:0]
-	if k, ok := f.itemByPath[""]; ok {
-		item = k
-	}
-	for _, el := range path.GetArray() {
+	for _, el := range path {
 		switch el.Type() {
 		case astjson.TypeString:
-			f.keyBuf = legacyDeferPathKeyName(f.keyBuf, el.GetStringBytes())
+			f.keyBuf = appendLegacyPathName(f.keyBuf, unsafebytes.BytesToString(el.GetStringBytes()))
 		case astjson.TypeNumber:
-			f.keyBuf = legacyDeferPathKeyIndex(f.keyBuf, el.GetInt())
+			f.keyBuf = appendLegacyPathIndex(f.keyBuf, el.GetInt())
 		default:
-			return item
+			return k
 		}
-		if k, ok := f.itemByPath[string(f.keyBuf)]; ok {
-			item = k
-		}
-	}
-	return item
-}
-
-// legacyDeferPathKeyName and legacyDeferPathKeyIndex append one path element to a path key.
-// A name can not hold the 0 byte, so a key of names and indices is unique.
-func legacyDeferPathKeyName(key []byte, name []byte) []byte {
-	return append(append(key, 0, 'n'), name...)
-}
-
-func legacyDeferPathKeyIndex(key []byte, idx int) []byte {
-	return strconv.AppendInt(append(key, 0, 'i'), int64(idx), 10)
-}
-
-func appendLegacyDeferPathKey(key []byte, path []fastjsonext.PathElement) []byte {
-	for _, el := range path {
-		if el.Name != "" {
-			key = legacyDeferPathKeyName(key, unsafebytes.StringToBytes(el.Name))
-		} else {
-			key = legacyDeferPathKeyIndex(key, el.Idx)
+		if i, ok := f.itemByPath[string(f.keyBuf)]; ok {
+			k = i
 		}
 	}
-	return key
+	return k
+}
+
+func (f *legacyDeferFrame) indexItemPaths() {
+	if f.itemByPath == nil {
+		f.itemByPath = make(map[string]int, len(f.items))
+	}
+	for k := range f.items {
+		f.keyBuf = f.keyBuf[:0]
+		for _, el := range f.items[k].path {
+			if el.Name != "" {
+				f.keyBuf = appendLegacyPathName(f.keyBuf, el.Name)
+			} else {
+				f.keyBuf = appendLegacyPathIndex(f.keyBuf, el.Idx)
+			}
+		}
+		f.itemByPath[string(f.keyBuf)] = k
+	}
+}
+
+// appendLegacyPathName and appendLegacyPathIndex add one path element to a path key.
+// Names are quoted, so a name never looks like an index.
+func appendLegacyPathName(key []byte, name string) []byte {
+	return append(strconv.AppendQuote(key, name), ',')
+}
+
+func appendLegacyPathIndex(key []byte, idx int) []byte {
+	return append(strconv.AppendInt(key, int64(idx), 10), ',')
 }
