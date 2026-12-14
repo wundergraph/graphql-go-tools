@@ -198,6 +198,8 @@ func TestRequest_IsIntrospectionQuery(t *testing.T) {
 		t.Run("with inline fragment", run(inlineFragmentedIntrospectionQueryType, true))
 		t.Run("with inline fragment on type query", run(inlineFragmentedIntrospectionQueryWithFragmentOnQuery, true))
 		t.Run("with fragment", run(fragmentedIntrospectionQuery, true))
+		t.Run("with repeated fragment spread", run(repeatedFragmentSpreadIntrospectionQuery, true))
+		t.Run("with nested fragment spreads", run(nestedFragmentSpreadIntrospectionQuery, true))
 	})
 
 	t.Run("type introspection query", func(t *testing.T) {
@@ -224,6 +226,7 @@ func TestRequest_IsIntrospectionQuery(t *testing.T) {
 		t.Run("schema introspection next to data query in fragment", run(nonSchemaIntrospectionQueryWithDataQueryInFragment, false))
 		t.Run("undefined fragment", run(nonIntrospectionQueryWithUndefinedFragment, false))
 		t.Run("self referencing fragment", run(nonIntrospectionQueryWithSelfReferencingFragment, false))
+		t.Run("data query in nested fragment", run(nonIntrospectionQueryInNestedFragment, false))
 	})
 }
 
@@ -314,5 +317,8 @@ const nonSchemaIntrospectionQueryWithAdditionalFieldsInInlineFragment = `{"query
 const nonSchemaIntrospectionQueryWithDataQueryInFragment = `{"query":"{ __schema { types { name } } ...HeroFragment } fragment HeroFragment on Query { hero { name } }"}`
 const nonIntrospectionQueryWithUndefinedFragment = `{"query":"{ ...MissingFragment }"}`
 const nonIntrospectionQueryWithSelfReferencingFragment = `{"query":"{ ...LoopFragment } fragment LoopFragment on Query { ...LoopFragment }"}`
+const repeatedFragmentSpreadIntrospectionQuery = `{"query":"{ ...SchemaFragment ...SchemaFragment } fragment SchemaFragment on Query { __schema { types { name } } }"}`
+const nestedFragmentSpreadIntrospectionQuery = `{"query":"{ ...OuterFragment } fragment OuterFragment on Query { ...InnerFragment } fragment InnerFragment on Query { __schema {types { name } } }"}`
+const nonIntrospectionQueryInNestedFragment = `{"query":"{ ...OuterFragment } fragment OuterFragment on Query { __schema { types { name } } ...InnerFragment } fragment InnerFragment on Query { hero { name } }"}`
 
 const mutationQuery = `{"operationName":null,"query":"mutation Foo {bar}"}`
