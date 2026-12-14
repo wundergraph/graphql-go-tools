@@ -1321,6 +1321,13 @@ func (p *Parser) parseDirectiveLocations(locations *ast.DirectiveLocations) {
 	}
 }
 
+// parseSelectionSet parses a selection set, including its braces, and returns its ref.
+// The opening brace is required: callers for which the selection set is optional,
+// such as fields, must check for it before calling.
+// If the brace is missing, the set is empty, or a selection fails to parse,
+// an error is reported and the result is (ast.InvalidRef, false).
+// A selection set is stored once its closing brace is read, so nested sets
+// get lower refs than the set that contains them.
 func (p *Parser) parseSelectionSet() (int, bool) {
 
 	var set ast.SelectionSet
@@ -1469,9 +1476,7 @@ func (p *Parser) parseInlineFragment(spread position.Position) int {
 		fragment.Directives = p.parseDirectiveList()
 		fragment.HasDirectives = len(fragment.Directives.Refs) > 0
 	}
-	if p.peekEquals(keyword.LBRACE) {
-		fragment.SelectionSet, fragment.HasSelections = p.parseSelectionSet()
-	}
+	fragment.SelectionSet, fragment.HasSelections = p.parseSelectionSet()
 	p.document.InlineFragments = append(p.document.InlineFragments, fragment)
 	return len(p.document.InlineFragments) - 1
 }
