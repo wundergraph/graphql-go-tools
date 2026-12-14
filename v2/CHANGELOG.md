@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.36.2](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.1...v2.36.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **engine:** do not allow fragments with no selection sets ([#1831](https://github.com/wundergraph/graphql-go-tools/issues/1831)) ([f4254ea](https://github.com/wundergraph/graphql-go-tools/commit/f4254eac4ecd17a5e76be0fb14ddfc3cd06ae077))
+
+## [2.36.1](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.0...v2.36.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **datasource:** keep template-like text in operations unchanged ([#1822](https://github.com/wundergraph/graphql-go-tools/issues/1822)) ([7554ec3](https://github.com/wundergraph/graphql-go-tools/commit/7554ec3dbacccdd387d732027d9ef8370f27c7fd))
+* **engine:** reject variable references in default values during parsing ([#1829](https://github.com/wundergraph/graphql-go-tools/issues/1829)) ([4d94a61](https://github.com/wundergraph/graphql-go-tools/commit/4d94a61f860e14f07a104af2d31ad6057927956e))
+* **lexer:** align block string handling with the GraphQL spec ([#1821](https://github.com/wundergraph/graphql-go-tools/issues/1821)) ([71553fe](https://github.com/wundergraph/graphql-go-tools/commit/71553fe4aeec9cb454f6905447c5176ddf5b9fea))
+* **resolve:** write header variables as JSON string content ([#1813](https://github.com/wundergraph/graphql-go-tools/issues/1813)) ([f569a24](https://github.com/wundergraph/graphql-go-tools/commit/f569a240af5ea763359d17e5e6eec9ddebb8da1a))
+
+## [2.36.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.35.3...v2.36.0) (2026-12-10)
+
+
+### Features
+
+* add OnSubscriptionEnd hook ([#1796](https://github.com/wundergraph/graphql-go-tools/issues/1796)) ([496a0a9](https://github.com/wundergraph/graphql-go-tools/commit/496a0a97f0d2afe7648a617fb36553ac2276119f))
+
 ## [2.35.3](https://github.com/wundergraph/graphql-go-tools/compare/v2.35.2...v2.35.3) (2026-12-07)
 
 

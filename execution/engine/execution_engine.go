@@ -320,7 +320,7 @@ func (e *ExecutionEngine) Execute(ctx context.Context, operation *graphql.Reques
 		_, err := e.resolver.ResolveGraphQLDeferResponse(execContext.resolveContext, p.Response, execContext.deferWriter)
 		return err
 	case *plan.SubscriptionResponsePlan:
-		return e.resolver.ResolveGraphQLSubscription(execContext.resolveContext, p.Response, writer)
+		return e.resolver.ResolveGraphQLSubscription(execContext.resolveContext, p.Response, writer, nil)
 	default:
 		return errors.New("execution impossible: unknown type of operation")
 	}

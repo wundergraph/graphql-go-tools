@@ -1,6 +1,17 @@
 package astnormalization
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/astprinter"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/asttransform"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/astvisitor"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafeparser"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
+)
 
 func TestResolveInlineFragments(t *testing.T) {
 	t.Run("simple", func(t *testing.T) {
@@ -149,5 +160,31 @@ func TestResolveInlineFragments(t *testing.T) {
 							}
 						}
 					}`)
+	})
+
+	t.Run("without selection set", func(t *testing.T) {
+		definition := unsafeparser.ParseGraphqlDocumentString(testDefinition)
+		require.NoError(t, asttransform.MergeDefinitionWithBaseSchema(&definition))
+
+		// A valid operation with one inline fragment directly in the query.
+		operation := unsafeparser.ParseGraphqlDocumentString(`{ ... on Query { __typename } }`)
+		fragment := &operation.InlineFragments[0]
+
+		// Mark the fragment as having no selection set, leaving `{ ... on Query }`.
+		// The parser rejects that operation, so the document is edited directly.
+		// The fragment still references `{ __typename }`, which must not be read
+		// when HasSelections is false.
+		fragment.HasSelections = false
+
+		report := operationreport.Report{}
+		walker := astvisitor.NewWalker(48)
+		inlineSelectionsFromInlineFragments(&walker)
+		walker.Walk(&operation, &definition, &report)
+		require.False(t, report.HasErrors())
+
+		// The fragment is skipped and stays in place.
+		got, err := astprinter.PrintString(&operation)
+		require.NoError(t, err)
+		assert.Equal(t, "{... on Query }", got)
 	})
 }

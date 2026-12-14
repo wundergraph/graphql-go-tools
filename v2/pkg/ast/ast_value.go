@@ -160,7 +160,7 @@ func (d *Document) writeJSONValue(buf *bytes.Buffer, value Value) error {
 			// Remove the extra newline that Encode adds
 			buf.Truncate(buf.Len() - 1)
 		} else {
-			buf.Write(quotes.WrapBytes(d.StringValueContentBytes(value.Ref)))
+			writeJSONString(buf, d.StringValueContentBytes(value.Ref))
 		}
 	case ValueKindList:
 		buf.WriteByte(literal.LBRACK_BYTE)
@@ -247,18 +247,19 @@ func (d *Document) PrintValue(value Value, writer io.Writer) error {
 		// type.
 		//
 		// GraphQL spec: https://spec.graphql.org/June2018/#StringValue
-		isBlockString := d.StringValues[value.Ref].BlockString
-		w.emit(literal.QUOTE)
-		if isBlockString {
-			w.emit(literal.QUOTE)
-			w.emit(literal.QUOTE)
+		str := d.StringValues[value.Ref]
+		delimiter, content := literal.QUOTE, str.Content
+		if str.BlockString {
+			delimiter = blockQuotes
+			content = d.blockStringLiteral(content)
 		}
-		w.emit(d.Input.ByteSlice(d.StringValues[value.Ref].Content))
-		w.emit(literal.QUOTE)
-		if isBlockString {
-			w.emit(literal.QUOTE)
-			w.emit(literal.QUOTE)
+		raw := d.Input.ByteSlice(content)
+		w.emit(delimiter)
+		w.emit(raw)
+		if str.BlockString && blockStringNeedsTrailingLineBreak(raw) {
+			w.emit(literal.LINETERMINATOR)
 		}
+		w.emit(delimiter)
 	case ValueKindInteger:
 		if d.IntValues[value.Ref].Negative {
 			w.emit(literal.SUB)
@@ -360,4 +361,31 @@ func (d *Document) GetBooleanValue(value Value) (out, valid bool) {
 	default:
 		return false, false
 	}
+}
+
+// blockStringNeedsTrailingLineBreak reports whether the content of a block
+// string is printed with a line break after it, to keep it apart from the
+// closing quotes. A final empty line is not part of the value of a block string.
+func blockStringNeedsTrailingLineBreak(content []byte) bool {
+	return bytes.HasSuffix(content, literal.BACKSLASH) ||
+		(bytes.HasSuffix(content, literal.QUOTE) && !bytes.HasSuffix(content, escapedBlockQuotes))
+}
+
+// writeJSONString writes the content of a regular string as a JSON string. Its
+// escape sequences are kept. Control characters, which a GraphQL string can
+// hold as they are and a JSON string can't, are escaped.
+func writeJSONString(buf *bytes.Buffer, content []byte) {
+	const hex = "0123456789abcdef"
+	buf.WriteByte('"')
+	start := 0
+	for i, c := range content {
+		if c >= 0x20 {
+			continue
+		}
+		buf.Write(content[start:i])
+		buf.Write([]byte{'\\', 'u', '0', '0', hex[c>>4], hex[c&0xf]})
+		start = i + 1
+	}
+	buf.Write(content[start:])
+	buf.WriteByte('"')
 }

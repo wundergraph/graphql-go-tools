@@ -21,6 +21,14 @@ func TestDeferExpandIntoInternal(t *testing.T) {
 		deferExpandIntoInternalWithDisabled(walker, true)
 	}
 
+	t.Run("block string label", func(t *testing.T) {
+		run(t, deferExpandIntoInternal, testDefinition,
+			`{ dog { ... @defer(label: """
+				one "quote"
+				two\words
+			""") { name } } }`,
+			`{ dog { ... { name @__defer_internal(id: 1, label: "one \"quote\"\ntwo\\words") } } }`)
+	})
 	t.Run("simple - enabled by default", func(t *testing.T) {
 		run(t, deferExpandIntoInternal, testDefinition, `
 					query dog {
