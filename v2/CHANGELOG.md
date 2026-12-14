@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.36.2](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.1...v2.36.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **engine:** do not allow fragments with no selection sets ([#1831](https://github.com/wundergraph/graphql-go-tools/issues/1831)) ([f4254ea](https://github.com/wundergraph/graphql-go-tools/commit/f4254eac4ecd17a5e76be0fb14ddfc3cd06ae077))
+
 ## [2.36.1](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.0...v2.36.1) (2026-12-11)
 
 
