@@ -65,8 +65,7 @@ func TestResponseCachePrivateKeys(t *testing.T) {
 
 	t.Run("no id builds public keys only", func(t *testing.T) {
 		loader, res := privateLoader(t, newTestCache(), "public", `{}`, "")
-		prepared := &preparedFetch{res: res}
-		loader.responseCacheSetKeys(prepared, sel, []caching.Digest{e1, e2})
+		prepared := prepareCachedFetch(loader, res, sel, []caching.Digest{e1, e2})
 		require.Equal(t, []string{caching.Key(e1, sel), caching.Key(e2, sel)}, prepared.responseCacheKeys)
 		require.Nil(t, prepared.responseCachePrivateKeys)
 		_, ok := loader.ctx.responseCacheSingleFlightID()
@@ -75,11 +74,11 @@ func TestResponseCachePrivateKeys(t *testing.T) {
 
 	t.Run("an id builds a positional private twin", func(t *testing.T) {
 		loader, res := privateLoader(t, newTestCache(), "public", `{}`, "u1")
-		prepared := &preparedFetch{res: res}
-		loader.responseCacheSetKeys(prepared, sel, []caching.Digest{e1, e2})
-		digest, ok := loader.ctx.responseCacheSingleFlightID()
+		prepared := prepareCachedFetch(loader, res, sel, []caching.Digest{e1, e2})
+		flightID, ok := loader.ctx.responseCacheSingleFlightID()
 		require.True(t, ok)
-		require.Equal(t, caching.DigestString("u1"), digest)
+		require.Equal(t, caching.DigestParts([]byte("u1")), flightID)
+		digest := caching.DigestString("u1")
 		require.Equal(t, []string{caching.PrivateKey(e1, sel, digest), caching.PrivateKey(e2, sel, digest)}, prepared.responseCachePrivateKeys)
 		require.NotEqual(t, prepared.responseCacheKeys[0], prepared.responseCachePrivateKeys[0])
 	})
@@ -201,17 +200,14 @@ func TestResponseCachePrivateLookup(t *testing.T) {
 		selection := caching.DigestString("selection")
 
 		loader, res := privateLoader(t, newTestCache(), "", "", "")
-		stored := &preparedFetch{res: res}
-		loader.responseCacheSetKeys(stored, selection, []caching.Digest{caching.DigestBytes(repA)})
+		stored := prepareCachedFetch(loader, res, selection, []caching.Digest{caching.DigestBytes(repA)})
 		seed(t, loader.ctx.responseCache.store, item(stored.responseCacheKeys[0], `{"id":"A"}`, time.Minute))
 
-		other := &preparedFetch{res: &result{}}
-		loader.responseCacheSetKeys(other, selection, []caching.Digest{caching.DigestBytes(repB)})
+		other := prepareCachedFetch(loader, &result{}, selection, []caching.Digest{caching.DigestBytes(repB)})
 		require.NotEqual(t, stored.responseCacheKeys, other.responseCacheKeys)
 		require.False(t, loader.responseCacheLookup(other), "B must not be served A's entry")
 
-		again := &preparedFetch{res: &result{}}
-		loader.responseCacheSetKeys(again, selection, []caching.Digest{caching.DigestBytes(repA)})
+		again := prepareCachedFetch(loader, &result{}, selection, []caching.Digest{caching.DigestBytes(repA)})
 		require.True(t, loader.responseCacheLookup(again))
 	})
 

@@ -593,9 +593,9 @@ type preparedFetch struct {
 	skipLoad   bool
 	batchFetch bool
 
-	responseCacheKeys []string
-
+	responseCacheKeys        []string
 	responseCachePrivateKeys []string
+	responseCacheFallbackTTL time.Duration
 
 	// responseCacheFound is round one of the lookup, so a write after a miss
 	// keeps the sets its records held.
@@ -1777,8 +1777,8 @@ func (l *Loader) prepareSingleFetch(fetchItem *FetchItem, fetch *SingleFetch, it
 		prepared.skipLoad = true
 		return nil
 	}
-	if l.responseCacheEnabledFor(res.ds.Name) && rootFetchCacheable(fetchItem, fetch) {
-		l.responseCacheSetKeys(prepared, caching.DigestString(fetch.Info.DataSourceID), []caching.Digest{caching.DigestBytes(fetchInput)})
+	if settings := l.responseCacheSettings(res.ds.Name); settings.enabled && rootFetchCacheable(fetchItem, fetch) {
+		l.responseCacheSetKeys(prepared, settings, caching.DigestString(fetch.Info.DataSourceID), []caching.Digest{caching.DigestBytes(fetchInput)})
 		prepared.isRootFetchCache = true
 	}
 
@@ -1855,10 +1855,10 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 
 	// Built before SetInputUndefinedVariables rewrites the buffer in place, so
 	// the offsets above still point at what they were taken from.
-	if l.responseCacheEnabledFor(res.ds.Name) {
+	if settings := l.responseCacheSettings(res.ds.Name); settings.enabled {
 		rendered := preparedInput.Bytes()
 		selection := responseCacheSelection(rendered[:responseCacheHeaderEnd], rendered[responseCacheFooterStart:], undefinedVariables)
-		l.responseCacheSetKeys(prepared, selection, []caching.Digest{caching.DigestBytes(renderedItem)})
+		l.responseCacheSetKeys(prepared, settings, selection, []caching.Digest{caching.DigestBytes(renderedItem)})
 	}
 
 	err = SetInputUndefinedVariables(preparedInput, undefinedVariables)
@@ -1976,6 +1976,7 @@ func (l *Loader) prepareBatchEntityFetch(fetchItem *FetchItem, fetch *BatchEntit
 	}
 	responseCacheHeaderEnd := preparedInput.Len()
 	var responseCacheItems []caching.Digest
+	cacheSettings := l.responseCacheSettings(res.ds.Name)
 
 	batchItemIndex := 0
 	addSeparator := false
@@ -2017,7 +2018,7 @@ WithNextItem:
 				}
 			}
 			// Digested before WriteTo drains the buffer.
-			if l.responseCacheEnabledFor(res.ds.Name) {
+			if cacheSettings.enabled {
 				responseCacheItems = append(responseCacheItems, caching.DigestBytes(itemInput.Bytes()))
 			}
 			start := preparedInput.Len()
@@ -2056,7 +2057,7 @@ WithNextItem:
 	if len(responseCacheItems) > 0 {
 		rendered := preparedInput.Bytes()
 		selection := responseCacheSelection(rendered[:responseCacheHeaderEnd], rendered[responseCacheFooterStart:], undefinedVariables)
-		l.responseCacheSetKeys(prepared, selection, responseCacheItems)
+		l.responseCacheSetKeys(prepared, cacheSettings, selection, responseCacheItems)
 	}
 
 	err = SetInputUndefinedVariables(preparedInput, undefinedVariables)

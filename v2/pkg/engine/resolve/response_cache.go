@@ -15,8 +15,7 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/caching"
 )
 
-// responseCacheEnabled reports whether this request was handed a cache. Whether
-// a particular fetch is cached is responseCacheSubgraph's call.
+// responseCacheEnabled reports whether a response cache is configured for this request.
 func (l *Loader) responseCacheEnabled() bool {
 	return l.ctx != nil && l.ctx.responseCache != nil
 }
@@ -35,27 +34,20 @@ func (l *Loader) responseCacheRefuse(res *result) bool {
 	return true
 }
 
-// responseCacheSubgraph is the cache's settings for the subgraph a fetch goes
-// to, or false when nothing of that subgraph is cached.
-func (l *Loader) responseCacheSubgraph(subgraph string) (responseCacheSubgraph, bool) {
+// responseCacheSettings returns the subgraph settings when this request can use the cache.
+func (l *Loader) responseCacheSettings(subgraph string) responseCacheSettings {
 	if !l.responseCacheEnabled() {
-		return responseCacheSubgraph{}, false
+		return responseCacheSettings{}
 	}
 	// A mutation or subscription must see fresh data, entities included.
 	if l.info != nil && l.info.OperationType != ast.OperationTypeQuery {
-		return responseCacheSubgraph{}, false
+		return responseCacheSettings{}
 	}
 	// Uploaded files reach the subgraph but not the key.
 	if len(l.ctx.Files) > 0 {
-		return responseCacheSubgraph{}, false
+		return responseCacheSettings{}
 	}
-	return l.ctx.responseCacheFor(subgraph)
-}
-
-// responseCacheEnabledFor is responseCacheSubgraph for a caller that only gates.
-func (l *Loader) responseCacheEnabledFor(subgraph string) bool {
-	_, ok := l.responseCacheSubgraph(subgraph)
-	return ok
+	return l.ctx.responseCache.settingsForSubgraph(subgraph)
 }
 
 // ResponseCacheOperation is what the engine was doing when the cache failed it.
@@ -136,22 +128,16 @@ func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 	return bytes.Equal(fetch.DataSourceIdentifier, graphqlDataSourceIdentifier)
 }
 
-// responseCacheSetKeys builds the keys of a fetch, one per entity, and
-// their per-user twins when the request carries a user id for this subgraph.
-// The response is not known yet, so both are looked up and the response
-// decides which one is written. A subgraph the cache is off for gets no keys,
-// and so no lookup and no write.
-func (l *Loader) responseCacheSetKeys(prepared *preparedFetch, selection caching.Digest, entities []caching.Digest) {
-	sub, ok := l.responseCacheSubgraph(prepared.res.ds.Name)
-	if !ok {
-		return
-	}
-	prepared.responseCacheKeys, prepared.responseCachePrivateKeys = l.responseCacheKeys(sub, selection, entities)
+// responseCacheSetKeys saves the fallback TTL alongside the keys so collection
+// can apply the response headers without looking up the subgraph again.
+func (l *Loader) responseCacheSetKeys(prepared *preparedFetch, settings responseCacheSettings, selection caching.Digest, entities []caching.Digest) {
+	prepared.responseCacheFallbackTTL = settings.fallbackTTL
+	prepared.responseCacheKeys, prepared.responseCachePrivateKeys = l.responseCacheKeys(settings, selection, entities)
 }
 
-// responseCacheKeys is responseCacheSetKeys for a caller that keeps the keys
-// itself. privateKeys is nil when the subgraph has no user id.
-func (l *Loader) responseCacheKeys(sub responseCacheSubgraph, selection caching.Digest, entities []caching.Digest) (keys, privateKeys []string) {
+// responseCacheKeys builds a public key per entity and a matching private key
+// when the subgraph has a private ID. The response determines which key to store.
+func (l *Loader) responseCacheKeys(settings responseCacheSettings, selection caching.Digest, entities []caching.Digest) (keys, privateKeys []string) {
 	// Forwarded client extensions reach the subgraph beside the input.
 	if len(l.ctx.Extensions) > 0 {
 		selection = caching.DigestParts(selection[:], l.ctx.Extensions)
@@ -161,13 +147,13 @@ func (l *Loader) responseCacheKeys(sub responseCacheSubgraph, selection caching.
 		keys[i] = caching.Key(entity, selection)
 	}
 
-	if !sub.hasPrivateID {
+	if !settings.hasPrivateID {
 		return keys, nil
 	}
 
 	privateKeys = make([]string, len(entities))
 	for i, entity := range entities {
-		privateKeys[i] = caching.PrivateKey(entity, selection, sub.privateID)
+		privateKeys[i] = caching.PrivateKey(entity, selection, settings.privateID)
 	}
 	return keys, privateKeys
 }
@@ -535,14 +521,9 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 		return nil
 	}
 
-	sub, ok := l.responseCacheSubgraph(res.ds.Name)
-	if !ok {
-		return nil
-	}
-
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	policy := caching.CachePolicyOf(headers, res.sentHeaders, prepared.responseCacheFallbackTTL)
 	if policy.Decision != caching.StoreDecisionStored {
 		res.responseCache.StoreDecision = policy.Decision
 		return nil
@@ -828,23 +809,19 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 		return
 	}
 
-	sub, ok := l.responseCacheSubgraph(res.ds.Name)
-	if !ok {
-		return
-	}
-
 	// One HTTP response, one Cache-Control: the lifetime is genuinely shared,
 	// and so is being private. Checked per entry, after its errors, as the
 	// single-fetch path does.
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	policy := caching.CachePolicyOf(headers, res.sentHeaders, prepared.responseCacheFallbackTTL)
 	headerDecision := policy.Decision
 
 	// One Vary as well: what the merged answer varied on covers every entry in
 	// it, even one that alone would have varied on less.
 	var vary responseVary
 	if headerDecision == caching.StoreDecisionStored {
+		var ok bool
 		if vary, ok = responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res)); !ok {
 			headerDecision = caching.StoreDecisionUnusableVary
 		}

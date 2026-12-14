@@ -21,6 +21,36 @@ func TestResponseCacheOnlyIfCached(t *testing.T) {
 		return ctx, out.String()
 	}
 
+	t.Run("a miss bypasses an ordinary request already in flight", func(t *testing.T) {
+		resolver := newTestResolver(t, baseResolverOpts())
+		store := newSpyCache()
+		calls := &atomic.Int32{}
+		response := singleFetchResponse(privateDataSource{calls: calls})
+
+		ordinary := NewContext(t.Context())
+		ordinary.SetResponseCache(ResponseCacheOptions{Store: store})
+		sf := resolver.inboundRequestSingleFlight
+		leader, err := sf.GetOrCreate(ordinary, response)
+		require.NoError(t, err)
+		require.NotNil(t, leader)
+		defer sf.FinishOk(leader, nil)
+
+		// Bound the wait if the cache-only request accidentally joins the leader.
+		timeout, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		ctx := NewContext(timeout)
+		ctx.SetResponseCache(ResponseCacheOptions{Store: store, OnlyIfCached: true})
+		var out bytes.Buffer
+		info, err := resolver.ArenaResolveGraphQLResponse(ctx, response, &out)
+		require.NoError(t, err)
+		require.False(t, info.ResolveDeduplicated)
+		require.False(t, leader.HasFollowers())
+		require.NotEmpty(t, store.lookups)
+		require.Zero(t, calls.Load())
+		require.True(t, ctx.ResponseCacheUnsatisfied())
+		require.Contains(t, out.String(), "only-if-cached")
+	})
+
 	t.Run("a miss is not fetched", func(t *testing.T) {
 		calls := &atomic.Int32{}
 		ds := privateDataSource{cacheControl: "public, max-age=60", calls: calls}

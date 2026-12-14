@@ -92,6 +92,12 @@ func (r *InboundRequestSingleFlight) GetOrCreate(ctx *Context, response *GraphQL
 		return nil, nil
 	}
 
+	// A cache-only request must check the store itself, even when another
+	// request for the same operation is already fetching from the origin.
+	if ctx.responseCache != nil && ctx.responseCache.onlyIfCached {
+		return nil, nil
+	}
+
 	if !response.SingleFlightAllowed() {
 		return nil, nil
 	}
