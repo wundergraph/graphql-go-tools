@@ -99,6 +99,9 @@ func (w *wireMessage) appendProtoMessage(msg protoref.Message, data *astjson.Val
 			return err
 		}
 	}
+	if fd := w.runtime.inputFieldMask; fd != nil {
+		msg.Set(fd, protoref.ValueOfMessage(w.inputFieldMask(data).ProtoReflect()))
+	}
 	return nil
 }
 
