@@ -7,6 +7,9 @@ import (
 	"testing"
 	"text/template"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astnormalization"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafeparser"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
@@ -14,6 +17,35 @@ import (
 
 // inspired by: https://tech.xing.com/graphql-overlapping-fields-can-be-merged-fast-ea6e92e0a01
 func TestOverlappingFieldsCanBeMerged(t *testing.T) {
+
+	t.Run("parsed and programmatically added string arguments", func(t *testing.T) {
+		definition := unsafeparser.ParseGraphqlDocumentString(`schema { query: Query } scalar String type Query { f(x: String): String }`)
+		cases := []struct {
+			name       string
+			value      string
+			wantState  ValidationState
+			wantFields int
+		}{
+			{"tab", "a\tb", Valid, 1},
+			{"literal backslash and t", `a\tb`, Invalid, 2},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				operation := unsafeparser.ParseGraphqlDocumentString("{ f(x: \"a\tb\") f }")
+				operation.AddArgumentToField(1, operation.AddStringArgument("x", tc.value))
+
+				var report operationreport.Report
+				state := DefaultOperationValidator().Validate(&operation, &definition, &report)
+				assert.Equal(t, tc.wantState, state, report.Error())
+
+				report.Reset()
+				astnormalization.NewWithOpts().NormalizeOperation(&operation, &definition, &report)
+				require.False(t, report.HasErrors(), report.Error())
+				root := operation.OperationDefinitions[0].SelectionSet
+				assert.Len(t, operation.SelectionSets[root].SelectionRefs, tc.wantFields)
+			})
+		}
+	})
 
 	t.Run("valid", func(t *testing.T) {
 		definitionBytes := RenderTemplate(5, OverlappingFieldsDefinition)

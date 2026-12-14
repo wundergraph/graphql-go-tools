@@ -105,8 +105,16 @@ func (d *Document) BlockStringValueContentString(ref int) string {
 }
 
 func (d *Document) StringValuesAreEquals(left, right int) bool {
-	return d.StringValueIsBlockString(left) == d.StringValueIsBlockString(right) &&
-		bytes.Equal(d.StringValueContentBytes(left), d.StringValueContentBytes(right))
+	leftValue, rightValue := d.StringValues[left], d.StringValues[right]
+	if leftValue.BlockString != rightValue.BlockString {
+		return false
+	}
+	if leftValue.BlockString {
+		return bytes.Equal(d.BlockStringValueContentBytes(left), d.BlockStringValueContentBytes(right))
+	}
+	leftRaw := d.Input.ByteSliceString(leftValue.Content)
+	rightRaw := d.Input.ByteSliceString(rightValue.Content)
+	return leftRaw == rightRaw || escape.UnescapeGraphQLString(leftRaw) == escape.UnescapeGraphQLString(rightRaw)
 }
 
 func (d *Document) AddStringValue(value StringValue) (ref int) {
