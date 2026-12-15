@@ -6104,7 +6104,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			ctx: context.Background(),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitMessages(t, 1, defaultTimeout)
 		recorder.AwaitComplete(t, defaultTimeout)
@@ -6121,7 +6121,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			ctx: context.Background(),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.Error(t, err)
 	})
 
@@ -6143,7 +6143,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			},
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
 		recorder.AwaitComplete(t, defaultTimeout)
@@ -6179,7 +6179,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			id.ConnectionID = ConnectionID(i)
 			id.SubscriptionID = int64(i)
 			recorder.complete.Store(false)
-			err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+			err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 			assert.NoError(t, err)
 			recorder.AwaitComplete(t, defaultTimeout)
 		}
@@ -6230,7 +6230,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			Extensions: []byte(`{"foo":"bar"}`),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitComplete(t, defaultTimeout)
 
@@ -6257,7 +6257,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			InitialPayload: []byte(`{"hello":"world"}`),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitComplete(t, defaultTimeout)
 
@@ -6282,7 +6282,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			ctx: context.Background(),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitComplete(t, defaultTimeout)
 
@@ -6313,7 +6313,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			ctx: context.Background(),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitAnyMessageCount(t, defaultTimeout)
 		err = resolver.UnsubscribeSubscription(id)
@@ -6336,7 +6336,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			ctx: context.Background(),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitAnyMessageCount(t, defaultTimeout)
 		err = resolver.UnsubscribeClient(id.ConnectionID)
@@ -6355,7 +6355,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 
 		ctx := NewContext(context.Background())
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitAnyMessageCount(t, defaultTimeout)
 		err = resolver.UnsubscribeClient(id.ConnectionID)
@@ -6382,7 +6382,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			},
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitComplete(t, defaultTimeout)
 		assert.Equal(t, 1, len(recorder.Messages()))
@@ -6410,7 +6410,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			},
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitComplete(t, defaultTimeout)
 		assert.Equal(t, 1, len(recorder.Messages()))
@@ -6456,7 +6456,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			go func() {
 				defer resolverCompleted.Add(1)
 
-				err := resolver.ResolveGraphQLSubscription(subCtx, plan, recorder)
+				err := resolver.ResolveGraphQLSubscription(subCtx, plan, recorder, nil)
 				assert.ErrorIs(t, err, context.Canceled)
 			}()
 		}
@@ -6492,7 +6492,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			ctx: context.Background(),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(&ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 		recorder.AwaitAnyMessageCount(t, defaultTimeout)
 
@@ -6521,7 +6521,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			ctx: context.Background(),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
 		select {
@@ -6555,7 +6555,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			},
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
 		recorder.AwaitComplete(t, defaultTimeout)
@@ -6623,10 +6623,10 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			},
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
-		err2 := resolver.AsyncResolveGraphQLSubscription(ctx2, plan, recorder2, id2)
+		err2 := resolver.AsyncResolveGraphQLSubscription(ctx2, plan, recorder2, id2, nil)
 		assert.NoError(t, err2)
 
 		done := make(chan struct{})
@@ -6721,10 +6721,10 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			},
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
-		err2 := resolver.AsyncResolveGraphQLSubscription(ctx2, plan, recorder2, id2)
+		err2 := resolver.AsyncResolveGraphQLSubscription(ctx2, plan, recorder2, id2, nil)
 		assert.NoError(t, err2)
 
 		// Wait for subscriptions to receive their initial message from the subscription-on-start hook.
@@ -6769,7 +6769,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			},
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
 		recorder.AwaitComplete(t, defaultTimeout)
@@ -6834,7 +6834,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			},
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
 		// Wait for both the hook goroutine and the fakeStream to complete
@@ -6924,10 +6924,10 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 				ctx1 := &Context{ctx: context.Background()}
 				ctx2 := &Context{ctx: context.Background()}
 
-				err1 := resolver1.AsyncResolveGraphQLSubscription(ctx1, plan1, recorder1, id1)
+				err1 := resolver1.AsyncResolveGraphQLSubscription(ctx1, plan1, recorder1, id1, nil)
 				assert.NoError(t, err1)
 
-				err2 := resolver1.AsyncResolveGraphQLSubscription(ctx2, plan1, recorder2, id2)
+				err2 := resolver1.AsyncResolveGraphQLSubscription(ctx2, plan1, recorder2, id2, nil)
 				assert.NoError(t, err2)
 				close(sub2Ready)
 
@@ -6986,13 +6986,13 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 				id2.ConnectionID = id1.ConnectionID + 1
 				id2.SubscriptionID = id1.SubscriptionID + 1
 
-				err := resolver1.AsyncResolveGraphQLSubscription(&Context{ctx: context.Background()}, plan1, recorder1, id1)
+				err := resolver1.AsyncResolveGraphQLSubscription(&Context{ctx: context.Background()}, plan1, recorder1, id1, nil)
 				require.NoError(t, err)
 				if tc.joinAfterFirstUpdate {
 					recorder1.AwaitAnyMessageCount(t, defaultTimeout)
 				}
 
-				err = resolver1.AsyncResolveGraphQLSubscription(&Context{ctx: context.Background()}, plan1, recorder2, id2)
+				err = resolver1.AsyncResolveGraphQLSubscription(&Context{ctx: context.Background()}, plan1, recorder2, id2, nil)
 				require.NoError(t, err)
 				if !tc.joinAfterFirstUpdate {
 					close(startGate)
@@ -7027,7 +7027,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 			ctx: context.Background(),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
 		recorder.AwaitAnyMessageCount(t, defaultTimeout)
@@ -7055,7 +7055,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 
 		ctx := NewContext(context.Background())
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
 		select {
@@ -7086,7 +7086,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 
 		ctx := NewContext(context.Background())
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
 		select {
@@ -7112,7 +7112,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 
 		ctx := NewContext(context.Background())
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 		assert.NoError(t, err)
 
 		recorder.AwaitAnyMessageCount(t, defaultTimeout)
@@ -7163,9 +7163,9 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 
 				var err error
 				if async {
-					err = resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+					err = resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 				} else {
-					err = resolver.ResolveGraphQLSubscription(ctx, plan, recorder)
+					err = resolver.ResolveGraphQLSubscription(ctx, plan, recorder, nil)
 				}
 				require.EqualError(t, err, "input rejected")
 
@@ -7199,9 +7199,9 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 
 				var err error
 				if async {
-					err = resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id)
+					err = resolver.AsyncResolveGraphQLSubscription(ctx, plan, recorder, id, nil)
 				} else {
-					err = resolver.ResolveGraphQLSubscription(ctx, plan, recorder)
+					err = resolver.ResolveGraphQLSubscription(ctx, plan, recorder, nil)
 				}
 				require.NoError(t, err)
 
@@ -7232,7 +7232,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 
 		ctx := NewContext(context.Background())
 
-		err := resolver.ResolveGraphQLSubscription(ctx, plan, recorder)
+		err := resolver.ResolveGraphQLSubscription(ctx, plan, recorder, nil)
 		assert.NoError(t, err)
 
 		select {
@@ -7261,7 +7261,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 
 		ctx := NewContext(context.Background())
 
-		err := resolver.ResolveGraphQLSubscription(ctx, plan, recorder)
+		err := resolver.ResolveGraphQLSubscription(ctx, plan, recorder, nil)
 		assert.NoError(t, err)
 		assert.Equal(t, string(rewrittenInput), string(startInput), "Start should receive the rewritten input")
 	})
@@ -7279,7 +7279,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 
 		ctx := NewContext(context.Background())
 
-		err := resolver.ResolveGraphQLSubscription(ctx, plan, recorder)
+		err := resolver.ResolveGraphQLSubscription(ctx, plan, recorder, nil)
 		assert.NoError(t, err)
 
 		messages := recorder.Messages()
@@ -7317,10 +7317,10 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 		ctx1 := NewContext(context.Background())
 		ctx2 := NewContext(context.Background())
 
-		err1 := resolver1.AsyncResolveGraphQLSubscription(ctx1, plan1, recorder1, id1)
+		err1 := resolver1.AsyncResolveGraphQLSubscription(ctx1, plan1, recorder1, id1, nil)
 		assert.NoError(t, err1)
 
-		err2 := resolver1.AsyncResolveGraphQLSubscription(ctx2, plan1, recorder2, id2)
+		err2 := resolver1.AsyncResolveGraphQLSubscription(ctx2, plan1, recorder2, id2, nil)
 		assert.NoError(t, err2)
 		close(sub2Ready)
 
@@ -7376,10 +7376,10 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 		ctx1 := NewContext(context.Background())
 		ctx2 := NewContext(context.Background())
 
-		err1 := resolver1.AsyncResolveGraphQLSubscription(ctx1, plan1, recorder1, id1)
+		err1 := resolver1.AsyncResolveGraphQLSubscription(ctx1, plan1, recorder1, id1, nil)
 		assert.NoError(t, err1)
 
-		err2 := resolver1.AsyncResolveGraphQLSubscription(ctx2, plan2, recorder2, id2)
+		err2 := resolver1.AsyncResolveGraphQLSubscription(ctx2, plan2, recorder2, id2, nil)
 		assert.NoError(t, err2)
 		close(sub2Ready)
 
@@ -7421,12 +7421,12 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 		ctx1 := NewContext(context.Background())
 		ctx2 := NewContext(context.Background())
 
-		err1 := resolver1.AsyncResolveGraphQLSubscription(ctx1, plan1, recorder1, id1)
+		err1 := resolver1.AsyncResolveGraphQLSubscription(ctx1, plan1, recorder1, id1, nil)
 		assert.NoError(t, err1)
 
 		// Sub B's SubscriptionOnCreate fails synchronously, so recorder2 is
 		// already complete with an error when AsyncResolveGraphQLSubscription returns.
-		err2 := resolver1.AsyncResolveGraphQLSubscription(ctx2, plan1, recorder2, id2)
+		err2 := resolver1.AsyncResolveGraphQLSubscription(ctx2, plan1, recorder2, id2, nil)
 		assert.NoError(t, err2)
 
 		require.True(t, recorder2.complete.Load(), "recorder2 should be complete immediately after the hook error")
@@ -7583,7 +7583,7 @@ func Test_ResolveGraphQLSubscriptionWithFilter(t *testing.T) {
 			Variables: astjson.MustParseBytes([]byte(`{"id":1}`)),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id, nil)
 		assert.NoError(t, err)
 		out.AwaitComplete(t, defaultTimeout)
 		assert.Equal(t, 3, len(out.Messages()))
@@ -7678,7 +7678,7 @@ func Test_ResolveGraphQLSubscriptionWithFilter(t *testing.T) {
 			Variables: astjson.MustParseBytes([]byte(`{"id":2}`)),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id, nil)
 		assert.NoError(t, err)
 		out.AwaitComplete(t, defaultTimeout)
 		assert.Equal(t, 1, len(out.Messages()))
@@ -7771,7 +7771,7 @@ func Test_ResolveGraphQLSubscriptionWithFilter(t *testing.T) {
 			Variables: astjson.MustParseBytes([]byte(`{"ids":[1,2]}`)),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id, nil)
 		assert.NoError(t, err)
 		out.AwaitComplete(t, defaultTimeout)
 		assert.Equal(t, 2, len(out.Messages()))
@@ -7869,7 +7869,7 @@ func Test_ResolveGraphQLSubscriptionWithFilter(t *testing.T) {
 			Variables: astjson.MustParseBytes([]byte(`{"ids":["2","3"]}`)),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id, nil)
 		assert.NoError(t, err)
 		out.AwaitComplete(t, defaultTimeout)
 		assert.Equal(t, 2, len(out.Messages()))
@@ -7977,7 +7977,7 @@ func Test_ResolveGraphQLSubscriptionWithFilter(t *testing.T) {
 			Variables: astjson.MustParseBytes([]byte(`{"a":[1,2],"b":[3,4]}`)),
 		}
 
-		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id)
+		err := resolver.AsyncResolveGraphQLSubscription(ctx, plan, out, id, nil)
 		assert.NoError(t, err)
 		out.AwaitComplete(t, defaultTimeout)
 		assert.Equal(t, 4, len(out.Messages()))
@@ -8460,11 +8460,11 @@ func TestSourceStartFailure(t *testing.T) {
 		ctxB := NewContext(context.Background())
 
 		// Subscribe A — creates the trigger.
-		err := resolver.AsyncResolveGraphQLSubscription(ctxA, plan, writerA, idA)
+		err := resolver.AsyncResolveGraphQLSubscription(ctxA, plan, writerA, idA, nil)
 		require.NoError(t, err)
 
 		// Subscribe B — joins the existing trigger.
-		err = resolver.AsyncResolveGraphQLSubscription(ctxB, plan, writerB, idB)
+		err = resolver.AsyncResolveGraphQLSubscription(ctxB, plan, writerB, idB, nil)
 		require.NoError(t, err)
 
 		// Unblock Source.Start() so it returns an error.
@@ -8568,11 +8568,11 @@ func TestStartupHookFailure(t *testing.T) {
 		ctxB := NewContext(ctxBInner)
 
 		// Subscribe A — creates the trigger.
-		err := resolver.AsyncResolveGraphQLSubscription(ctxA, plan, writerA, idA)
+		err := resolver.AsyncResolveGraphQLSubscription(ctxA, plan, writerA, idA, nil)
 		require.NoError(t, err)
 
 		// Subscribe B — joins the existing trigger.
-		err = resolver.AsyncResolveGraphQLSubscription(ctxB, plan, writerB, idB)
+		err = resolver.AsyncResolveGraphQLSubscription(ctxB, plan, writerB, idB, nil)
 		require.NoError(t, err)
 
 		// Unblock A's startup hook so it fails.

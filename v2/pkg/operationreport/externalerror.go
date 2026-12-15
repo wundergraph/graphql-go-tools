@@ -51,6 +51,13 @@ func LocationsFromPosition(position ...position.Position) []Location {
 	return out
 }
 
+func ErrDefaultValueMustBeConstant(pos position.Position) ExternalError {
+	return ExternalError{
+		Message:   "Default values must be constant.",
+		Locations: LocationsFromPosition(pos),
+	}
+}
+
 func ErrDocumentDoesntContainExecutableOperation() (err ExternalError) {
 	err.Message = "document doesn't contain any executable operation"
 	return
