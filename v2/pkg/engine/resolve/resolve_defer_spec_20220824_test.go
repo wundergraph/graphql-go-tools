@@ -188,19 +188,38 @@ func TestLegacyDefer(t *testing.T) {
 		require.True(t, w.complete)
 	})
 
-	t.Run("failed deferred fetch at the root", func(t *testing.T) {
+	t.Run("failed deferred fetch at the root sets a nullable field to null", func(t *testing.T) {
 		t.Parallel()
 		r := newResolver(t.Context())
-		group := &DeferFetchGroup{
-			DeferID: 1,
-			Fetches: Single(&SingleFetch{
-				FetchConfiguration: FetchConfiguration{
-					DataSource: FakeDataSource(`{"f1":"value"}`),
-				},
-				Info: &FetchInfo{DataSourceID: "ds", DataSourceName: "ds"},
-			}),
-		}
-		response := rootDeferResponse(&String{Path: []string{"f1"}, Nullable: true}, nil, group)
+		response := rootDeferResponse(&String{Path: []string{"f1"}, Nullable: true}, nil, failingGroup(1))
+
+		ctx := newLegacyDeferContext()
+		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
+		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
+
+		w := &testDeferWriter{}
+		_, err := r.ResolveGraphQLDeferResponse(ctx, response, w)
+		require.NoError(t, err)
+		require.Equal(t, compactFrames(t,
+			`{"data":{},"hasNext":true}`,
+			`{
+				"incremental": [
+					{
+						"data": {"f1": null},
+						"path": [],
+						"errors": [{"message": "rate limiter hard error on ds"}]
+					}
+				],
+				"hasNext": false
+			}`,
+		), w.payloads)
+		require.True(t, w.complete)
+	})
+
+	t.Run("failed deferred fetch at the root with a non-null field sends null data", func(t *testing.T) {
+		t.Parallel()
+		r := newResolver(t.Context())
+		response := rootDeferResponse(&String{Path: []string{"f1"}}, nil, failingGroup(1))
 
 		ctx := newLegacyDeferContext()
 		ctx.RateLimitOptions = RateLimitOptions{Enable: true}

@@ -107,16 +107,16 @@ func (r *Resolvable) walkLegacyItem(obj *Object, value *astjson.Value, fields ma
 	// After a fragment error the items are only listed.
 	if f.fragErr == "" {
 		r.errors = nil
-		if f.hardErr != "" {
-			r.addError(f.hardErr, nil)
-		}
-		// The root item of a failed fetch is null.
-		if f.hardErr == "" || len(r.path) > 0 {
-			r.enableDeferRender = true
-			it.data = r.walkLegacyItemFields(obj, value, fields)
-			r.enableDeferRender = false
-		}
+		r.enableDeferRender = true
+		it.data = r.walkLegacyItemFields(obj, value, fields)
+		r.enableDeferRender = false
 		it.errs, r.errors = r.errors, nil
+		if f.hardErr != "" {
+			// After a failed fetch, the item gets the hard error alone, at the item path.
+			// The walk only decides the data.
+			it.errs = nil
+			r.appendLegacyError(&it, fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.hardErr, r.path))
+		}
 	}
 	f.items = append(f.items, it)
 	return it.data != nil

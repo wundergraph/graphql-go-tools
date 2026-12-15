@@ -579,8 +579,7 @@ func TestLegacyDeferRules(t *testing.T) {
 	})
 
 	// The deferred fetch fails with no data.
-	// Each item gets {"name":null} and one error with the item path.
-	// graphql-js does the same, but with the field path.
+	// Each item gets {"name":null} and a copy of the hard error at the item path.
 	t.Run("P04 fetch error on nullable fields in a list: each item keeps its object and gets its error", func(t *testing.T) {
 		t.Parallel()
 		response := itemsDeferResponse(`{"items": [{"id": "1"}, {"id": "2"}]}`, failingGroup(1), true, true)
