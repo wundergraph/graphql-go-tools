@@ -181,6 +181,11 @@ func TestLoadReportsResponse(t *testing.T) {
 		require.Equal(t, []string{"public, max-age=60", "private, max-age=30", "public, max-age=90"}, got)
 		require.True(t, rc.GRPC.OK)
 		require.ElementsMatch(t, got, rc.GRPC.Header().Values("Cache-Control"), "the combined header holds every call's lines")
+		require.Len(t, rc.GRPC.Received, 3)
+		for _, at := range rc.GRPC.Received {
+			require.False(t, at.IsZero())
+		}
+		require.False(t, rc.GRPC.Received[2].Before(rc.GRPC.Received[0]), "the resolver answers after its parent")
 	})
 
 	t.Run("several RPCs where one sends no metadata report a call without headers", func(t *testing.T) {

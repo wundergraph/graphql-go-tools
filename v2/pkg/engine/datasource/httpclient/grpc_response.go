@@ -1,6 +1,10 @@
 package httpclient
 
-import "net/http"
+import (
+	"net/http"
+	"slices"
+	"time"
+)
 
 // GRPCResponse is what a gRPC fetch reports in place of an HTTP response.
 type GRPCResponse struct {
@@ -10,6 +14,8 @@ type GRPCResponse struct {
 	Sent http.Header
 	// Calls are each call's response headers, in call order.
 	Calls []http.Header
+	// Received is when each call's response arrived; zero if unknown.
+	Received []time.Time
 }
 
 // DecisionStatus is a stand-in status for decisions that read one: 200 or 500.
@@ -36,7 +42,7 @@ func (g *GRPCResponse) Clone() *GRPCResponse {
 	if g == nil {
 		return nil
 	}
-	out := &GRPCResponse{OK: g.OK, Sent: g.Sent.Clone()}
+	out := &GRPCResponse{OK: g.OK, Sent: g.Sent.Clone(), Received: slices.Clone(g.Received)}
 	if g.Calls != nil {
 		out.Calls = make([]http.Header, len(g.Calls))
 		for i, h := range g.Calls {

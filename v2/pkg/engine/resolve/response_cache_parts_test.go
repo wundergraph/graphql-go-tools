@@ -95,6 +95,28 @@ func TestResponseCacheParts(t *testing.T) {
 		}, res.responseCache.Parts)
 	})
 
+	t.Run("an early part is aged by the wait for later ones", func(t *testing.T) {
+		loader, res, m := partsLoader(t, http.Header{}, "max-age=10", "max-age=60")
+		now := time.Now()
+		res.httpResponseContext.GRPC.Received = []time.Time{now.Add(-4 * time.Second), now}
+		collectGRPC(t, loader, res)
+		require.Len(t, m.parts, 2)
+		require.InDelta(t, 6*time.Second, m.parts[0].TTL, float64(time.Second))
+		require.InDelta(t, 6*time.Second, m.parts[0].ClientTTL, float64(time.Second))
+		require.InDelta(t, time.Minute, m.parts[1].TTL, float64(time.Second))
+	})
+
+	t.Run("a part expired while later ones ran is not stored", func(t *testing.T) {
+		loader, res, m := partsLoader(t, http.Header{}, "max-age=1", "max-age=60")
+		now := time.Now()
+		res.httpResponseContext.GRPC.Received = []time.Time{now.Add(-1250 * time.Millisecond), now}
+		prepared := collectGRPC(t, loader, res)
+		require.Empty(t, prepared.responseCacheItems)
+		require.Equal(t, caching.StoreDecisionNoLifetime, res.responseCache.StoreDecision)
+		require.Equal(t, caching.StoreDecisionNoLifetime, res.responseCache.Parts[0].StoreDecision)
+		require.Nil(t, m.parts)
+	})
+
 	t.Run("a part varying on everything is not stored on its own", func(t *testing.T) {
 		loader, res, _ := partsLoader(t, http.Header{}, "public", "max-age=60")
 		res.httpResponseContext.GRPC.Calls[1].Set("Vary", "*")

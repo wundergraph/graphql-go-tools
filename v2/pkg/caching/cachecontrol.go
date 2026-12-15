@@ -77,6 +77,12 @@ type CachePolicy struct {
 // shared when the response allows it (RFC 9111 §3.5), and is otherwise
 // private.
 func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePolicy {
+	return CachePolicyAfter(headers, sent, defaultTTL, 0)
+}
+
+// CachePolicyAfter is CachePolicyOf for a response held for resident since
+// it arrived: that time counts as age (RFC 9111 §4.2.3).
+func CachePolicyAfter(headers, sent http.Header, defaultTTL, resident time.Duration) CachePolicy {
 	cc, err := cache.ParseCacheControlResponse(headers)
 	if err != nil {
 		return CachePolicy{Decision: StoreDecisionInvalidCacheControl}
@@ -100,6 +106,9 @@ func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePol
 	// Explicit freshness takes precedence over the configured fallback.
 	// Time already spent in upstream caches is gone (RFC 9111 §4.2.3).
 	spent := age(headers)
+	if resident > 0 {
+		spent = min(spent, math.MaxInt64-resident) + resident
+	}
 	hasExpires := len(headers.Values("Expires")) > 0
 	var ttl time.Duration
 	switch {

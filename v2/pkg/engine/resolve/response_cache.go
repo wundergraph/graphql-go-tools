@@ -551,7 +551,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := responseCachePolicy(res, sub.ttl, prepared.responseCachePrivateKeys != nil, l.ctx.responseCache.mergePolicies)
+	policy := responseCachePolicy(res, sub.ttl, prepared.responseCachePrivateKeys != nil, l.ctx.responseCache.mergePolicies, collectedAt)
 	if policy.Decision != caching.StoreDecisionStored {
 		res.responseCache.StoreDecision = policy.Decision
 		return nil
@@ -853,7 +853,7 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
 	// Merged fetches are GraphQL only, so never answered in parts.
-	policy := responseCachePolicy(res, sub.ttl, true, l.ctx.responseCache.mergePolicies)
+	policy := responseCachePolicy(res, sub.ttl, true, l.ctx.responseCache.mergePolicies, collectedAt)
 	headerDecision := policy.Decision
 
 	// One Vary as well: what the merged answer varied on covers every entry in
@@ -1154,14 +1154,24 @@ func responseCacheHeaders(res *result) http.Header {
 
 // responseCachePolicy is what the response allows. A gRPC fetch of several
 // calls reads each alone, keeps each in responseCache.Parts, and is stored
-// only if all are, as merge makes them one.
-func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool, merge ResponseCachePolicyMerge) caching.CachePolicy {
+// only if all are, as merge makes them one. Each call is aged to now: an
+// early call's lifetime runs while later calls are awaited.
+func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool, merge ResponseCachePolicyMerge, now time.Time) caching.CachePolicy {
 	sent := responseCachePolicySent(res)
-	if g := res.grpcResponse(); g != nil && len(g.Calls) > 1 {
+	if g := res.grpcResponse(); g != nil && len(g.Calls) > 0 {
+		resident := func(i int) time.Duration {
+			if i < len(g.Received) && !g.Received[i].IsZero() {
+				return now.Sub(g.Received[i])
+			}
+			return 0
+		}
+		if len(g.Calls) == 1 {
+			return caching.CachePolicyAfter(g.Calls[0], sent, defaultTTL, resident(0))
+		}
 		policies := make([]caching.CachePolicy, len(g.Calls))
 		res.responseCache.Parts = make([]ResponseCachePart, len(policies))
 		for i, header := range g.Calls {
-			policies[i] = caching.CachePolicyOf(header, sent, defaultTTL)
+			policies[i] = caching.CachePolicyAfter(header, sent, defaultTTL, resident(i))
 			outcome := ResponseCachePart{StoreDecision: policies[i].Decision}
 			// In the whole fetch's order: Vary, then private without an id.
 			if outcome.StoreDecision == caching.StoreDecisionStored {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/metadata"
 )
@@ -54,7 +55,9 @@ const (
 // transport, in the goroutine that runs the call.
 type callMetadata struct {
 	// header holds responseHeaderNames from header, then trailer, metadata.
-	header        http.Header
+	header http.Header
+	// receivedAt is when the response arrived.
+	receivedAt    time.Time
 	tags          []string
 	entityTags    [][]string
 	entityTagsSet bool
@@ -84,6 +87,7 @@ func (m *callMetadata) recordConnect(header, trailer http.Header) {
 }
 
 func (m *callMetadata) record(header, trailer func(metadataName) []string) {
+	m.receivedAt = time.Now()
 	if m.header == nil {
 		m.header = make(http.Header)
 	}
