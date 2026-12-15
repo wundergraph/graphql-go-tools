@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.36.3](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.2...v2.36.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **plan:** saturate unrepresentable operation costs ([#1827](https://github.com/wundergraph/graphql-go-tools/issues/1827)) ([aa1bc47](https://github.com/wundergraph/graphql-go-tools/commit/aa1bc47adacd97c00a83f525bae5ce461f867542))
+
 ## [2.36.2](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.1...v2.36.2) (2026-12-14)
 
 
