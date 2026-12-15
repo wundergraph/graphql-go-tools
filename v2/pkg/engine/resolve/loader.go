@@ -2351,6 +2351,8 @@ func (l *Loader) singleFlightAllowed(fetchItem *FetchItem) bool {
 	return false
 }
 
+var errSingleFlightLeaderAborted = goerrors.New("singleflight leader aborted")
+
 func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem *FetchItem, input []byte, res *result) error {
 
 	// A query is already the default unless an enclosing operation set a different type.
@@ -2372,20 +2374,36 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	}
 
 	item, shared := l.singleFlight.GetOrCreateItem(fetchItem, input, extraKey)
-	if res.singleFlightStats != nil {
-		res.singleFlightStats.used = true
-		res.singleFlightStats.shared = shared
-	}
+	for attempt := 0; ; attempt++ {
+		if res.singleFlightStats != nil {
+			res.singleFlightStats.used = true
+			res.singleFlightStats.shared = shared
+		}
+		if !shared {
+			break
+		}
 
-	if shared {
 		select {
 		case <-item.loaded:
 		case <-ctx.Done():
-			return ctx.Err()
 		}
-
+		// Cancellation wins even if the leader finished at the same time.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if item.err != nil {
-			return item.err
+			if !goerrors.Is(item.err, errSingleFlightLeaderAborted) {
+				return item.err
+			}
+			// Rejoin once so followers can share the retry.
+			if attempt == 0 {
+				item, shared = l.singleFlight.getOrCreateItemByKey(item.SFKey, item.FetchKey)
+				continue
+			}
+			if res.singleFlightStats != nil {
+				*res.singleFlightStats = singleFlightStats{}
+			}
+			return l.loadByContextDirect(ctx, source, headers, input, res)
 		}
 
 		res.out = item.response
@@ -2408,19 +2426,18 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 		return nil
 	}
 
-	// helps the http client to create buffers at the right size
-	ctx = httpclient.WithHTTPClientSizeHint(ctx, item.sizeHint)
-
+	// A panic or runtime.Goexit must wake followers without publishing an empty success.
+	item.err = errSingleFlightLeaderAborted
 	defer l.singleFlight.Finish(item)
 
-	// Perform the actual load
-	err := l.loadByContextDirect(ctx, source, headers, input, res)
-	if err != nil {
-		item.err = err
+	ctx = httpclient.WithHTTPClientSizeHint(ctx, item.sizeHint)
+	if err := l.loadByContextDirect(ctx, source, headers, input, res); err != nil {
+		if ctx.Err() == nil {
+			item.err = err
+		}
 		return err
 	}
 
-	item.response = res.out
 	// Capture the leader's HTTP response metadata so followers can reuse it.
 	// The ResponseContext was populated by the HTTP client during loadByContextDirect.
 	if rc := httpclient.GetResponseContext(ctx); rc != nil {
@@ -2432,6 +2449,8 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 			item.requestHeaders = rc.Response.Request.Header.Clone()
 		}
 	}
+	item.response = res.out
+	item.err = nil
 	return nil
 }
 
