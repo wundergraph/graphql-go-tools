@@ -487,8 +487,8 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 
 	_ = r.walkObject(rootData, r.data)
 	if legacyDefer {
-		// An authorizer error outside an item fails the frame.
-		r.takeLegacyFragmentError()
+		// An authorizer error while the walk looks for anchors fails the frame.
+		r.takeLegacyAuthorizerError()
 	}
 	if r.authorizationError != nil {
 		// Scope the authorizer error to this defer: record it as the fragment's
@@ -532,8 +532,8 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 
 	// Direct children whose anchor survived the render are announced now (lazily)
 	// and scheduled by the caller; the rest are cancelled.
-	// In the legacy format, a failed fetch or a fragment error cancels all of them.
-	if !legacyDefer || r.legacyFrame.hardErr == nil && r.legacyFrame.fragErr == nil {
+	// In the legacy format, a failed fetch or an authorizer error cancels all of them.
+	if !legacyDefer || r.legacyFrame.hardErr == nil && r.legacyFrame.authErr == nil {
 		liveChildren = r.liveChildDescriptors(r.currentDefer.ID)
 	}
 
@@ -1465,7 +1465,7 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 
 	renderFields, passThroughFields := r.collectDeferFields(obj)
 
-	if len(renderFields) > 0 && r.legacyOutsideItem() {
+	if len(renderFields) > 0 && r.legacyLookingForAnchors() {
 		if !r.walkLegacyItem(obj, value, renderFields) {
 			// The items of the same defer below a failed item are not sent.
 			return false
@@ -1509,8 +1509,10 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 	// we do not search for the other fields when defer is 0 because it is impossible to have non-deferred fields under the deferred parent
 	if r.currentDefer != nil && len(passThroughFields) > 0 {
 		// look for additional nested fields which may have matching defer id
-		// Outside a legacy item, an error ends the walk of this object only.
-		if r.walkFields(obj, value, parent, walkFieldsFilter{passThroughFields: passThroughFields, passThrough: true, enabled: true}) && !r.legacyOutsideItem() {
+		filter := walkFieldsFilter{passThroughFields: passThroughFields, passThrough: true, enabled: true}
+		// While the walk looks for anchors, an error ends the walk of this object only:
+		// it does not go up to the parent.
+		if r.walkFields(obj, value, parent, filter) && !r.legacyLookingForAnchors() {
 			return true
 		}
 	}
@@ -1651,8 +1653,8 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 		if !r.render() {
 			skip := r.authorizeField(value, obj.Fields[i])
 			if skip {
-				if r.legacyOutsideItem() {
-					// Outside a legacy item the walk nulls nothing; it only does not go into a denied field.
+				if r.legacyLookingForAnchors() {
+					// While the walk looks for anchors, it nulls nothing; it only does not go into a denied field.
 					continue
 				}
 				if obj.Fields[i].Value.NodeNullable() {
@@ -1690,8 +1692,8 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 		r.currentFieldInfo = obj.Fields[i].Info
 		err := r.walkNode(obj.Fields[i].Value, value)
 		if err {
-			if r.legacyOutsideItem() {
-				// Outside a legacy item an error nulls nothing and ends the walk of this object.
+			if r.legacyLookingForAnchors() {
+				// While the walk looks for anchors, an error nulls nothing and ends the walk of this object.
 				return true
 			}
 			if r.render() {
@@ -1988,8 +1990,8 @@ func (r *Resolvable) walkArray(arr *Array, value *astjson.Value) bool {
 		err := r.walkNode(arr.Item, arrayValue)
 		r.popArrayPathElement()
 		if err {
-			if r.legacyOutsideItem() {
-				// Outside a legacy item an error nulls nothing and ends the walk of this list.
+			if r.legacyLookingForAnchors() {
+				// While the walk looks for anchors, an error nulls nothing and ends the walk of this list.
 				return true
 			}
 			if arr.Item.NodeKind() == NodeKindObject && arr.Item.NodeNullable() {

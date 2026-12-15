@@ -33,7 +33,7 @@ import (
 // The frame walks the data once. Each anchor is resolved on its own, like a whole defer in v0.2:
 // a check walk of its deferred fields, then a write walk if the check passed.
 // So a failed item fails alone, and it keeps its anchor in the data.
-// Outside an item the walk only reads the data.
+// While the walk looks for anchors, it only reads the data.
 
 // legacyDeferFrame holds the items of one frame. The Resolvable reuses it for every frame.
 type legacyDeferFrame struct {
@@ -49,10 +49,10 @@ type legacyDeferFrame struct {
 	// hardErr is the error of a failed group fetch; every item gets a copy.
 	// The caller sets it before each frame, so reset keeps it.
 	hardErr error
-	// fragErr is the first error returned by the authorizer.
+	// authErr is the first error returned by the authorizer.
 	// A denied field is not such an error: it is an error of its own item, and so is a render error.
-	// With fragErr, every item of the frame is written as null, and the first item gets this error.
-	fragErr error
+	// With authErr, every item of the frame is written as null, and the first item gets this error.
+	authErr error
 
 	itemByPath map[string]int
 	keyBuf     []byte
@@ -76,11 +76,11 @@ func (f *legacyDeferFrame) reset() {
 	f.paths = f.paths[:0]
 	f.dataBuf = nil
 	f.fetchErrs = nil
-	f.fragErr = nil
+	f.authErr = nil
 }
 
-// legacyOutsideItem reports whether the walk of a legacy frame is outside an item.
-func (r *Resolvable) legacyOutsideItem() bool {
+// legacyLookingForAnchors reports whether the walk of a legacy frame is looking for anchors.
+func (r *Resolvable) legacyLookingForAnchors() bool {
 	return r.currentDefer != nil &&
 		r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy &&
 		!r.enableDeferRender
@@ -103,8 +103,8 @@ func (r *Resolvable) walkLegacyItem(obj *Object, value *astjson.Value, fields ma
 	start := len(f.paths)
 	f.paths = append(f.paths, r.path...)
 	it := legacyDeferItem{path: f.paths[start:]}
-	// After a fragment error the items are only listed.
-	if f.fragErr == nil {
+	// After an authorizer error the items are only listed.
+	if f.authErr == nil {
 		r.errors = nil
 		r.enableDeferRender = true
 		it.data = r.walkLegacyItemFields(obj, value, fields)
@@ -127,7 +127,7 @@ func (r *Resolvable) walkLegacyItem(obj *Object, value *astjson.Value, fields ma
 func (r *Resolvable) walkLegacyItemFields(obj *Object, value *astjson.Value, fields map[int]struct{}) []byte {
 	filter := walkFieldsFilter{renderFields: fields, enabled: true}
 	failed := r.walkFields(obj, value, nil, filter)
-	if r.takeLegacyFragmentError() || failed {
+	if r.takeLegacyAuthorizerError() || failed {
 		return nil
 	}
 	f := &r.legacyFrame
@@ -147,13 +147,13 @@ func (r *Resolvable) walkLegacyItemFields(obj *Object, value *astjson.Value, fie
 	return f.dataBuf.Bytes()[start:]
 }
 
-// takeLegacyFragmentError moves an authorizer error into the frame and reports it.
-func (r *Resolvable) takeLegacyFragmentError() bool {
+// takeLegacyAuthorizerError moves an authorizer error into the frame and reports it.
+func (r *Resolvable) takeLegacyAuthorizerError() bool {
 	if r.authorizationError == nil {
 		return false
 	}
-	if r.legacyFrame.fragErr == nil {
-		r.legacyFrame.fragErr = r.authorizationError
+	if r.legacyFrame.authErr == nil {
+		r.legacyFrame.authErr = r.authorizationError
 	}
 	r.authorizationError = nil
 	return true
@@ -166,8 +166,8 @@ func (r *Resolvable) printLegacyDeferFrame(hasNext bool) {
 	r.printBytes(lBrace)
 	if len(f.items) > 0 {
 		r.placeLegacyFetchErrors()
-		if f.fragErr != nil {
-			r.appendLegacyError(&f.items[0], fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.fragErr.Error(), nil))
+		if f.authErr != nil {
+			r.appendLegacyError(&f.items[0], fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.authErr.Error(), nil))
 		}
 		r.printLegacyKey(literalIncremental)
 		r.printBytes(lBrack)
@@ -189,7 +189,7 @@ func (r *Resolvable) printLegacyDeferItem(it *legacyDeferItem) {
 	f := &r.legacyFrame
 	r.printBytes(lBrace)
 	r.printLegacyKey(literalData)
-	if it.data != nil && f.fragErr == nil {
+	if it.data != nil && f.authErr == nil {
 		r.printBytes(it.data)
 	} else {
 		r.printBytes(null)
