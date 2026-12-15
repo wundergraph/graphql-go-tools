@@ -1,171 +1,168 @@
 package resolve
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
+	"bytes"
+	"errors"
+	"hash/maphash"
 	"sync"
-	"sync/atomic"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/caching"
-	"github.com/wundergraph/graphql-go-tools/v2/pkg/pool"
 )
 
-// InboundRequestSingleFlight is a sharded goroutine safe single flight implementation to de-couple inbound requests
-// to the GraphQL engine. Contrary to SubgraphRequestSingleFlight, this is not per-subgraph
-// but global for all inbound requests.
-// It's taking into consideration the normalized operation hash, variables hash and headers hash
-// making it robust against collisions
-// for scalability, you can add more shards in case the mutexes are a bottleneck
+// InboundRequestSingleFlight de-duplicates identical inbound requests.
+// The first request for a key leads and runs the operation.
+// Identical requests that arrive while it runs follow and get its result.
+// Unlike SubgraphRequestSingleFlight, it is global for all inbound requests.
+// The key is the operation, variables, headers and private identity.
+// Shards spread the locks; add more if they become a bottleneck.
 type InboundRequestSingleFlight struct {
+	seed   maphash.Seed
 	shards []requestShard
 }
 
+// requestShard guards its flights and their follower counts with one mutex.
+// A follower finds a flight and is counted in one step,
+// and a leader removes its flight and reads the count in one step.
 type requestShard struct {
-	m sync.Map
+	mu      sync.Mutex
+	flights map[inboundRequestKey]*inboundFlight
 }
 
-// Byte layout of inboundRequestKey: three uint64 hashes, then the private
-// identity digest. Zero when the request has no private identity.
-const (
-	keyOperationIDOffset   = 0
-	keyVariablesHashOffset = keyOperationIDOffset + 8
-	keyHeadersHashOffset   = keyVariablesHashOffset + 8
-	keyPrivateIDOffset     = keyHeadersHashOffset + 8
-	keySize                = keyPrivateIDOffset + sha256.Size
-)
-
 // inboundRequestKey is the complete discriminator of one inbound request:
-// operation, variables, headers and private identity. It is the map identity
-// as is, so two requests share a flight only when every part matches.
-type inboundRequestKey [keySize]byte
+// operation, variables, headers and private identity. It is the map key as is,
+// so two requests share a flight only when every field matches.
+// Keep it pointer-free (strings are fine): otherwise maphash.Comparable moves it to the heap.
+type inboundRequestKey struct {
+	operationID   uint64
+	variablesHash uint64
+	headersHash   uint64
+	privateID     caching.Digest // zero when the request has no private identity
+}
 
 const defaultRequestSingleFlightShardCount = 8
 
-// NewRequestSingleFlight creates a InboundRequestSingleFlight with the provided
-// number of shards. If shardCount <= 0, the default of 4 is used.
+// errDeduplicatedLeaderNoResult is what followers get when their leader ends with no response and
+// no error.
+var errDeduplicatedLeaderNoResult = errors.New("deduplicated request failed: leader request ended without a response")
+
+// NewRequestSingleFlight creates a InboundRequestSingleFlight with the provided number of shards.
 func NewRequestSingleFlight(shardCount int) *InboundRequestSingleFlight {
 	if shardCount <= 0 {
 		shardCount = defaultRequestSingleFlightShardCount
 	}
 	r := &InboundRequestSingleFlight{
+		seed:   maphash.MakeSeed(),
 		shards: make([]requestShard, shardCount),
+	}
+	for i := range r.shards {
+		r.shards[i].flights = make(map[inboundRequestKey]*inboundFlight)
 	}
 	return r
 }
 
-type InflightRequest struct {
-	Done chan struct{}
-	Data []byte
-	// SharedData carries opaque state from the leader to followers (e.g. accumulated
-	// response headers). Set by the leader via Context.GetDeduplicationData, read by
-	// followers via Context.SetDeduplicationData. Typed as "any" because the resolve
-	// package is data-agnostic — the caller decides the concrete type.
-	SharedData any
-	// SurrogateKeys are the leader's response cache surrogate keys, so a follower
-	// serving the same body sends the same header.
-	SurrogateKeys []caching.SurrogateKey
-	Err           error
-	ID            inboundRequestKey
+// inboundResult is what a leader hands to its followers, in one piece.
+type inboundResult struct {
+	body []byte
 
-	followerCount atomic.Int32
-	// finished makes Finish* idempotent: a leader may panic after finishing.
-	finished atomic.Bool
+	// sharedData is opaque caller state, e.g. accumulated response headers.
+	// See Context.GetDeduplicationData and Context.SetDeduplicationData.
+	sharedData any
+
+	// surrogateKeys are the leader's response cache surrogate keys,
+	// so a follower serving the same body sends the same header.
+	surrogateKeys []caching.SurrogateKey
+	err           error
 }
 
-func (r *InflightRequest) AddFollower() {
-	r.followerCount.Add(1)
+// inboundFlight is one deduplicated request.
+// Only its leader calls publish and abort.
+// A follower only adds itself to followers, under shard.mu,
+// and reads result only after done is closed.
+type inboundFlight struct {
+	key   inboundRequestKey
+	shard *requestShard
+
+	// done closed when flight is over
+	done chan struct{}
+
+	// result should be read when flight is over
+	result inboundResult
+
+	// followers counter is guarded by shard.mu.
+	followers int32
+
+	// finished is used by the leader goroutine only.
+	finished bool
 }
 
-func (r *InflightRequest) HasFollowers() bool {
-	return r.followerCount.Load() > 0
-}
-
-// GetOrCreate creates a new InflightRequest or returns an existing (shared) one
-// The first caller to create an InflightRequest for a given key is a leader, everyone else a follower
-// GetOrCreate blocks until ctx.ctx.Done() returns or InflightRequest.Done is closed
-// It returns an error if the leader returned an error
-// It returns nil,nil if the inbound request is not eligible for request deduplication
-// or if DisableInboundRequestDeduplication is set to true on Context
-func (r *InboundRequestSingleFlight) GetOrCreate(ctx *Context, response *GraphQLResponse) (*InflightRequest, error) {
-
-	if ctx.ExecutionOptions.DisableInboundRequestDeduplication {
-		return nil, nil
+// join adds a request to the flight for its key.
+// The first request gets the flight to lead.
+// A later one waits and gets the leader's result, or an error when the leader
+// failed or ctx is done.
+// All results are nil when the request is not eligible for deduplication.
+func (r *InboundRequestSingleFlight) join(ctx *Context, response *GraphQLResponse) (lead *inboundFlight, shared *inboundResult, err error) {
+	if ctx.ExecutionOptions.DisableInboundRequestDeduplication || !response.SingleFlightAllowed() {
+		return nil, nil, nil
 	}
 
-	if !response.SingleFlightAllowed() {
-		return nil, nil
-	}
-
-	// Derive a robust key from request ID, variables hash, (optional) headers hash
-	// and the response cache user id (if present)
-	var b inboundRequestKey
-	binary.LittleEndian.PutUint64(b[keyOperationIDOffset:keyVariablesHashOffset], ctx.Request.ID)
-	binary.LittleEndian.PutUint64(b[keyVariablesHashOffset:keyHeadersHashOffset], ctx.VariablesHash)
-	hh := uint64(0)
+	key := inboundRequestKey{operationID: ctx.Request.ID, variablesHash: ctx.VariablesHash}
 	if ctx.SubgraphHeadersBuilder != nil {
-		hh = ctx.SubgraphHeadersBuilder.HashAll()
+		key.headersHash = ctx.SubgraphHeadersBuilder.HashAll()
 	}
-	binary.LittleEndian.PutUint64(b[keyHeadersHashOffset:keyPrivateIDOffset], hh)
 	if privateID, ok := ctx.responseCacheSingleFlightID(); ok {
-		copy(b[keyPrivateIDOffset:], privateID[:])
+		key.privateID = privateID
 	}
 
-	shard := r.shardFor(b)
-
-	request := &InflightRequest{
-		Done: make(chan struct{}),
-		ID:   b,
+	// The hash only picks a shard. A hash collision costs contention.
+	hash := maphash.Comparable(r.seed, key)
+	shard := &r.shards[hash%uint64(len(r.shards))]
+	shard.mu.Lock()
+	flight, found := shard.flights[key]
+	if !found {
+		// Leader is formed:
+		flight = &inboundFlight{key: key, shard: shard, done: make(chan struct{})}
+		shard.flights[key] = flight
+		shard.mu.Unlock()
+		return flight, nil, nil
 	}
+	flight.followers++
+	shard.mu.Unlock()
 
-	inflight, shared := shard.m.LoadOrStore(b, request)
-	if shared {
-		request = inflight.(*InflightRequest)
-		request.AddFollower()
-		select {
-		case <-request.Done:
-			if request.Err != nil {
-				return nil, request.Err
-			}
-			return request, nil
-		case <-ctx.ctx.Done():
-			return nil, ctx.ctx.Err()
+	select {
+	case <-flight.done:
+		if flight.result.err != nil {
+			return nil, nil, flight.result.err
 		}
+		return nil, &flight.result, nil
+	case <-ctx.ctx.Done():
+		return nil, nil, ctx.ctx.Err()
 	}
-
-	return request, nil
 }
 
-func (r *InboundRequestSingleFlight) FinishOk(req *InflightRequest, data []byte) {
-	if req == nil || !req.finished.CompareAndSwap(false, true) {
-		return
+// publish hands the leader's result to its followers.
+// The body may live in the leader's arena, so it is copied when someone follows.
+func (f *inboundFlight) publish(result inboundResult) {
+	if f.finished {
+		return // already published or aborted
 	}
-	shard := r.shardFor(req.ID)
-	shard.m.Delete(req.ID)
-	if req.HasFollowers() {
-		// optimization to only copy when we actually have to
-		req.Data = make([]byte, len(data))
-		copy(req.Data, data)
+	f.finished = true
+
+	f.shard.mu.Lock()
+	delete(f.shard.flights, f.key)
+	followers := f.followers
+	f.shard.mu.Unlock()
+
+	if followers > 0 {
+		result.body = bytes.Clone(result.body)
+		f.result = result
 	}
-	close(req.Done)
+	close(f.done)
 }
 
-func (r *InboundRequestSingleFlight) FinishErr(req *InflightRequest, err error) {
-	if req == nil || !req.finished.CompareAndSwap(false, true) {
-		return
+// abort releases the followers with err, unless the flight was already published.
+func (f *inboundFlight) abort(err error) {
+	if err == nil {
+		err = errDeduplicatedLeaderNoResult
 	}
-	shard := r.shardFor(req.ID)
-	shard.m.Delete(req.ID)
-	req.Err = err
-	close(req.Done)
-}
-
-// shardFor hashes the key down to pick a shard only; the map is keyed by the
-// full key, so a hash collision costs contention, never a shared flight.
-func (r *InboundRequestSingleFlight) shardFor(key inboundRequestKey) *requestShard {
-	h := pool.Hash64.Get()
-	_, _ = h.Write(key[:])
-	sum := h.Sum64()
-	pool.Hash64.Put(h)
-	idx := int(sum % uint64(len(r.shards)))
-	return &r.shards[idx]
+	f.publish(inboundResult{err: err})
 }

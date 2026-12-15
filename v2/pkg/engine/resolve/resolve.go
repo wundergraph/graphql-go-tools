@@ -420,38 +420,40 @@ func (r *Resolver) ResolveGraphQLResponse(ctx *Context, response *GraphQLRespons
 // errDeduplicatedLeaderPanicked is what requests waiting on a panicked leader get.
 var errDeduplicatedLeaderPanicked = errors.New("deduplicated request failed: the request it waited on panicked")
 
-func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLResponse, writer io.Writer) (*GraphQLResolveInfo, error) {
-	resp := &GraphQLResolveInfo{}
+func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLResponse, writer io.Writer) (resp *GraphQLResolveInfo, err error) {
+	resp = &GraphQLResolveInfo{}
 
-	inflight, err := r.inboundRequestSingleFlight.GetOrCreate(ctx, response)
+	lead, shared, err := r.inboundRequestSingleFlight.join(ctx, response)
 	if err != nil {
 		return nil, err
 	}
 
-	if inflight != nil && inflight.Data != nil { // follower
+	if shared != nil { // follower
 		resp.ResolveDeduplicated = true
 		// Apply the leader's shared state (e.g. response headers) to this follower's context
 		// before writing the response, so the response writer can propagate headers correctly.
-		if ctx.SetDeduplicationData != nil && inflight.SharedData != nil {
-			ctx.SetDeduplicationData(ctx.ctx, inflight.SharedData)
+		if ctx.SetDeduplicationData != nil && shared.sharedData != nil {
+			ctx.SetDeduplicationData(ctx.ctx, shared.sharedData)
 		}
-		ctx.setResponseCacheSurrogateKeys(inflight.SurrogateKeys)
+		ctx.setResponseCacheSurrogateKeys(shared.surrogateKeys)
 		responseWriteStart := time.Now()
-		_, err = writer.Write(inflight.Data)
+		_, err = writer.Write(shared.body)
 		resp.ResponseWriteStartTime = responseWriteStart
 		resp.ResponseWriteDuration = time.Since(responseWriteStart)
 		return resp, err
 	}
 
-	if inflight != nil {
-		// A panicking leader would leave its flight registered, and every
-		// later identical request would wait on it forever.
+	if lead != nil {
+		// Every way out releases the followers; after publish this is a no-op.
+		// Without it, a leader that returns or panics early leaves its flight
+		// registered, and every later identical request waits on it forever.
 		defer func() {
 			if p := recover(); p != nil {
-				// Not the panic value: followers may write their error to a client.
-				r.inboundRequestSingleFlight.FinishErr(inflight, errDeduplicatedLeaderPanicked)
+				// Override the panic value with a fixed error.
+				lead.abort(errDeduplicatedLeaderPanicked)
 				panic(p)
 			}
+			lead.abort(err)
 		}()
 	}
 
@@ -470,7 +472,6 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 
 	err = resolvable.Init(ctx, nil, response.Info.OperationType)
 	if err != nil {
-		r.inboundRequestSingleFlight.FinishErr(inflight, err)
 		r.resolveArenaPool.Release(resolveArena)
 		return nil, err
 	}
@@ -484,13 +485,11 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 		// skipped (e.g. query-plan-only responses) there are no origin fetches, so we must not invoke
 		// the authorizer here.
 		if err = authorization.authorizePreFetch(response); err != nil {
-			r.inboundRequestSingleFlight.FinishErr(inflight, err)
 			r.resolveArenaPool.Release(resolveArena)
 			return nil, err
 		}
 		err = loader.LoadGraphQLResponseData(ctx, response)
 		if err != nil {
-			r.inboundRequestSingleFlight.FinishErr(inflight, err)
 			r.resolveArenaPool.Release(resolveArena)
 			return nil, err
 		}
@@ -509,7 +508,6 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	resp.ResponseResolveStartTime = responseResolveStart
 	resp.ResponseResolveDuration = time.Since(responseResolveStart)
 	if err != nil {
-		r.inboundRequestSingleFlight.FinishErr(inflight, err)
 		r.resolveArenaPool.Release(resolveArena)
 		r.responseBufferPool.Release(responseArena)
 		return nil, err
@@ -527,23 +525,25 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	_, err = writer.Write(buf.Bytes())
 	resp.ResponseWriteStartTime = responseWriteStart
 	resp.ResponseWriteDuration = time.Since(responseWriteStart)
-	// Extract data from the leader's context to share with singleflight followers.
+	// Publish before the response buffer is released: the body lives in it.
 	// This runs after the leader has fully resolved and written its response, so all
 	// subgraph response headers have been accumulated on the leader's context.
-	// SharedData MUST be set BEFORE FinishOk, which closes the Done channel and
-	// unblocks followers. Otherwise followers could read SharedData before it is set.
-	if inflight != nil {
+	//
+	// TODO(ROUTER-1010): when the leader's client cancels, followers still get
+	// the leader's error body instead of running on their own.
+	if lead != nil {
+		sfResult := inboundResult{body: buf.Bytes()}
 		if ctx.GetDeduplicationData != nil {
-			inflight.SharedData = ctx.GetDeduplicationData(ctx.ctx)
+			sfResult.sharedData = ctx.GetDeduplicationData(ctx.ctx)
 		}
 		// Not on an errored body: the leader's writer marks it no-store and
 		// withholds the tag header, and a follower has no errors of its own to
 		// decide that by.
 		if ctx.SubgraphErrors() == nil {
-			inflight.SurrogateKeys = ctx.ResponseCacheSurrogateKeys()
+			sfResult.surrogateKeys = ctx.ResponseCacheSurrogateKeys()
 		}
+		lead.publish(sfResult)
 	}
-	r.inboundRequestSingleFlight.FinishOk(inflight, buf.Bytes())
 	// all data is written to the client
 	// we're safe to release our buffer
 	r.responseBufferPool.Release(responseArena)

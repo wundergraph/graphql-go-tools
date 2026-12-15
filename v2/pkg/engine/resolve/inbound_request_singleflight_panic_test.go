@@ -3,6 +3,9 @@ package resolve
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -68,14 +71,7 @@ func TestInboundSingleFlight_LeaderPanicReleasesFlight(t *testing.T) {
 		followerErr <- err
 	}()
 	require.Eventually(t, func() bool {
-		joined := false
-		for i := range r.inboundRequestSingleFlight.shards {
-			r.inboundRequestSingleFlight.shards[i].m.Range(func(_, v any) bool {
-				joined = joined || v.(*InflightRequest).HasFollowers()
-				return true
-			})
-		}
-		return joined
+		return r.inboundRequestSingleFlight.maxFollowers() > 0
 	}, 3*time.Second, 5*time.Millisecond)
 
 	close(hooks.release)
@@ -106,5 +102,75 @@ func TestInboundSingleFlight_LeaderPanicReleasesFlight(t *testing.T) {
 		require.Equal(t, `{"data":{"name":"Jens"}}`, res.out)
 	case <-time.After(3 * time.Second):
 		t.Fatal("request after the panic is wedged on the stale flight")
+	}
+}
+
+// blockingFailRateLimiter fails once release is closed.
+type blockingFailRateLimiter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (l *blockingFailRateLimiter) RateLimitPreFetch(*Context, *FetchInfo, json.RawMessage) (*RateLimitDeny, error) {
+	close(l.entered)
+	<-l.release
+	return nil, errors.New("rate limiter failed")
+}
+
+func (l *blockingFailRateLimiter) RenderResponseExtension(*Context, io.Writer) error {
+	return nil
+}
+
+func TestInboundSingleFlight_LeaderErrorReleasesFollowers(t *testing.T) {
+	// This test guards the deferred lead.abort(err) in ArenaResolveGraphQLResponse.
+	// The leader fails in the rate limiter.
+	ctrl := gomock.NewController(t)
+	ds := NewMockDataSource(ctrl)
+	ds.EXPECT().Load(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return([]byte(`{"data":{"name":"Jens"}}`), nil).AnyTimes()
+
+	response := &GraphQLResponse{
+		Info: &GraphQLResponseInfo{OperationType: ast.OperationTypeQuery},
+		Fetches: SingleWithPath(&SingleFetch{
+			FetchConfiguration: FetchConfiguration{
+				DataSource:     ds,
+				PostProcessing: PostProcessingConfiguration{SelectResponseDataPath: []string{"data"}},
+			},
+			Info: &FetchInfo{DataSourceID: "users", DataSourceName: "users"},
+		}, "query"),
+		Data: &Object{Fields: []*Field{{Name: []byte("name"), Value: &String{Path: []string{"name"}}}}},
+	}
+
+	r := newResolver(t.Context())
+	limiter := &blockingFailRateLimiter{entered: make(chan struct{}), release: make(chan struct{})}
+	leaderErr := make(chan error, 1)
+	go func() {
+		ctx := NewContext(t.Context())
+		ctx.Request.ID = 43
+		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
+		ctx.SetRateLimiter(limiter)
+		_, err := r.ArenaResolveGraphQLResponse(ctx, response, &bytes.Buffer{})
+		leaderErr <- err
+	}()
+	<-limiter.entered
+
+	followerErr := make(chan error, 1)
+	go func() {
+		ctx := NewContext(t.Context())
+		ctx.Request.ID = 43
+		_, err := r.ArenaResolveGraphQLResponse(ctx, response, &bytes.Buffer{})
+		followerErr <- err
+	}()
+	require.Eventually(t, func() bool {
+		return r.inboundRequestSingleFlight.maxFollowers() > 0
+	}, 3*time.Second, 5*time.Millisecond)
+
+	close(limiter.release)
+	require.EqualError(t, <-leaderErr, "rate limiter failed")
+	select {
+	case err := <-followerErr:
+		require.EqualError(t, err, "rate limiter failed")
+	case <-time.After(3 * time.Second):
+		t.Fatal("follower still waiting on the failed leader")
 	}
 }
