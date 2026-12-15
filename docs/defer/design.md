@@ -480,7 +480,7 @@ The structure of the execution satisfies this dependency:
 6. `pruneDeadDefers` removes the subtrees of the top-level defers that did not survive.
    When no defer survives, no deferred fetch runs.
    The initial `Flush(true)` writes the closing boundary.
-7. It sets the `outstanding` counter to the number of surviving top-level defers.
+7. It keeps the surviving top-level defers in `pendingDefers`.
    Then it runs the defer tree.
 
 #### Phase barrier
@@ -518,7 +518,8 @@ Then every anchor reads as dead.
   The other children never run.
 - **Parallel**: it runs each child on a plain `errgroup.Group`.
   A failed group does not cancel its siblings.
-  A branch returns its error only when the client context is cancelled.
+  Each branch propagates writer failures, request cancellation and expiry to the caller.
+  A branch can detect an elapsed deadline before the context timer reports an error.
 
 #### Resolving one group
 
@@ -530,8 +531,11 @@ All loaders and the resolvable share one arena and one `DataBuffer`.
   The network phase allocates nothing from the arena.
 - **Render phase**: the resolver takes the `DataBuffer` lock.
   The loader merges the results into the shared tree.
-  The resolvable renders the payload, and the writer flushes it.
+  The resolver records the group's subgraph errors in the request context, even if the request has ended.
+  If the request is still live and the writer has not failed, the resolvable renders the payload and the writer flushes it.
   The lock prevents two groups from writing interleaved payloads or allocating from the arena at the same time.
+  A failed `Write` or `Flush` stops all further writes and flushes, including the final deadline payload.
+  The resolver returns the writer error even if a sibling reported expiry first.
 
 Each group loader collects only the errors of its own fetches.
 So a payload contains only the errors of its own group.
@@ -565,22 +569,26 @@ The resolver then writes the payload:
   `errors` is present only when the fragment has no data to deliver.
 - `pending: [...]`, with the children of this defer whose anchor survived.
   The resolver announces a nested defer in the payload of its parent, not in the initial payload.
-- `hasNext`, from the `outstanding` counter.
+- `hasNext`, true while any announced defer still awaits completion.
 
-#### The `outstanding` counter
+#### Tracking pending defers
 
-`outstanding` counts the announced defers that are not completed.
-It starts at the number of surviving top-level defers.
-Each payload adds the number of announced children and subtracts one for the completed defer.
-The payload that sets the counter to `0` has `"hasNext":false`.
-All changes and all writes happen under the `DataBuffer` lock, so the counter is a plain `int64`.
+The resolver starts each render with the number of entries in `pendingDefers`.
+The frame adds the number of announced children and subtracts one for the completed defer.
+A count of zero gives `"hasNext":false`.
+After a successful flush, the resolver removes the completed ID and adds the announced children under the `DataBuffer` lock.
 
-#### Client cancellation
+#### Client cancellation and request deadlines
 
-Deferred execution handles client cancellation in the same way as synchronous execution.
-The client context cancels every running fetch.
-A parallel branch returns its error only after the client context is cancelled.
-The resolver can still prepare a payload after the cancellation, but the client does not receive it.
+After the initial flush, the resolver checks the request before starting deferred work, after taking the render lock and after rendering into scratch space.
+Cancellation stops further work and suppresses the next flush, even if the writer has buffered bytes.
+The resolver returns `context.Canceled` and calls `Complete()`.
+
+When the deadline expires, the resolver skips remaining fetches and renders.
+A frame already being written can finish because the writer cannot replace its buffered bytes.
+Once the parallel branches have joined, the resolver checks again for cancellation before writing a single final payload with `"hasNext":false`.
+Its `completed` array lists each still-pending ID in ascending order with a `context deadline exceeded` error.
+The resolver calls `Complete()` and returns success if the writer accepted the final payload.
 
 ### 2.6 Wire format
 
