@@ -50,7 +50,8 @@ type pathBuilderVisitor struct {
 
 	fieldDependsOn           map[fieldIndexKey][]int // fieldDependsOn is a map[fieldRef][]fieldRef - holds list of field refs which are required by a field ref, e.g. field should be planned only after required fields were planned
 	fieldRequirementsConfigs map[fieldIndexKey][]FederationFieldConfiguration
-	processedFieldDeps       map[fieldIndexKey][]int // processedFieldDeps tracks which plannerIds have already had dependencies wired for a given fieldIndexKey - pair of fieldRef and dsHash
+	fieldContextArguments    map[fieldIndexKey][]ContextArgumentPlan // fieldContextArguments holds the @fromContext arguments of a field
+	processedFieldDeps       map[fieldIndexKey][]int                 // processedFieldDeps tracks which plannerIds have already had dependencies wired for a given fieldIndexKey - pair of fieldRef and dsHash
 
 	currentFetchPath    []resolve.FetchItemPathElement
 	currentResponsePath []string
@@ -760,13 +761,18 @@ func (c *pathBuilderVisitor) addFieldDependencies(field *currentFieldInfo, curre
 	}
 	c.processedFieldDeps[fieldKey] = append(c.processedFieldDeps[fieldKey], currentPlannerIdx)
 
-	requiresConfigurations, ok := c.fieldRequirementsConfigs[fieldKey]
-	if !ok {
+	requiresConfigurations, hasRequires := c.fieldRequirementsConfigs[fieldKey]
+	contextArguments, hasContext := c.fieldContextArguments[fieldKey]
+	if !hasRequires && !hasContext {
 		c.walker.StopWithInternalErr(fmt.Errorf("missing field requirements configuration for field %s.%s fieldRef %d", field.typeName, field.fieldName, field.fieldRef))
 	}
 	for _, requiresConfiguration := range requiresConfigurations {
 		// add required fields to the current planner to pass it in the representation variables
 		c.planners[currentPlannerIdx].RequiredFields().AppendIfNotPresent(requiresConfiguration)
+	}
+	for _, plan := range contextArguments {
+		// add context arguments to the current planner to write them into the subgraph query
+		c.planners[currentPlannerIdx].AddContextArgument(field.fieldRef, plan)
 	}
 
 	// add dependency to current field planner for all fields which we were waiting for
@@ -861,7 +867,10 @@ func (c *pathBuilderVisitor) planWithExistingPlanners(field *currentFieldInfo) (
 			return config.FieldName != ""
 		})
 
-		if fieldHasRequiresDirective {
+		// a field with @fromContext arguments waits for the context fields, like a field with requires
+		fieldHasContextArguments := len(c.fieldContextArguments[fieldKey]) > 0
+
+		if fieldHasRequiresDirective || fieldHasContextArguments {
 			// we should not plan fields with requires on the same planner as its dependencies,
 			// because field with requires always will need an additional fetch before could be planned.
 			// or the current planner provides dependencies for one of the requires dependency
@@ -870,7 +879,7 @@ func (c *pathBuilderVisitor) planWithExistingPlanners(field *currentFieldInfo) (
 			}
 
 			// if we do have a conflict plan the field on a different planner
-			if plannerConfig.RequiredFields().HasArgumentConflictWith(requiresConfigurations) {
+			if fieldHasRequiresDirective && plannerConfig.RequiredFields().HasArgumentConflictWith(requiresConfigurations) {
 				continue
 			}
 		}

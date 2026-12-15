@@ -397,6 +397,8 @@ const multiHopCompoundKeyExpectedPlan = `
       QueryPlan: nil,
       OperationName: "",
       SubgraphOperation: nil,
+      ContextArguments: [
+      ],
      },
      FetchDependencies: {
       FetchID: 0,
@@ -441,6 +443,8 @@ const multiHopCompoundKeyExpectedPlan = `
       QueryPlan: nil,
       OperationName: "",
       SubgraphOperation: nil,
+      ContextArguments: [
+      ],
      },
      FetchDependencies: {
       FetchID: 1,
@@ -504,6 +508,8 @@ const multiHopCompoundKeyExpectedPlan = `
       QueryPlan: nil,
       OperationName: "",
       SubgraphOperation: nil,
+      ContextArguments: [
+      ],
      },
      FetchDependencies: {
       FetchID: 2,

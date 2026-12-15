@@ -174,6 +174,7 @@ type BatchEntityFetch struct {
 	DataSourceIdentifier []byte
 	Trace                *DataSourceLoadTrace
 	Info                 *FetchInfo
+	ContextArguments     []ContextArgumentFetch // @fromContext arguments, copied from FetchConfiguration
 }
 
 func (b *BatchEntityFetch) Dependencies() *FetchDependencies {
@@ -214,6 +215,7 @@ type EntityFetch struct {
 	DataSourceIdentifier []byte
 	Trace                *DataSourceLoadTrace
 	Info                 *FetchInfo
+	ContextArguments     []ContextArgumentFetch // @fromContext arguments, copied from FetchConfiguration
 }
 
 func (e *EntityFetch) Dependencies() *FetchDependencies {
@@ -285,6 +287,16 @@ type FetchConfiguration struct {
 	// MultiFetch stage; it is cleared during postprocessing and never reaches
 	// the executable plan. Nil unless plan.Configuration.EnableMultiFetch is set.
 	SubgraphOperation *SubgraphOperation
+
+	// ContextArguments lists the @fromContext arguments of the fetch; empty for every other fetch.
+	// The loader sends such a fetch once per distinct set of context values.
+	ContextArguments []ContextArgumentFetch
+}
+
+// ContextArgumentFetch tells the loader where one context value is, relative to the response.
+type ContextArgumentFetch struct {
+	ProviderDepth int      // number of fields from the root of the response to the provider object
+	ValuePath     []string // field names to follow inside the provider to reach the value
 }
 
 func (fc *FetchConfiguration) Equals(other *FetchConfiguration) bool {
@@ -323,6 +335,11 @@ func (fc *FetchConfiguration) Equals(other *FetchConfiguration) bool {
 		return false
 	}
 	if fc.SetTemplateOutputToNullOnVariableNull != other.SetTemplateOutputToNullOnVariableNull {
+		return false
+	}
+	if !slices.EqualFunc(fc.ContextArguments, other.ContextArguments, func(a, b ContextArgumentFetch) bool {
+		return a.ProviderDepth == b.ProviderDepth && slices.Equal(a.ValuePath, b.ValuePath)
+	}) {
 		return false
 	}
 

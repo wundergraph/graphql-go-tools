@@ -368,6 +368,10 @@ func (c *createMultiFetch) isCandidate(node *resolve.FetchTreeNode) bool {
 	if !fetch.RequiresEntityFetch && !fetch.RequiresEntityBatchFetch {
 		return false
 	}
+	if len(fetch.ContextArguments) > 0 {
+		// sent once per distinct context value, each time with different variables, so never merged
+		return false
+	}
 	if fetch.SubgraphOperation == nil || fetch.Info == nil {
 		return false
 	}

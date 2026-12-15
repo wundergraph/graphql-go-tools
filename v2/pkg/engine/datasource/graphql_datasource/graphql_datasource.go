@@ -474,6 +474,7 @@ func (p *Planner[T]) ConfigureFetch() resolve.FetchConfiguration {
 		QueryPlan:                             p.queryPlan,
 		OperationName:                         p.propagatedOperationName,
 		SubgraphOperation:                     subgraphOperation,
+		ContextArguments:                      p.contextArgumentFetches(),
 	}
 }
 
@@ -793,7 +794,9 @@ func (p *Planner[T]) EnterField(ref int) {
 		if p.config.customScalarTypeFields[i].TypeName == typeName && p.config.customScalarTypeFields[i].FieldName == fieldName {
 			p.insideCustomScalarField = true
 			p.customScalarFieldRef = ref
-			p.addFieldArguments(p.addCustomField(ref), ref, fieldConfiguration)
+			upstreamFieldRef := p.addCustomField(ref)
+			p.addFieldArguments(upstreamFieldRef, ref, fieldConfiguration) // arguments the client wrote
+			p.addContextArguments(upstreamFieldRef, ref, typeName)         // hidden @fromContext arguments
 			return
 		}
 	}
@@ -810,7 +813,9 @@ func (p *Planner[T]) EnterField(ref int) {
 
 	p.handleOnTypeInlineFragment()
 
-	p.addFieldArguments(p.addField(ref), ref, fieldConfiguration)
+	upstreamFieldRef := p.addField(ref)
+	p.addFieldArguments(upstreamFieldRef, ref, fieldConfiguration) // arguments the client wrote
+	p.addContextArguments(upstreamFieldRef, ref, typeName)         // hidden @fromContext arguments
 }
 
 func (p *Planner[T]) addFieldArguments(upstreamFieldRef int, fieldRef int, fieldConfiguration *plan.FieldConfiguration) {

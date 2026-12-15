@@ -87,7 +87,11 @@ type fieldsIndex struct {
 
 func (d *DataSourceMetadata) Init() error {
 	d.InitNodesIndex()
-	return d.InitKeys()
+	if err := d.InitKeys(); err != nil {
+		return err
+	}
+	// check every context argument and fill its fieldSet and valuePath
+	return d.InitContextArguments()
 }
 
 func (d *DataSourceMetadata) InitKeys() error {
@@ -364,10 +368,12 @@ func (d *dataSourceConfiguration[T]) GetCostConfig() *DataSourceCostConfig {
 
 type DataSourcePlannerConfiguration struct {
 	RequiredFields FederationFieldConfigurations
-	ParentPath     string
-	PathType       PlannerPathType
-	IsNested       bool
-	Options        plannerConfigurationOptions
+	// ContextArguments maps a field ref to its @fromContext arguments; nil for most requests.
+	ContextArguments map[int][]ContextArgumentPlan
+	ParentPath       string
+	PathType         PlannerPathType
+	IsNested         bool
+	Options          plannerConfigurationOptions
 }
 
 type PlannerPathType int

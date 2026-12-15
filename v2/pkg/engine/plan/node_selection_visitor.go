@@ -28,7 +28,10 @@ type nodeSelectionVisitor struct {
 	nodeSuggestions *NodeSuggestions // nodeSuggestions holds information about suggested data sources for each field
 
 	selectionSetRefs []int // selectionSetRefs is a stack of selection set refs - used to add required fields
-	skipFieldsRefs   []int // skipFieldsRefs holds required field refs added by planner and should not be added to user response
+	// selectionSetScopes is pushed and popped together with selectionSetRefs, and also holds each set's type and depth.
+	// It is used to find the provider of a context argument above the current field.
+	selectionSetScopes []selectionSetScope
+	skipFieldsRefs     []int // skipFieldsRefs holds required field refs added by planner and should not be added to user response
 
 	pendingKeyRequirements   map[int]pendingKeyRequirements   // pendingKeyRequirements is a map[selectionSetRef][]keyRequirements
 	pendingFieldRequirements map[int]pendingFieldRequirements // pendingFieldRequirements is a map[selectionSetRef]fieldRequirements
@@ -41,6 +44,8 @@ type nodeSelectionVisitor struct {
 	fieldRequirementsConfigs    map[fieldIndexKey][]FederationFieldConfiguration // fieldRequirementsConfigs is a map[fieldIndexKey]FederationFieldConfiguration - holds a list of required configuratuibs for a field ref to later built representation variables
 	fieldLandedTo               map[int]DSHash                                   // fieldLandedTo is a map[fieldRef]DSHash - holds a datasource hash where field was landed to
 	fieldDependencyKind         map[fieldDependencyKey]fieldDependencyKind
+	visitedFieldsContextChecks  map[fieldIndexKey]struct{}              // visitedFieldsContextChecks is a map[fieldIndexKey] of already processed fields which we check for @fromContext arguments
+	fieldContextArguments       map[fieldIndexKey][]ContextArgumentPlan // fieldContextArguments is a map[fieldIndexKey] of the context arguments of a field, used to build the argument variables
 
 	firstRun     bool // firstRun is a flag to indicate that we're running the nodeSelectionVisitor the first time
 	hasNewFields bool // hasNewFields is used to determine if we need to run the planner again. It will be true in case required fields were added
@@ -169,6 +174,7 @@ func (c *nodeSelectionVisitor) EnterDocument(operation, definition *ast.Document
 	} else {
 		c.selectionSetRefs = c.selectionSetRefs[:0]
 	}
+	c.selectionSetScopes = c.selectionSetScopes[:0]
 
 	if !c.firstRun {
 		return
@@ -187,6 +193,8 @@ func (c *nodeSelectionVisitor) EnterDocument(operation, definition *ast.Document
 	c.pendingKeyRequirements = make(map[int]pendingKeyRequirements)
 	c.pendingFieldRequirements = make(map[int]pendingFieldRequirements)
 	c.fieldDependencyKind = make(map[fieldDependencyKey]fieldDependencyKind)
+	c.visitedFieldsContextChecks = make(map[fieldIndexKey]struct{})
+	c.fieldContextArguments = make(map[fieldIndexKey][]ContextArgumentPlan)
 
 	c.fieldDependsOn = make(map[fieldIndexKey][]int)
 	c.fieldRefDependsOn = make(map[int][]int)
@@ -207,6 +215,12 @@ func (c *nodeSelectionVisitor) EnterOperationDefinition(ref int) {
 func (c *nodeSelectionVisitor) EnterSelectionSet(ref int) {
 	c.debugPrint("EnterSelectionSet ref:", ref)
 	c.selectionSetRefs = append(c.selectionSetRefs, ref)
+	// push the same set with its type and depth, to find context providers later
+	c.selectionSetScopes = append(c.selectionSetScopes, selectionSetScope{
+		ref:        ref,
+		typeName:   c.walker.EnclosingTypeDefinition.NameString(c.definition),
+		fieldDepth: c.fieldDepth(),
+	})
 
 	c.handleRequiresInSelectionSet(ref)
 }
@@ -232,6 +246,7 @@ func (c *nodeSelectionVisitor) LeaveSelectionSet(ref int) {
 	c.debugPrint("LeaveSelectionSet ref:", ref)
 	c.processPendingKeyRequirements(ref)
 	c.selectionSetRefs = c.selectionSetRefs[:len(c.selectionSetRefs)-1]
+	c.selectionSetScopes = c.selectionSetScopes[:len(c.selectionSetScopes)-1]
 }
 
 func (c *nodeSelectionVisitor) EnterField(fieldRef int) {
@@ -290,6 +305,8 @@ func (c *nodeSelectionVisitor) handleEnterField(fieldRef int, handleRequires boo
 		if handleRequires {
 			// check if the field has @requires directive
 			c.handleFieldRequiredByRequires(fieldCtx)
+			// check if the field has arguments with @fromContext directive
+			c.handleFieldContextArguments(fieldCtx)
 			// skip to the next suggestion as we only handle requires here
 			continue
 		}
