@@ -115,6 +115,7 @@ type Resolvable struct {
 	// skipValueCompletion suppresses value-completion extension output for this
 	// render (set from the loader when a fetch had errors but no data).
 	skipValueCompletion bool
+	responseBytes       int
 
 	// deferMode switches rendering between a single complete response and
 	// incremental (@defer) delivery.
@@ -248,6 +249,7 @@ func (r *Resolvable) Reset() {
 	r.wroteErrors = false
 	r.wroteData = false
 	r.skipValueCompletion = false
+	r.responseBytes = 0
 	r.data = nil
 	r.errors = nil
 	r.valueCompletion = nil
@@ -292,6 +294,7 @@ func (r *Resolvable) initCostControl() {
 
 func (r *Resolvable) Init(ctx *Context, initialData []byte, operationType ast.OperationType) (err error) {
 	r.ctx = ctx
+	r.responseBytes = 0
 	ctx.setResponseCacheSurrogateKeys(nil)
 	if r.authorization == nil {
 		r.authorization = NewFieldAuthorization(ctx)
@@ -2125,6 +2128,11 @@ func (r *Resolvable) walkString(s *String, value *astjson.Value) bool {
 			} else {
 				r.renderScalarFieldBytes(content, s.Nullable)
 			}
+		} else if buf, ok := r.out.(*bytes.Buffer); ok && r.printErr == nil &&
+			r.ctx != nil && r.ctx.fieldRenderer == nil && buf.Available() >= len(value.GetStringBytes())+2 {
+			// Use spare output capacity instead of copying through marshalBuf.
+			// MarshalTo can still grow the slice if escaping needs more space.
+			_, r.printErr = buf.Write(value.MarshalTo(buf.AvailableBuffer()))
 		} else {
 			r.renderScalarFieldValue(value, s.Nullable)
 		}

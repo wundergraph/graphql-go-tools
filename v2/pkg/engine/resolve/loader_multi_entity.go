@@ -582,6 +582,7 @@ func (l *Loader) parseMultiEntityResponse(res *result) (*astjson.Value, bool) {
 		// guards. loadPhase recorded no errored fetch ID, so dependents still run.
 		return nil, false
 	}
+	l.countResponseBytes(len(res.out))
 	return response, true
 }
 
@@ -679,6 +680,7 @@ func (l *Loader) applyCachedEntriesToResponse(prepared *preparedFetch, response 
 			if parseErr != nil {
 				return errors.WithStack(fmt.Errorf("cached entity for alias %s: %w", entry.entry.Alias, parseErr))
 			}
+			l.countResponseBytes(len(value))
 			astjson.AppendToArray(l.jsonArena, entities, parsed)
 		}
 
