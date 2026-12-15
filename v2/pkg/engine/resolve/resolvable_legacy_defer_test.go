@@ -78,17 +78,17 @@ func legacyRun(t *testing.T, r *Resolver, ctx *Context, response *GraphQLDeferRe
 
 func legacyAssertFrames(t *testing.T, w *testDeferWriter, want ...string) {
 	t.Helper()
-	assert.Equal(t, compactFrames(t, want...), w.payloads)
+	assert.Equal(t, compactJSON(t, want...), w.payloads)
 	assert.True(t, w.complete, "the stream did not complete")
 }
 
-// compactFrames compacts each expected frame and keeps the order of the object keys.
-func compactFrames(t *testing.T, frames ...string) []string {
+// compactJSON compacts each expected value and keeps the order of the object keys.
+func compactJSON(t *testing.T, values ...string) []string {
 	t.Helper()
-	out := make([]string, 0, len(frames))
-	for _, frame := range frames {
+	out := make([]string, 0, len(values))
+	for i, value := range values {
 		var buf bytes.Buffer
-		require.NoError(t, json.Compact(&buf, []byte(frame)))
+		require.NoError(t, json.Compact(&buf, []byte(value)), "expected value %d: %s", i, value)
 		out = append(out, buf.String())
 	}
 	return out
@@ -777,7 +777,7 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		}
 		w := &testDeferWriter{}
 		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
-		assert.Equal(t, compactFrames(t,
+		assert.Equal(t, compactJSON(t,
 			`{
 				"data": null,
 				"path": ["item"],
@@ -866,7 +866,7 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		t.Parallel()
 		a, b := healthy()
 		got := runSiblings(t, "items", true, listInitial, "a", a, b)
-		assert.Equal(t, compactFrames(t,
+		assert.Equal(t, compactJSON(t,
 			`{"data": {"rating": 1}, "path": ["items", 0], "label": "a"}`,
 			`{"data": {"rating": 2}, "path": ["items", 1], "label": "a"}`,
 			`{"data": {"rating": 3}, "path": ["items", 2], "label": "a"}`,
@@ -881,7 +881,7 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		t.Parallel()
 		a, b := healthy()
 		got := runSiblings(t, "items", true, listInitial, "b", a, b)
-		assert.Equal(t, compactFrames(t,
+		assert.Equal(t, compactJSON(t,
 			`{"data": {"score": 10}, "path": ["items", 0], "label": "b"}`,
 			listFailed,
 			`{"data": {"score": 30}, "path": ["items", 2], "label": "b"}`,
@@ -906,7 +906,7 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		t.Parallel()
 		a, b := healthy()
 		got := runSiblings(t, "item", false, objectInitial, "a", a, b)
-		assert.Equal(t, compactFrames(t, objectHealthy, objectFailed), legacyItems(t, got))
+		assert.Equal(t, compactJSON(t, objectHealthy, objectFailed), legacyItems(t, got))
 	})
 
 	// Correct: matches graphql-js 17.0.0-alpha.2, the reference implementation of this format.
@@ -915,13 +915,13 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		t.Parallel()
 		a, b := healthy()
 		got := runSiblings(t, "item", false, objectInitial, "b", a, b)
-		assert.Equal(t, compactFrames(t, objectFailed, objectHealthy), legacyItems(t, got))
+		assert.Equal(t, compactJSON(t, objectFailed, objectHealthy), legacyItems(t, got))
 	})
 
 	// The siblings run in parallel, so each run must give one of the two answers above.
 	t.Run("object siblings, in parallel: every run gives one of the two orders (50 runs)", func(t *testing.T) {
 		t.Parallel()
-		aFirst, bFirst := compactFrames(t, objectHealthy, objectFailed), compactFrames(t, objectFailed, objectHealthy)
+		aFirst, bFirst := compactJSON(t, objectHealthy, objectFailed), compactJSON(t, objectFailed, objectHealthy)
 		wrong := 0
 		for range 50 {
 			a, b := healthy()
@@ -978,7 +978,7 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		w := &testDeferWriter{}
 		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(),
 			nestedResponse(`{"items": [{"id": "1", "rating": 1}, {"id": "2", "score": 20, "rating": 2}]}`), w)
-		assert.Equal(t, compactFrames(t,
+		assert.Equal(t, compactJSON(t,
 			`{
 				"data": null,
 				"path": ["items", 0],
