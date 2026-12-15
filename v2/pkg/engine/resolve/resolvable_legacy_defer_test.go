@@ -1123,6 +1123,78 @@ func TestLegacyDeferRules(t *testing.T) {
 		)
 	})
 
+	// An error with an empty message is still a failed fetch: the items get it, and the nested defer is cancelled.
+	t.Run("hard error with an empty message", func(t *testing.T) {
+		t.Parallel()
+		ctx := newLegacyDeferContext()
+		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
+		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds", emptyMessage: true})
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), ctx, legacyHardErrorResponse(), w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": {"name": null},
+						"path": ["items", 0],
+						"label": "outer",
+						"errors": [{"message": "", "path": ["items", 0]}]
+					},
+					{
+						"data": {"name": null},
+						"path": ["items", 1],
+						"label": "outer",
+						"errors": [{"message": "", "path": ["items", 1]}]
+					}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// The hard error of a frame is not kept for the next frame.
+	t.Run("hard error then a healthy sibling", func(t *testing.T) {
+		t.Parallel()
+		response := legacyHardErrorResponse()
+		// inner becomes a sibling of outer. Its fetch waits until the frame of outer is written.
+		response.DeferDescriptors[2] = DeferDescriptor{ID: 2, Label: "sibling", Path: []string{"items"}}
+		sibling := simpleGroup(2, `{}`)
+		w := &releaseWriter{release: holdGroup(sibling)}
+		response.DeferTree = DeferParallel(DeferSingle(failingGroup(1)), DeferSingle(sibling))
+		ctx := newLegacyDeferContext()
+		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
+		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
+		legacyRun(t, newResolver(t.Context()), ctx, response, w)
+		legacyAssertFrames(t, &w.testDeferWriter,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": {"name": null},
+						"path": ["items", 0],
+						"label": "outer",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 0]}]
+					},
+					{
+						"data": {"name": null},
+						"path": ["items", 1],
+						"label": "outer",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 1]}]
+					}
+				],
+				"hasNext": true
+			}`,
+			`{
+				"incremental": [
+					{"data": {"rating": 1}, "path": ["items", 0], "label": "sibling"},
+					{"data": {"rating": 2}, "path": ["items", 1], "label": "sibling"}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
 	// R6: an authorizer error fails every item of a, goes on item 0, and the authorizer runs once.
 	// R2: the anchors stay in the data, so b keeps all three items.
 	// a and b run in parallel: a panic in a group stops the binary.

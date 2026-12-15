@@ -46,12 +46,13 @@ type legacyDeferFrame struct {
 
 	// fetchErrs are the loader errors of the group.
 	fetchErrs []*astjson.Value
-	// hardErr is the message of a failed group fetch; every item gets a copy.
-	hardErr string
-	// fragErr is the message of the first error returned by the authorizer.
+	// hardErr is the error of a failed group fetch; every item gets a copy.
+	// The caller sets it before each frame, so reset keeps it.
+	hardErr error
+	// fragErr is the first error returned by the authorizer.
 	// A denied field is not such an error: it is an error of its own item, and so is a render error.
 	// With fragErr, every item of the frame is written as null, and the first item gets this error.
-	fragErr string
+	fragErr error
 
 	itemByPath map[string]int
 	keyBuf     []byte
@@ -75,8 +76,7 @@ func (f *legacyDeferFrame) reset() {
 	f.paths = f.paths[:0]
 	f.dataBuf = nil
 	f.fetchErrs = nil
-	f.hardErr = ""
-	f.fragErr = ""
+	f.fragErr = nil
 }
 
 // legacyOutsideItem reports whether the walk of a legacy frame is outside an item.
@@ -87,13 +87,12 @@ func (r *Resolvable) legacyOutsideItem() bool {
 }
 
 // startLegacyFrame starts the frame of r.currentDefer.
-// With hardErr, every item gets a copy of it and the loader errors are dropped.
-func (r *Resolvable) startLegacyFrame(hardErr string) {
+// With a hard error, every item gets a copy of it and the loader errors are dropped.
+func (r *Resolvable) startLegacyFrame() {
 	f := &r.legacyFrame
 	f.reset()
 	f.dataBuf = arena.NewArenaBuffer(r.astjsonArena)
-	f.hardErr = hardErr
-	if hardErr == "" {
+	if f.hardErr == nil {
 		f.fetchErrs = r.errors.GetArray()
 	}
 }
@@ -105,17 +104,17 @@ func (r *Resolvable) walkLegacyItem(obj *Object, value *astjson.Value, fields ma
 	f.paths = append(f.paths, r.path...)
 	it := legacyDeferItem{path: f.paths[start:]}
 	// After a fragment error the items are only listed.
-	if f.fragErr == "" {
+	if f.fragErr == nil {
 		r.errors = nil
 		r.enableDeferRender = true
 		it.data = r.walkLegacyItemFields(obj, value, fields)
 		r.enableDeferRender = false
 		it.errs, r.errors = r.errors, nil
-		if f.hardErr != "" {
+		if f.hardErr != nil {
 			// After a failed fetch, the item gets the hard error alone, at the item path.
 			// The walk only decides the data.
 			it.errs = nil
-			r.appendLegacyError(&it, fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.hardErr, r.path))
+			r.appendLegacyError(&it, fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.hardErr.Error(), r.path))
 		}
 	}
 	f.items = append(f.items, it)
@@ -153,8 +152,8 @@ func (r *Resolvable) takeLegacyFragmentError() bool {
 	if r.authorizationError == nil {
 		return false
 	}
-	if r.legacyFrame.fragErr == "" {
-		r.legacyFrame.fragErr = r.authorizationError.Error()
+	if r.legacyFrame.fragErr == nil {
+		r.legacyFrame.fragErr = r.authorizationError
 	}
 	r.authorizationError = nil
 	return true
@@ -167,8 +166,8 @@ func (r *Resolvable) printLegacyDeferFrame(hasNext bool) {
 	r.printBytes(lBrace)
 	if len(f.items) > 0 {
 		r.placeLegacyFetchErrors()
-		if f.fragErr != "" {
-			r.appendLegacyError(&f.items[0], fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.fragErr, nil))
+		if f.fragErr != nil {
+			r.appendLegacyError(&f.items[0], fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.fragErr.Error(), nil))
 		}
 		r.printLegacyKey(literalIncremental)
 		r.printBytes(lBrack)
@@ -190,7 +189,7 @@ func (r *Resolvable) printLegacyDeferItem(it *legacyDeferItem) {
 	f := &r.legacyFrame
 	r.printBytes(lBrace)
 	r.printLegacyKey(literalData)
-	if it.data != nil && f.fragErr == "" {
+	if it.data != nil && f.fragErr == nil {
 		r.printBytes(it.data)
 	} else {
 		r.printBytes(null)

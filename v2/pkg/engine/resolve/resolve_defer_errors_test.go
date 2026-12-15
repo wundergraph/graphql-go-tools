@@ -70,10 +70,15 @@ func (r *deferTestFieldRenderer) RenderFieldValue(_ *Context, value FieldValue, 
 // deferTestRateLimiter returns a hard error from a deferred group's pre-fetch.
 type deferTestRateLimiter struct {
 	errOnDataSourceID string
+	// emptyMessage makes the error message empty.
+	emptyMessage bool
 }
 
 func (l *deferTestRateLimiter) RateLimitPreFetch(_ *Context, info *FetchInfo, _ json.RawMessage) (*RateLimitDeny, error) {
 	if info != nil && info.DataSourceID == l.errOnDataSourceID {
+		if l.emptyMessage {
+			return nil, errors.New("")
+		}
 		return nil, errors.New("rate limiter hard error on " + info.DataSourceID)
 	}
 	return nil, nil

@@ -275,6 +275,7 @@ func (r *Resolvable) Reset() {
 	r.deferIncrementalItemWritten = false
 	r.deferItemDataNull = false
 	r.legacyFrame.reset()
+	r.legacyFrame.hardErr = nil
 }
 
 // initCostControl prepares typeNameStats collection for this walk when cost control is active.
@@ -460,20 +461,19 @@ func (r *Resolvable) Resolve(ctx context.Context, rootData *Object, fetchTree *F
 	return r.printErr
 }
 
-// ResolveDeferBatch renders the incremental chunk for r.currentDefer, announces
-// the pending entries for its direct children whose anchor survived, adjusts the
-// outstanding counter (announce children, complete self), writes this frame's
-// terminal hasNext, and returns the ids of the live direct children so the caller
-// can schedule exactly those. Nested children are announced lazily here, in their
-// parent's release frame.
-// hardErr is the message of a failed group fetch, or empty. Only the legacy format gets here with one.
-func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, hardErr string, outstanding *int64) (liveChildren map[int]DeferDescriptor, err error) {
+// ResolveDeferBatch writes the frame of r.currentDefer.
+// It returns the live direct children, so the caller schedules only them.
+// A child is live when its anchor survived the render; Defer v0.2 lists it in this frame as pending.
+// The outstanding count goes up by one for each live child and down by one for this defer.
+// The frame that brings it to zero writes hasNext false.
+// In the legacy format, the caller sets r.legacyFrame.hardErr before the call.
+func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstanding *int64) (liveChildren map[int]DeferDescriptor, err error) {
 	r.out = out
 	r.printErr = nil
 	r.authorizationError = nil
 	legacyDefer := r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy
 	if legacyDefer {
-		r.startLegacyFrame(hardErr)
+		r.startLegacyFrame()
 	}
 
 	// First pass (pre-walk): validate, collect errors, decide whether the
@@ -533,7 +533,7 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, hardErr 
 	// Direct children whose anchor survived the render are announced now (lazily)
 	// and scheduled by the caller; the rest are cancelled.
 	// In the legacy format, a failed fetch or a fragment error cancels all of them.
-	if !legacyDefer || r.legacyFrame.hardErr == "" && r.legacyFrame.fragErr == "" {
+	if !legacyDefer || r.legacyFrame.hardErr == nil && r.legacyFrame.fragErr == nil {
 		liveChildren = r.liveChildDescriptors(r.currentDefer.ID)
 	}
 
