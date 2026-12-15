@@ -2374,11 +2374,28 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	return nil
 }
 
+// A source that only borrows its input for the call and transfers ownership
+// of its response to the caller can avoid both copies.
+type borrowingDataSource interface {
+	CanBorrowFetchInput(DataSource) bool
+}
+
 func (l *Loader) loadByContextDirect(ctx context.Context, source DataSource, headers http.Header, input []byte, res *result) error {
+	borrower, ok := source.(borrowingDataSource)
+	borrow := ok && borrower.CanBorrowFetchInput(source)
+	if !borrow {
+		// The batch arena can be reset while the source still reads its input.
+		input = bytes.Clone(input)
+	}
 	if l.ctx.Files != nil {
 		res.out, res.err = source.LoadWithFiles(ctx, headers, input, l.ctx.Files)
 	} else {
 		res.out, res.err = source.Load(ctx, headers, input)
+	}
+	if !borrow {
+		// Snapshot the response before publishing it to singleflight followers.
+		// Without a JSON arena, parsed values can keep referring to these bytes.
+		res.out = bytes.Clone(res.out)
 	}
 	if res.err != nil {
 		return errors.WithStack(res.err)
@@ -2387,6 +2404,9 @@ func (l *Loader) loadByContextDirect(ctx context.Context, source DataSource, hea
 }
 
 func (l *Loader) executeSourceLoad(ctx context.Context, fetchItem *FetchItem, source DataSource, input []byte, res *result, trace *DataSourceLoadTrace) {
+	// Inserting a missing key with jsonparser.Set may append into the
+	// original slice if the rendered input has spare capacity.
+	input = slices.Clip(input)
 	if l.ctx.Extensions != nil {
 		input, res.err = jsonparser.Set(input, l.ctx.Extensions, "body", "extensions")
 		if res.err != nil {
