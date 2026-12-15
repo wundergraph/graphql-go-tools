@@ -348,6 +348,47 @@ func legacyHardErrorResponse() *GraphQLDeferResponse {
 	}
 }
 
+// legacyHardErrorAuthResponse builds
+//
+//	{
+//	  items {
+//	    id
+//	    ... @defer(label: "outer") { name code }   # name and code have an authorization rule
+//	  }
+//	}
+//
+// The fetch of outer fails with a hard error. code is already in the data, name is not.
+func legacyHardErrorAuthResponse() *GraphQLDeferResponse {
+	info := func(name string) *FieldInfo {
+		return &FieldInfo{
+			Name:                 name,
+			HasAuthorizationRule: true,
+			Source:               TypeFieldSource{IDs: []string{"ds"}, Names: []string{"ds"}},
+		}
+	}
+	return &GraphQLDeferResponse{
+		DeferDescriptors: map[int]DeferDescriptor{
+			1: {ID: 1, Label: "outer", Path: []string{"items"}},
+		},
+		DeferTree: DeferSingle(failingGroup(1)),
+		Response: &GraphQLResponse{
+			Info:    deferQueryInfo(),
+			Fetches: simpleFetch(`{"items": [{"id": "1", "code": "c1"}, {"id": "2", "code": "c2"}]}`),
+			Data: &Object{Nullable: true, Fields: []*Field{{
+				Name: []byte("items"),
+				Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{
+					Nullable: true,
+					Fields: []*Field{
+						{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+						deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, info("name")),
+						deferredField("code", 1, &String{Path: []string{"code"}, Nullable: true}, info("code")),
+					},
+				}},
+			}}},
+		},
+	}
+}
+
 // legacyAuthErrorResponse builds
 //
 //	{
@@ -1193,6 +1234,41 @@ func TestLegacyDeferRules(t *testing.T) {
 				"hasNext": false
 			}`,
 		)
+	})
+
+	// After a failed fetch, a field without a value is not authorized:
+	// name has no value, so its authorizer error never happens.
+	// A field with a value is still authorized: code is denied once and stays null.
+	t.Run("hard error does not authorize the fields the fetch did not load", func(t *testing.T) {
+		t.Parallel()
+		auth := &countingAuthorizer{deferTestAuthorizer: deferTestAuthorizer{errOnField: "name", denyOnField: "code"}}
+		ctx := newLegacyDeferContext()
+		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
+		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
+		ctx.SetAuthorizer(auth)
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), ctx, legacyHardErrorAuthResponse(), w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": {"name": null, "code": null},
+						"path": ["items", 0],
+						"label": "outer",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 0]}]
+					},
+					{
+						"data": {"name": null, "code": null},
+						"path": ["items", 1],
+						"label": "outer",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 1]}]
+					}
+				],
+				"hasNext": false
+			}`,
+		)
+		assert.Equal(t, int32(1), auth.calls.Load(), "authorizer calls")
 	})
 
 	// R6: an authorizer error fails every item of a, goes on item 0, and the authorizer runs once.

@@ -1753,6 +1753,10 @@ func (r *Resolvable) authorizeField(value *astjson.Value, field *Field) (skipFie
 	if len(field.Info.Source.IDs) == 0 {
 		return false
 	}
+	if r.legacyFrame.hardErr != nil && !r.legacyLookingForAnchors() && value.Get(field.Value.NodePath()...) == nil {
+		// The failed fetch did not load this field, so there is nothing to authorize.
+		return false
+	}
 	dataSourceID := field.Info.Source.IDs[0]
 	dataSourceName := field.Info.Source.Names[0]
 	gc := r.fieldAuthorizationCoordinate(value, field)
