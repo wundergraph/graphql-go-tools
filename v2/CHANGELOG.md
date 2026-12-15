@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.36.4](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.3...v2.36.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* do not fail followers when the leader's client cancels ([7ff6003](https://github.com/wundergraph/graphql-go-tools/commit/7ff6003245d45432fc50f902cce00453532d890b))
+* serve late followers of a deduplicated inbound request ([#1800](https://github.com/wundergraph/graphql-go-tools/issues/1800)) ([f0264fe](https://github.com/wundergraph/graphql-go-tools/commit/f0264fef4b49348b57866e69b2ecd1c0b6e20a1b))
+
 ## [2.36.3](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.2...v2.36.3) (2026-12-14)
 
 
