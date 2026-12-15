@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/caching"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
@@ -91,5 +92,117 @@ func TestResponseCachePolicySent(t *testing.T) {
 			GRPC: &httpclient.GRPCResponse{OK: true, Sent: wire.Header},
 		}}
 		require.Equal(t, "Bearer hook", responseCachePolicySent(res).Get("Authorization"))
+	})
+}
+
+// grpcVaryRequest is one gRPC request: its context metadata and built headers.
+type grpcVaryRequest struct {
+	md    []string
+	built sentHeaders
+}
+
+// loader is a gRPC fetch of one call for r, sent as the datasource sends it.
+func (r grpcVaryRequest) loader(t *testing.T, store caching.Cache, vary, body string) (*Loader, *preparedFetch) {
+	t.Helper()
+	base := context.Background()
+	if len(r.md) > 0 {
+		base = metadata.AppendToOutgoingContext(base, r.md...)
+	}
+	ctx := NewContext(base)
+	ctx.SetResponseCache(ResponseCacheOptions{Store: store, DefaultTTL: 30 * time.Second})
+	ctx.SubgraphHeadersBuilder = r.built
+	call := http.Header{"Cache-Control": {"max-age=60"}}
+	if vary != "" {
+		call.Set("Vary", vary)
+	}
+	res := &result{
+		out:         []byte(body),
+		sentHeaders: http.Header(r.built),
+		httpResponseContext: &httpclient.ResponseContext{GRPC: &httpclient.GRPCResponse{
+			OK: true, Sent: httpclient.GRPCSentHeaders(base, http.Header(r.built)), Calls: []http.Header{call},
+		}},
+	}
+	res.init(PostProcessingConfiguration{SelectResponseDataPath: []string{"data"}, SelectResponseErrorsPath: []string{"errors"}}, &FetchInfo{DataSourceName: "accounts"})
+	prepared := &preparedFetch{
+		item:              &FetchItem{Fetch: &SingleFetch{DataSourceIdentifier: grpcDataSourceIdentifier}},
+		res:               res,
+		responseCacheKeys: []string{"k"},
+	}
+	return &Loader{ctx: ctx}, prepared
+}
+
+// lookup is r's cache lookup: the body served, or "" on a miss.
+func (r grpcVaryRequest) lookup(t *testing.T, store caching.Cache) string {
+	t.Helper()
+	loader, prepared := r.loader(t, store, "", "")
+	if !loader.responseCacheLookup(prepared) {
+		return ""
+	}
+	return string(prepared.res.out)
+}
+
+// store is r's miss: the subgraph answers body, varying on vary, and it is written.
+func (r grpcVaryRequest) store(t *testing.T, store caching.Cache, vary, body string) caching.StoreDecision {
+	t.Helper()
+	loader, prepared := r.loader(t, store, vary, body)
+	require.NoError(t, loader.responseCacheCollect(prepared))
+	if len(prepared.responseCacheItems) > 0 {
+		require.NoError(t, store.SetMany(context.Background(), prepared.responseCacheItems))
+	}
+	return prepared.res.responseCache.StoreDecision
+}
+
+func TestResponseCacheGRPCVaryMetadata(t *testing.T) {
+	const en = `{"data":{"_entities":[{"__typename":"User","id":1,"lang":"en"}]}}`
+	const fr = `{"data":{"_entities":[{"__typename":"User","id":1,"lang":"fr"}]}}`
+
+	t.Run("context metadata a response varies on picks its variant", func(t *testing.T) {
+		store := newTestCache()
+		none := grpcVaryRequest{}
+		french := grpcVaryRequest{md: []string{"accept-language", "fr"}}
+
+		require.Equal(t, caching.StoreDecisionStored, none.store(t, store, "Accept-Language", en))
+		require.Empty(t, french.lookup(t, store), "English is not served to fr")
+
+		require.Equal(t, caching.StoreDecisionStored, french.store(t, store, "Accept-Language", fr))
+		require.JSONEq(t, en, none.lookup(t, store))
+		require.JSONEq(t, fr, french.lookup(t, store))
+	})
+
+	t.Run("context metadata and built headers digest as one merge", func(t *testing.T) {
+		store := newTestCache()
+		both := grpcVaryRequest{md: []string{"accept-language", "fr"}, built: sentHeaders{"Accept-Language": {"en"}}}
+		built := grpcVaryRequest{built: sentHeaders{"Accept-Language": {"en"}}}
+
+		require.Equal(t, caching.StoreDecisionStored, both.store(t, store, "Accept-Language", fr))
+		require.Empty(t, built.lookup(t, store), "fr,en is not en")
+		require.JSONEq(t, fr, both.lookup(t, store))
+	})
+
+	t.Run("Accept in context metadata is varied on, not exempt", func(t *testing.T) {
+		store := newTestCache()
+		a := grpcVaryRequest{md: []string{"accept", "a"}}
+		b := grpcVaryRequest{md: []string{"accept", "b"}}
+
+		require.Equal(t, caching.StoreDecisionStored, a.store(t, store, "Accept", en))
+		require.JSONEq(t, en, a.lookup(t, store), "matching metadata still caches")
+		require.Empty(t, b.lookup(t, store))
+	})
+
+	t.Run("metadata changed after lookup is not stored, Accept included", func(t *testing.T) {
+		for _, name := range []string{"Accept", "Accept-Language"} {
+			loader, prepared := grpcVaryRequest{}.loader(t, newTestCache(), name, en)
+			// As an OnLoad hook or interceptor would: sent differs from what lookup saw.
+			prepared.res.httpResponseContext.GRPC.Sent = http.Header{name: {"x"}}
+			require.NoError(t, loader.responseCacheCollect(prepared))
+			require.Empty(t, prepared.responseCacheItems, name)
+			require.Equal(t, caching.StoreDecisionUnusableVary, prepared.res.responseCache.StoreDecision, name)
+		}
+	})
+
+	t.Run("an HTTP fetch ignores context metadata", func(t *testing.T) {
+		loader, prepared := grpcVaryRequest{md: []string{"accept-language", "fr"}}.loader(t, newTestCache(), "", "")
+		prepared.item = &FetchItem{Fetch: &SingleFetch{DataSourceIdentifier: graphqlDataSourceIdentifier}}
+		require.Equal(t, http.Header{}, loader.responseCacheLookupHeaders(fetchIsGRPC(prepared.item), http.Header{}))
 	})
 }

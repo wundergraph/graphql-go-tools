@@ -339,7 +339,8 @@ func (l *Loader) responseCacheVariantKeys(prepared *preparedFetch, items []cachi
 		if candidates == nil {
 			candidates = make([][]string, len(items))
 			// Once: the headers builder is not free. Collect digests what was sent.
-			sent, _ = l.ctx.HeadersForSubgraphRequest(prepared.res.ds.Name)
+			built, _ := l.ctx.HeadersForSubgraphRequest(prepared.res.ds.Name)
+			sent = l.responseCacheLookupHeaders(fetchIsGRPC(prepared.item), built)
 		}
 		for _, set := range item.Vary {
 			key := caching.VariantKey(item.Key, caching.VaryDigest(set, sent))
@@ -391,18 +392,58 @@ type responseVary struct {
 // names than a record keeps.
 // It is not ok either when the request that went out differs, on a header
 // varied on, from the headers a lookup sees: a transport hook set it.
-func responseCacheVary(headers, sent, wire http.Header) (responseVary, bool) {
+// clientSet skips responseCacheClientHeaders in that check: HTTP only.
+func responseCacheVary(headers, sent, wire http.Header, clientSet bool) (responseVary, bool) {
 	names, star := caching.Vary(headers)
 	if star || len(names) > caching.MaxVaryHeaders {
 		return responseVary{}, false
 	}
 	digest := caching.VaryDigest(names, sent)
 	if wire != nil {
-		if hooked := responseCacheHookableNames(names); len(hooked) > 0 && caching.VaryDigest(hooked, wire) != caching.VaryDigest(hooked, sent) {
+		checked := names
+		if clientSet {
+			checked = responseCacheHookableNames(names)
+		}
+		if len(checked) > 0 && caching.VaryDigest(checked, wire) != caching.VaryDigest(checked, sent) {
 			return responseVary{}, false
 		}
 	}
 	return responseVary{names: names, digest: digest}, true
+}
+
+// responseCacheResultVary is responseCacheVary for res, against what a lookup
+// digests. For gRPC every name is checked: context metadata can set any.
+func (l *Loader) responseCacheResultVary(headers http.Header, res *result) (responseVary, bool) {
+	if g := res.grpcResponse(); g != nil {
+		return responseCacheVary(headers, l.responseCacheLookupHeaders(true, res.sentHeaders), g.Sent, false)
+	}
+	return responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res), true)
+}
+
+// responseCacheLookupHeaders is what Vary is digested on: the built headers,
+// or for gRPC those merged into the context's metadata, as the call sends them.
+func (l *Loader) responseCacheLookupHeaders(grpc bool, built http.Header) http.Header {
+	if !grpc {
+		return built
+	}
+	return httpclient.GRPCSentHeaders(l.ctx.ctx, built)
+}
+
+// fetchIsGRPC is whether item's fetch goes to a gRPC subgraph or plugin.
+func fetchIsGRPC(item *FetchItem) bool {
+	if item == nil {
+		return false
+	}
+	var id []byte
+	switch f := item.Fetch.(type) {
+	case *SingleFetch:
+		id = f.DataSourceIdentifier
+	case *EntityFetch:
+		id = f.DataSourceIdentifier
+	case *BatchEntityFetch:
+		id = f.DataSourceIdentifier
+	}
+	return bytes.Equal(id, grpcDataSourceIdentifier)
 }
 
 // responseCacheClientHeaders are set by the HTTP client on every request,
@@ -422,9 +463,6 @@ func responseCacheHookableNames(names []string) []string {
 
 // responseCacheWireHeaders is the request the subgraph actually received.
 func responseCacheWireHeaders(res *result) http.Header {
-	if g := res.grpcResponse(); g != nil {
-		return g.Sent
-	}
 	if res.sharedWireHeaders != nil {
 		return res.sharedWireHeaders
 	}
@@ -553,7 +591,7 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 		return nil
 	}
 
-	vary, ok := responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res))
+	vary, ok := l.responseCacheResultVary(headers, res)
 	if !ok {
 		res.responseCache.StoreDecision = caching.StoreDecisionUnusableVary
 		return nil
@@ -850,7 +888,7 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	// it, even one that alone would have varied on less.
 	var vary responseVary
 	if headerDecision == caching.StoreDecisionStored {
-		if vary, ok = responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res)); !ok {
+		if vary, ok = l.responseCacheResultVary(headers, res); !ok {
 			headerDecision = caching.StoreDecisionUnusableVary
 		}
 	}
