@@ -1216,6 +1216,14 @@ func (r *Resolvable) printBytes(b []byte) {
 	_, r.printErr = r.out.Write(b)
 }
 
+// printKey writes `"key":`.
+func (r *Resolvable) printKey(key []byte) {
+	r.printBytes(quote)
+	r.printBytes(key)
+	r.printBytes(quote)
+	r.printBytes(colon)
+}
+
 func (r *Resolvable) printNode(value *astjson.Value) {
 	if r.printErr != nil {
 		return

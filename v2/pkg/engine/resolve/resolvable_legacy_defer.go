@@ -26,13 +26,16 @@ import (
 //
 // An anchor is an object in the data that the deferred fragment is on.
 // Here each object in items is an anchor.
-// The frame has one item for each anchor, and "path" is the full path of the anchor, with the list indices.
+// The frame has one item for each anchor the walk reaches,
+// and "path" is the full path of the anchor, with the list indices.
 // "label" and "errors" are left out when empty.
 // A frame with no item has only "hasNext".
 //
-// The frame walks the data once. Each anchor is resolved on its own, like a whole defer in v0.2:
+// The frame finds the anchors in one walk of the data.
+// Each anchor is resolved on its own, like a whole defer in v0.2:
 // a check walk of its deferred fields, then a write walk if the check passed.
-// So a failed item fails alone, and it keeps its anchor in the data.
+// So a failed item fails alone, and it keeps its anchor in the data,
+// except after an authorizer error, which fails the whole frame.
 // While the walk looks for anchors, it only reads the data.
 
 // legacyDeferFrame holds the items of one frame. The Resolvable reuses it for every frame.
@@ -64,7 +67,7 @@ type legacyDeferItem struct {
 	path []fastjsonext.PathElement
 
 	// data is the written data of the item, or nil when the item is null.
-	// It is a part of the frame dataBuf. dataBuf only grows, so these bytes do not change.
+	// It is a part of the frame dataBuf. dataBuf is only appended to, so these bytes do not change.
 	data []byte
 
 	// errs is the list of the item errors, or nil when there are none.
@@ -147,7 +150,8 @@ func (r *Resolvable) walkLegacyItemFields(obj *Object, value *astjson.Value, fie
 	return f.dataBuf.Bytes()[start:]
 }
 
-// takeLegacyAuthorizerError moves an authorizer error into the frame and reports it.
+// takeLegacyAuthorizerError takes the authorizer error, keeps the first one in the frame,
+// and reports whether there was one.
 func (r *Resolvable) takeLegacyAuthorizerError() bool {
 	if r.authorizationError == nil {
 		return false
@@ -169,7 +173,7 @@ func (r *Resolvable) printLegacyDeferFrame(hasNext bool) {
 		if f.authErr != nil {
 			r.appendLegacyError(&f.items[0], fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.authErr.Error(), nil))
 		}
-		r.printLegacyKey(literalIncremental)
+		r.printKey(literalIncremental)
 		r.printBytes(lBrack)
 		for k := range f.items {
 			if k > 0 {
@@ -188,34 +192,27 @@ func (r *Resolvable) printLegacyDeferFrame(hasNext bool) {
 func (r *Resolvable) printLegacyDeferItem(it *legacyDeferItem) {
 	f := &r.legacyFrame
 	r.printBytes(lBrace)
-	r.printLegacyKey(literalData)
+	r.printKey(literalData)
 	if it.data != nil && f.authErr == nil {
 		r.printBytes(it.data)
 	} else {
 		r.printBytes(null)
 	}
 	r.printBytes(comma)
-	r.printLegacyKey(literalPath)
+	r.printKey(literalPath)
 	r.renderPath(it.path)
 	if label := r.currentDefer.Label; label != "" {
 		r.printBytes(comma)
-		r.printLegacyKey(literalLabel)
+		r.printKey(literalLabel)
 		r.marshalBuf = strconv.AppendQuote(r.marshalBuf[:0], label)
 		r.printBytes(r.marshalBuf)
 	}
 	if it.errs != nil {
 		r.printBytes(comma)
-		r.printLegacyKey(literalErrors)
+		r.printKey(literalErrors)
 		r.printNode(it.errs)
 	}
 	r.printBytes(rBrace)
-}
-
-func (r *Resolvable) printLegacyKey(key []byte) {
-	r.printBytes(quote)
-	r.printBytes(key)
-	r.printBytes(quote)
-	r.printBytes(colon)
 }
 
 func (r *Resolvable) appendLegacyError(it *legacyDeferItem, e *astjson.Value) {
