@@ -48,8 +48,8 @@ type legacyDeferFrame struct {
 	fetchErrs []*astjson.Value
 	// hardErr is the message of a failed group fetch; every item gets a copy.
 	hardErr string
-	// fragErr is the message of the first error returned by the authorizer or the field value renderer.
-	// A denied field is not such an error: it is an error of its own item.
+	// fragErr is the message of the first error returned by the authorizer.
+	// A denied field is not such an error: it is an error of its own item, and so is a render error.
 	// With fragErr, every item of the frame is written as null, and the first item gets this error.
 	fragErr string
 
@@ -139,25 +139,24 @@ func (r *Resolvable) walkLegacyItemFields(obj *Object, value *astjson.Value, fie
 	r.walkFields(obj, value, nil, filter)
 	r.printBytes(rBrace)
 	r.out, r.enableRender = out, false
-	if r.takeLegacyFragmentError() {
+	if r.printErr != nil {
+		// A render error fails only this item.
+		r.addError(r.printErr.Error(), nil)
+		r.printErr = nil
 		return nil
 	}
 	return f.dataBuf.Bytes()[start:]
 }
 
-// takeLegacyFragmentError moves an authorizer or render error into the frame and reports it.
+// takeLegacyFragmentError moves an authorizer error into the frame and reports it.
 func (r *Resolvable) takeLegacyFragmentError() bool {
-	err := r.authorizationError
-	if err == nil {
-		err = r.printErr
-	}
-	if err == nil {
+	if r.authorizationError == nil {
 		return false
 	}
 	if r.legacyFrame.fragErr == "" {
-		r.legacyFrame.fragErr = err.Error()
+		r.legacyFrame.fragErr = r.authorizationError.Error()
 	}
-	r.authorizationError, r.printErr = nil, nil
+	r.authorizationError = nil
 	return true
 }
 

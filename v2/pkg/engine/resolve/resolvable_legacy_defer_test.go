@@ -1160,30 +1160,31 @@ func TestLegacyDeferRules(t *testing.T) {
 		assert.Equal(t, int32(1), auth.calls.Load(), "authorizer calls")
 	})
 
-	// R6: a render error fails every item of the frame and goes on the first item.
+	// A render error fails only its own item, and the error goes on that item at the item path.
 	t.Run("render error", func(t *testing.T) {
 		t.Parallel()
 		response := itemsDeferResponse(`{
-			"items": [{"id": "1", "name": "A"}, {"id": "2", "name": "B"}]
+			"items": [{"id": "1", "name": "A"}, {"id": "2", "name": "B"}, {"id": "3", "name": "C"}]
 		}`, simpleGroup(1, `{}`), true, true)
 		// The field renderer needs the name of every rendered field.
 		fields := response.Response.Data.Fields[0].Value.(*Array).Item.(*Object).Fields
 		fields[0].Info, fields[1].Info = &FieldInfo{Name: "id"}, &FieldInfo{Name: "name"}
 		ctx := newLegacyDeferContext()
-		ctx.SetFieldValueRenderer(&deferTestFieldRenderer{errOnField: "name"})
+		ctx.SetFieldValueRenderer(&deferTestFieldRenderer{errOnField: "name", errOnValue: `"B"`})
 		w := &testDeferWriter{}
 		legacyRun(t, newResolver(t.Context()), ctx, response, w)
 		legacyAssertFrames(t, w,
-			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}, "hasNext": true}`,
 			`{
 				"incremental": [
+					{"data": {"name": "A"}, "path": ["items", 0], "label": "d"},
 					{
 						"data": null,
-						"path": ["items", 0],
+						"path": ["items", 1],
 						"label": "d",
-						"errors": [{"message": "field renderer error on name"}]
+						"errors": [{"message": "field renderer error on name", "path": ["items", 1]}]
 					},
-					{"data": null, "path": ["items", 1], "label": "d"}
+					{"data": {"name": "C"}, "path": ["items", 2], "label": "d"}
 				],
 				"hasNext": false
 			}`,
