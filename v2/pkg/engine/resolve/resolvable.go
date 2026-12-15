@@ -363,6 +363,21 @@ func (r *Resolvable) ResolveNode(node Node, data *astjson.Value, out io.Writer) 
 	// don't init errors! It will heavily increase memory usage
 	r.errors = nil
 
+	// Variable rendering starts at depth one, so even the outer object
+	// needs braces. Preserve the write sequence for arbitrary writers.
+	switch out.(type) {
+	case *bytes.Buffer, *arena.Buffer:
+		if r.depth == 1 && !r.requiresFieldWalk() && fastPlanEligible(node, r.options.ApolloCompatibilityTruncateFloatValues) {
+			if rendered := r.appendFastNode(r.marshalBuf[:0], node, data); rendered != nil {
+				if cap(rendered) <= maxRetainedResponseSize {
+					r.marshalBuf = rendered
+				}
+				_, err := out.Write(rendered)
+				return err
+			}
+		}
+	}
+
 	hasErrors := r.walkNode(node, data)
 	if hasErrors {
 		return fmt.Errorf("error resolving node")
@@ -397,6 +412,16 @@ func (r *Resolvable) Resolve(ctx context.Context, rootData *Object, fetchTree *F
 		}
 		r.printBytes(rBrace)
 		return r.printErr
+	}
+
+	if buf, ok := out.(*bytes.Buffer); ok {
+		// Append after any unread prefix, then adopt the result. If append
+		// grew the slice, writing it back would allocate and copy it again.
+		if response := r.appendFastResponse(buf.Bytes(), rootData); response != nil {
+			*buf = *bytes.NewBuffer(response)
+			r.wroteData = true
+			return nil
+		}
 	}
 
 	r.skipAddingNullErrors = r.hasErrors() && !r.hasData()
@@ -1113,7 +1138,7 @@ func (r *Resolvable) printInlineArgumentsExtension() {
 
 func (r *Resolvable) hasExtensions() bool {
 	// Apply the filter first to avoid missing extensions or applying empty extensions.
-	if r.filterAllowedSubgraphExtensions(getDefaultReservedExtensions()) {
+	if r.filterAllowedSubgraphExtensions() {
 		return true
 	}
 	if r.cursor != "" {
@@ -1140,11 +1165,12 @@ func (r *Resolvable) hasExtensions() bool {
 	return false
 }
 
-func (r *Resolvable) filterAllowedSubgraphExtensions(writtenExtensions map[string]struct{}) bool {
+func (r *Resolvable) filterAllowedSubgraphExtensions() bool {
 	if len(r.subgraphExtensions) == 0 {
 		return false
 	}
 
+	writtenExtensions := getDefaultReservedExtensions()
 	r.allowedExtensions = make(map[string]*astjson.Value)
 	algorithm := r.options.ExtensionForwardingAlgorithm
 
@@ -1699,7 +1725,7 @@ func (r *Resolvable) shouldSkipFieldByTypeCondition(field *Field) bool {
 	if len(field.ParentOnTypeNames) != 0 && !slices.ContainsFunc(field.ParentOnTypeNames, r.parentTypeNamesMatch) {
 		return true
 	}
-	if field.OnTypeNames != nil && r.skipFieldOnTypeNames(field) {
+	if field.OnTypeNames != nil && skipFieldOnTypeNames(field, r.typeNames[len(r.typeNames)-1]) {
 		return true
 	}
 
@@ -1868,8 +1894,7 @@ WithNext:
 	return true
 }
 
-func (r *Resolvable) skipFieldOnTypeNames(field *Field) bool {
-	typeName := r.typeNames[len(r.typeNames)-1]
+func skipFieldOnTypeNames(field *Field, typeName []byte) bool {
 	if typeName == nil {
 		return true
 	}
