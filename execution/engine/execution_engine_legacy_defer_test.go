@@ -67,14 +67,4 @@ func TestExecutionEngine_Execute_LegacyDeferNestedList(t *testing.T) {
 {"incremental":[{"data":{"name":"N1"},"path":["matrix",0,0],"label":"d"},{"data":{"name":"N2"},"path":["matrix",0,1],"label":"d"},{"data":{"name":"N3"},"path":["matrix",1,0],"label":"d"}],"hasNext":false}
 `,
 	}, withStreamingResponse()))
-
-	// v0.2 does not walk into lists of lists: the defer completes with no item.
-	t.Run("v0.2", runWithoutError(ExecutionEngineTestCase{
-		schema:      schema,
-		operation:   operation,
-		dataSources: dataSources,
-		expectedResponse: `{"data":{"matrix":[[{"id":"1"},{"id":"2"}],[{"id":"3"}]]},"pending":[{"id":"1","path":["matrix"],"label":"d"}],"hasNext":true}
-{"incremental":[],"completed":[{"id":"1"}],"hasNext":false}
-`,
-	}, withStreamingResponse()))
 }

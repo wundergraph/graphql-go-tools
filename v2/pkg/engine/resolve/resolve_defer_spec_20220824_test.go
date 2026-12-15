@@ -98,6 +98,7 @@ func TestLegacyDefer(t *testing.T) {
 		require.True(t, w.complete)
 	})
 
+	// graphql-js sends one plain response here, with no hasNext and no second frame.
 	t.Run("defer in an empty list", func(t *testing.T) {
 		t.Parallel()
 		r := newResolver(t.Context())

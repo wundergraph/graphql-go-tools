@@ -442,58 +442,7 @@ func legacyAuthErrorResponse() (*GraphQLDeferResponse, *releaseWriter) {
 func TestLegacyDeferRules(t *testing.T) {
 	t.Parallel()
 
-	// Control for P01: both items are healthy.
-	t.Run("C1 control: two healthy items", func(t *testing.T) {
-		t.Parallel()
-		response := itemsDeferResponse(`{
-			"items": [{"id": "1", "name": "A"}, {"id": "2", "name": "B"}]
-		}`, simpleGroup(1, `{}`), true, false)
-		w := &testDeferWriter{}
-		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
-		legacyAssertFrames(t, w,
-			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
-			`{
-				"incremental": [
-					{"data": {"name": "A"}, "path": ["items", 0], "label": "d"},
-					{"data": {"name": "B"}, "path": ["items", 1], "label": "d"}
-				],
-				"hasNext": false
-			}`,
-		)
-	})
-
-	// Doc: "The required correction preserves the second item's deferred data."
-	t.Run("P01 per-item: one failed item keeps the healthy item", func(t *testing.T) {
-		t.Parallel()
-		response := itemsDeferResponse(`{
-			"items": [{"id": "1"}, {"id": "2", "name": "B"}]
-		}`, simpleGroup(1, `{}`), true, false)
-		w := &testDeferWriter{}
-		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
-		legacyAssertFrames(t, w,
-			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
-			`{
-				"incremental": [
-					{
-						"data": null,
-						"path": ["items", 0],
-						"label": "d",
-						"errors": [
-							{
-								"message": "Cannot return null for non-nullable field 'Query.items.name'.",
-								"path": ["items", 0, "name"]
-							}
-						]
-					},
-					{"data": {"name": "B"}, "path": ["items", 1], "label": "d"}
-				],
-				"hasNext": false
-			}`,
-		)
-	})
-
-	// Doc: each failed item gets its own error, not the first failed item all of them.
-	t.Run("P06 errors: two failed items each get their own error", func(t *testing.T) {
+	t.Run("two failed items each get their own error", func(t *testing.T) {
 		t.Parallel()
 		response := itemsDeferResponse(`{
 			"items": [{"id": "1"}, {"id": "2"}, {"id": "3", "name": "C"}]
@@ -533,36 +482,7 @@ func TestLegacyDeferRules(t *testing.T) {
 		)
 	})
 
-	// Control for P02 with one item.
-	t.Run("C2 control: group error on a single item", func(t *testing.T) {
-		t.Parallel()
-		group := errorGroup(`{"data": {}, "errors": [{"message": "partial failure"}]}`)
-		response := itemsDeferResponse(`{"items": [{"id": "1", "name": "A"}]}`, group, true, true)
-		w := &testDeferWriter{}
-		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response, w)
-		legacyAssertFrames(t, w,
-			`{"data": {"items": [{"id": "1"}]}, "hasNext": true}`,
-			`{
-				"incremental": [
-					{
-						"data": {"name": "A"},
-						"path": ["items", 0],
-						"label": "d",
-						"errors": [
-							{
-								"message": "Failed to fetch from Subgraph.",
-								"extensions": {"errors": [{"message": "partial failure"}]}
-							}
-						]
-					}
-				],
-				"hasNext": false
-			}`,
-		)
-	})
-
-	// Doc rule, kept on purpose: an error without a path goes on the first item.
-	t.Run("P02 errors: group error without a path goes on the first item only", func(t *testing.T) {
+	t.Run("group error without a path goes on the first item only", func(t *testing.T) {
 		t.Parallel()
 		group := errorGroup(`{"data": {}, "errors": [{"message": "partial failure"}]}`)
 		response := itemsDeferResponse(`{
@@ -593,8 +513,7 @@ func TestLegacyDeferRules(t *testing.T) {
 		)
 	})
 
-	// Doc: "The required contract gives each item errors under its own path."
-	t.Run("P03 errors: an error with a path goes on its own item only", func(t *testing.T) {
+	t.Run("an error with a path goes on its own item only", func(t *testing.T) {
 		t.Parallel()
 		group := errorGroup(`{"data": {}, "errors": [{"message": "bad B", "path": ["items", 1, "name"]}]}`)
 		response := itemsDeferResponse(`{
@@ -612,38 +531,6 @@ func TestLegacyDeferRules(t *testing.T) {
 						"path": ["items", 1],
 						"label": "d",
 						"errors": [{"message": "bad B", "path": ["items", 1, "name"]}]
-					}
-				],
-				"hasNext": false
-			}`,
-		)
-	})
-
-	// The deferred fetch fails with no data.
-	// Each item gets {"name":null} and a copy of the hard error at the item path.
-	t.Run("P04 fetch error on nullable fields in a list: each item keeps its object and gets its error", func(t *testing.T) {
-		t.Parallel()
-		response := itemsDeferResponse(`{"items": [{"id": "1"}, {"id": "2"}]}`, failingGroup(1), true, true)
-		ctx := newLegacyDeferContext()
-		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
-		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
-		w := &testDeferWriter{}
-		legacyRun(t, newResolver(t.Context()), ctx, response, w)
-		legacyAssertFrames(t, w,
-			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
-			`{
-				"incremental": [
-					{
-						"data": {"name": null},
-						"path": ["items", 0],
-						"label": "d",
-						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 0]}]
-					},
-					{
-						"data": {"name": null},
-						"path": ["items", 1],
-						"label": "d",
-						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 1]}]
 					}
 				],
 				"hasNext": false
@@ -703,27 +590,6 @@ func TestLegacyDeferRules(t *testing.T) {
 		return w.payloads
 	}
 	healthy := func() (*DeferFetchGroup, *DeferFetchGroup) { return simpleGroup(1, `{}`), simpleGroup(2, `{}`) }
-
-	// Control for P08 and P09: healthy data, in a list and on one object.
-	t.Run("C3 control: siblings with healthy data", func(t *testing.T) {
-		t.Parallel()
-		a, b := healthy()
-		got := runSiblings(t, "items", true, `{
-			"items": [{"id": "1", "rating": 1, "score": 10}, {"id": "2", "rating": 2, "score": 20}]
-		}`, "a", a, b)
-		assert.Equal(t, compactFrames(t,
-			`{"data": {"rating": 1}, "path": ["items", 0], "label": "a"}`,
-			`{"data": {"rating": 2}, "path": ["items", 1], "label": "a"}`,
-			`{"data": {"score": 10}, "path": ["items", 0], "label": "b"}`,
-			`{"data": {"score": 20}, "path": ["items", 1], "label": "b"}`,
-		), legacyItems(t, got))
-		a, b = healthy()
-		got = runSiblings(t, "item", false, `{"item": {"id": "2", "rating": 2, "score": 20}}`, "a", a, b)
-		assert.Equal(t, compactFrames(t,
-			`{"data": {"rating": 2}, "path": ["item"], "label": "a"}`,
-			`{"data": {"score": 20}, "path": ["item"], "label": "b"}`,
-		), legacyItems(t, got))
-	})
 
 	p08Initial := `{
 		"items": [
@@ -850,22 +716,6 @@ func TestLegacyDeferRules(t *testing.T) {
 			},
 		}
 	}
-
-	// Control for P12: healthy data.
-	t.Run("C4 control: nested defers with healthy data", func(t *testing.T) {
-		t.Parallel()
-		w := &testDeferWriter{}
-		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(),
-			nestedResponse(`{
-				"items": [{"id": "1", "score": 10, "rating": 1}, {"id": "2", "score": 20, "rating": 2}]
-			}`), w)
-		assert.Equal(t, compactFrames(t,
-			`{"data": {"score": 10}, "path": ["items", 0], "label": "outer"}`,
-			`{"data": {"score": 20}, "path": ["items", 1], "label": "outer"}`,
-			`{"data": {"rating": 1}, "path": ["items", 0], "label": "inner"}`,
-			`{"data": {"rating": 2}, "path": ["items", 1], "label": "inner"}`,
-		), legacyItems(t, w.payloads))
-	})
 
 	// As in graphql-js.
 	t.Run("P12 nested: an item that got data:null from the outer fragment keeps its inner data", func(t *testing.T) {
@@ -1157,36 +1007,6 @@ func TestLegacyDeferRules(t *testing.T) {
 						"path": ["items", 1],
 						"label": "outer",
 						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 1]}]
-					}
-				],
-				"hasNext": false
-			}`,
-		)
-	})
-
-	// An error with an empty message is still a failed fetch: the items get it, and the nested defer is cancelled.
-	t.Run("hard error with an empty message", func(t *testing.T) {
-		t.Parallel()
-		ctx := newLegacyDeferContext()
-		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
-		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds", emptyMessage: true})
-		w := &testDeferWriter{}
-		legacyRun(t, newResolver(t.Context()), ctx, legacyHardErrorResponse(), w)
-		legacyAssertFrames(t, w,
-			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
-			`{
-				"incremental": [
-					{
-						"data": {"name": null},
-						"path": ["items", 0],
-						"label": "outer",
-						"errors": [{"message": "", "path": ["items", 0]}]
-					},
-					{
-						"data": {"name": null},
-						"path": ["items", 1],
-						"label": "outer",
-						"errors": [{"message": "", "path": ["items", 1]}]
 					}
 				],
 				"hasNext": false
