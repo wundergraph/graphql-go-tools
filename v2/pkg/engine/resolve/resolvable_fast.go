@@ -50,18 +50,86 @@ func (r *Resolvable) appendFastResponse(dst []byte, root *Object) []byte {
 	if astjson.ValueIsNull(value) {
 		return nil
 	}
-	dst = r.appendFastObject(append(dst, `{"data":`...), root, value)
+	dst = r.appendFastObject(append(dst, `{"data":`...), root, value, nil)
 	if dst == nil {
 		return nil
 	}
 	return append(dst, '}')
 }
 
-func (r *Resolvable) appendFastObject(dst []byte, obj *Object, value *astjson.Value) []byte {
-	if value.Type() != astjson.TypeObject {
+// Hints live on the stack for one list. Shared plans never retain a row
+// or a position learned from another request.
+type fieldHint struct {
+	key      string
+	position int
+	value    *astjson.Value
+}
+
+type fieldHints struct {
+	fields   []fieldHint
+	typeName int // Index of the __typename path, or -1 when absent.
+}
+
+func (obj *Object) prepareFieldHints(buf []fieldHint) fieldHints {
+	if len(obj.Path) != 0 || len(obj.Fields) > len(buf) {
+		return fieldHints{}
+	}
+	typeName := -1
+	for i, field := range obj.Fields {
+		path := field.Value.NodePath()
+		if len(path) != 1 || field.OnTypeNames != nil || field.Value.NodeKind() == NodeKindStaticString {
+			return fieldHints{}
+		}
+		for j := range i {
+			if buf[j].key == path[0] {
+				return fieldHints{}
+			}
+		}
+		if path[0] == "__typename" {
+			typeName = i
+		}
+		buf[i] = fieldHint{key: path[0], position: i}
+	}
+	return fieldHints{fields: buf[:len(obj.Fields)], typeName: typeName}
+}
+
+// A hint can match a later duplicate. Accept a row only when every
+// distinct planned key is present and together they account for every
+// member. Otherwise use the ordinary first-match lookup for the whole row.
+func (h *fieldHints) lookup(row *astjson.Object) bool {
+	if row.Len() != len(h.fields) {
+		return false
+	}
+	for i := range h.fields {
+		v, next := row.GetHinted(h.fields[i].key, h.fields[i].position)
+		if v == nil {
+			return false
+		}
+		h.fields[i].value = v
+		h.fields[i].position = next - 1
+	}
+	return true
+}
+
+func (r *Resolvable) appendFastObject(dst []byte, obj *Object, value *astjson.Value, hints *fieldHints) []byte {
+	row := value.GetObject()
+	if row == nil {
 		return nil
 	}
-	typeName := value.GetStringBytes("__typename")
+	var typeValue *astjson.Value
+	if hints != nil && hints.lookup(row) {
+		// An exact match also proves the absence of an unselected __typename.
+		if hints.typeName >= 0 {
+			typeValue = hints.fields[hints.typeName].value
+		}
+	} else {
+		hints = nil
+		typeValue = row.Get("__typename")
+	}
+	var typeName []byte
+	if typeValue != nil {
+		typeName = typeValue.GetStringBytes()
+	}
 	if typeName == nil && obj.isAbstract() {
 		return nil
 	}
@@ -73,7 +141,7 @@ func (r *Resolvable) appendFastObject(dst []byte, obj *Object, value *astjson.Va
 
 	dst = append(dst, '{')
 	first := true
-	for _, field := range obj.Fields {
+	for i, field := range obj.Fields {
 		if field.OnTypeNames != nil && skipFieldOnTypeNames(field, typeName) {
 			continue
 		}
@@ -84,7 +152,18 @@ func (r *Resolvable) appendFastObject(dst []byte, obj *Object, value *astjson.Va
 		dst = append(dst, '"')
 		dst = append(dst, field.Name...)
 		dst = append(dst, '"', ':')
-		dst = r.appendFastNode(dst, field.Value, value)
+		_, static := field.Value.(*StaticString)
+		if hints != nil {
+			dst = r.appendFastValue(dst, field.Value, hints.fields[i].value)
+		} else if path := field.Value.NodePath(); len(path) == 1 && !static {
+			v := typeValue
+			if path[0] != "__typename" {
+				v = row.Get(path[0])
+			}
+			dst = r.appendFastValue(dst, field.Value, v)
+		} else {
+			dst = r.appendFastPath(dst, field.Value, value, path)
+		}
 		if dst == nil {
 			return nil
 		}
@@ -93,6 +172,10 @@ func (r *Resolvable) appendFastObject(dst []byte, obj *Object, value *astjson.Va
 }
 
 func (r *Resolvable) appendFastNode(dst []byte, node Node, parent *astjson.Value) []byte {
+	return r.appendFastPath(dst, node, parent, node.NodePath())
+}
+
+func (r *Resolvable) appendFastPath(dst []byte, node Node, parent *astjson.Value, path []string) []byte {
 	switch n := node.(type) {
 	case *StaticString:
 		dst = append(dst, '"')
@@ -105,8 +188,13 @@ func (r *Resolvable) appendFastNode(dst []byte, node Node, parent *astjson.Value
 	case *EmptyArray:
 		return append(dst, '[', ']')
 	}
+	if len(path) != 0 {
+		parent = parent.Get(path...)
+	}
+	return r.appendFastValue(dst, node, parent)
+}
 
-	value := parent.Get(node.NodePath()...)
+func (r *Resolvable) appendFastValue(dst []byte, node Node, value *astjson.Value) []byte {
 	if astjson.ValueIsNull(value) {
 		if !node.NodeNullable() {
 			return nil
@@ -116,22 +204,12 @@ func (r *Resolvable) appendFastNode(dst []byte, node Node, parent *astjson.Value
 
 	switch n := node.(type) {
 	case *Object:
-		return r.appendFastObject(dst, n, value)
+		return r.appendFastObject(dst, n, value, nil)
 	case *Array:
 		if value.Type() != astjson.TypeArray {
 			return nil
 		}
-		dst = append(dst, '[')
-		for i, item := range value.GetArray() {
-			if i != 0 {
-				dst = append(dst, ',')
-			}
-			dst = r.appendFastNode(dst, n.Item, item)
-			if dst == nil {
-				return nil
-			}
-		}
-		return append(dst, ']')
+		return r.appendFastArray(dst, n.Item, value.GetArray())
 	case *String:
 		if value.Type() != astjson.TypeString || n.IsTypeName && len(r.renameTypeNames) != 0 {
 			return nil
@@ -154,4 +232,28 @@ func (r *Resolvable) appendFastNode(dst []byte, node Node, parent *astjson.Value
 		}
 	}
 	return value.MarshalTo(dst)
+}
+
+func (r *Resolvable) appendFastArray(dst []byte, item Node, values []*astjson.Value) []byte {
+	var hints fieldHints
+	obj, ok := item.(*Object)
+	if ok && len(values) > 1 {
+		var buf [32]fieldHint
+		hints = obj.prepareFieldHints(buf[:])
+	}
+	dst = append(dst, '[')
+	for i, value := range values {
+		if i != 0 {
+			dst = append(dst, ',')
+		}
+		if hints.fields != nil && !astjson.ValueIsNull(value) {
+			dst = r.appendFastObject(dst, obj, value, &hints)
+		} else {
+			dst = r.appendFastNode(dst, item, value)
+		}
+		if dst == nil {
+			return nil
+		}
+	}
+	return append(dst, ']')
 }
