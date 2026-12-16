@@ -111,11 +111,12 @@ func (d *FederationMetaData) ContextProviderForType(typeName, contextName string
 }
 
 // initContextIndexes builds the lookup indexes for context providers and arguments.
-func (d *FederationMetaData) initContextIndexes() {
+// It returns an error when a provider is neither a ConcreteContextProvider nor an AbstractContextProvider value.
+func (d *FederationMetaData) initContextIndexes() error {
 	d.contextArgumentsIndex = nil
 	d.contextProvidersIndex = nil
 	if len(d.ContextArguments) == 0 && len(d.ContextProviders) == 0 {
-		return
+		return nil
 	}
 
 	d.contextArgumentsIndex = make(map[FieldCoordinate][]ContextArgument, len(d.ContextArguments))
@@ -127,8 +128,13 @@ func (d *FederationMetaData) initContextIndexes() {
 	d.contextProvidersIndex = make(map[contextProviderKey]ContextProvider, len(d.ContextProviders))
 	// Concrete providers are indexed first so that they win over an abstract provider for the same type and context.
 	for _, provider := range d.ContextProviders {
-		if concrete, ok := provider.Provider.(ConcreteContextProvider); ok {
-			d.addContextProvider(concrete.TypeName, provider)
+		switch p := provider.Provider.(type) {
+		case ConcreteContextProvider:
+			d.addContextProvider(p.TypeName, provider)
+		case AbstractContextProvider:
+			// Indexed below, after all concrete providers.
+		default:
+			return fmt.Errorf("context provider %q: unsupported provider type %T", provider.ContextName, provider.Provider)
 		}
 	}
 	for _, provider := range d.ContextProviders {
@@ -139,6 +145,8 @@ func (d *FederationMetaData) initContextIndexes() {
 			}
 		}
 	}
+
+	return nil
 }
 
 // addContextProvider keeps the first provider indexed for a type and context.
@@ -155,6 +163,7 @@ type ContextProvider struct {
 	// ContextName is the context name as written in the subgraph, without a subgraph prefix.
 	ContextName string
 	// Provider is either a ConcreteContextProvider or an AbstractContextProvider.
+	// It must be a value; DataSourceMetadata.Init rejects pointers and nil.
 	Provider ContextProviderType
 }
 

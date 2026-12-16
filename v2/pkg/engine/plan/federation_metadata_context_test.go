@@ -89,6 +89,42 @@ func TestFederationMetaData_ContextLookups(t *testing.T) {
 		}
 	})
 
+	t.Run("a type can set several contexts through different providers", func(t *testing.T) {
+		t.Parallel()
+
+		concrete := ContextProvider{ContextName: "member", Provider: ConcreteContextProvider{TypeName: "Member"}}
+		abstract := ContextProvider{ContextName: "account", Provider: AbstractContextProvider{TypeName: "Account", ConcreteTypeNames: []string{"Member", "Team"}}}
+		metadata := &DataSourceMetadata{
+			FederationMetaData: FederationMetaData{ContextProviders: []ContextProvider{concrete, abstract}},
+		}
+		require.NoError(t, metadata.Init())
+
+		got, ok := metadata.ContextProviderForType("Member", "member")
+		require.True(t, ok)
+		assert.Equal(t, concrete, got)
+
+		got, ok = metadata.ContextProviderForType("Member", "account")
+		require.True(t, ok)
+		assert.Equal(t, abstract, got)
+	})
+
+	t.Run("an unsupported provider type is rejected", func(t *testing.T) {
+		t.Parallel()
+
+		for _, provider := range []ContextProviderType{
+			&ConcreteContextProvider{TypeName: "Member"},
+			&AbstractContextProvider{TypeName: "Account", ConcreteTypeNames: []string{"Member"}},
+			nil,
+		} {
+			metadata := &DataSourceMetadata{
+				FederationMetaData: FederationMetaData{
+					ContextProviders: []ContextProvider{{ContextName: "account", Provider: provider}},
+				},
+			}
+			require.ErrorContains(t, metadata.Init(), `context provider "account": unsupported provider type`)
+		}
+	})
+
 	t.Run("a data source without context configuration has no context lookups", func(t *testing.T) {
 		t.Parallel()
 

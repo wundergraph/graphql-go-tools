@@ -89,7 +89,9 @@ type fieldsIndex struct {
 // It must run before the metadata is used for planning.
 func (d *DataSourceMetadata) Init() error {
 	d.InitNodesIndex()
-	d.FederationMetaData.initContextIndexes()
+	if err := d.FederationMetaData.initContextIndexes(); err != nil {
+		return err
+	}
 	return d.InitKeys()
 }
 
