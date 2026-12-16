@@ -261,6 +261,44 @@ func TestLoadDeclaresCacheTags(t *testing.T) {
 		require.ElementsMatch(t, []string{"user", "category", "count"}, resp.Extensions.RootTags)
 	})
 
+	t.Run("a root fetch folds a field resolver's cache-entity-tags into its flat tags", func(t *testing.T) {
+		var contexts int
+		conn := setupInterceptedGRPCServer(t, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if r, ok := req.(*productv1.ResolveCategoryProductCountRequest); ok {
+				contexts = len(r.GetContext())
+				lists := make([][]string, contexts)
+				for i := range lists {
+					lists[i] = []string{fmt.Sprintf("count:%s", r.GetContext()[i].GetId())}
+				}
+				encoded, err := json.Marshal(lists)
+				if err != nil {
+					return nil, err
+				}
+				if err := grpc.SetHeader(ctx, metadata.Pairs("cache-tag", "count", "cache-entity-tags", string(encoded))); err != nil {
+					return nil, err
+				}
+			}
+			return handler(ctx, req)
+		})
+		resp, _ := loadTagged(t, conn, `query { categories { id productCount } }`, `{}`, nil)
+		require.Greater(t, contexts, 1)
+		require.Len(t, resp.Extensions.RootTags, contexts+1)
+		require.Equal(t, "count", resp.Extensions.RootTags[0])
+		for _, tag := range resp.Extensions.RootTags[1:] {
+			require.True(t, strings.HasPrefix(tag, "count:"), tag)
+		}
+		require.Nil(t, resp.Extensions.EntityTags)
+	})
+
+	t.Run("a root fetch drops a field resolver's cache-entity-tags of the wrong length and keeps cache-tag", func(t *testing.T) {
+		conn := setupHeaderGRPCServer(t, map[string]metadata.MD{
+			"QueryCategories":             metadata.Pairs("cache-tag", "category"),
+			"ResolveCategoryProductCount": metadata.Pairs("cache-tag", "count", "cache-entity-tags", `[["count:1"]]`),
+		})
+		resp, _ := loadTagged(t, conn, `query { categories { id productCount } }`, `{}`, nil)
+		require.Equal(t, []string{"category", "count"}, resp.Extensions.RootTags)
+	})
+
 	t.Run("trailer metadata is read as header metadata is, for tags and directives alike", func(t *testing.T) {
 		conn := setupMetadataGRPCServer(t,
 			map[string]metadata.MD{"QueryUsers": metadata.Pairs("cache-control", "max-age=60", "cache-tag", "header-tag")},
