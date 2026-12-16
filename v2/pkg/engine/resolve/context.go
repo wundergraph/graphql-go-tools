@@ -150,16 +150,19 @@ type ExecutionOptions struct {
 }
 
 // DeferResponseFormat is the incremental delivery format of a @defer response.
-// The names follow the multipart/mixed Accept parameters that select the format.
+// A multipart/mixed Accept parameter selects the format: incrementalSpec=v0.2 or deferSpec=20220824.
 type DeferResponseFormat int
 
 const (
 	// DeferResponseFormatV02 is the format of incrementalSpec=v0.2.
-	// The frames have "pending" and "completed" entries, and each incremental item has an "id" and an optional "subPath".
+	// The frames have "pending" and "completed" entries,
+	// and each incremental item has an "id" and an optional "subPath".
 	DeferResponseFormatV02 DeferResponseFormat = iota
 	// DeferResponseFormatLegacy is the format of deferSpec=20220824, which Apollo Client 3 requests.
+	// The code and its comments call it the legacy format.
 	// The frames have no "pending" and no "completed" entries.
-	// Each incremental item has the full response "path" with the list indices, and the "label" of its defer.
+	// Each incremental item has the full response "path" with the list indices,
+	// and the "label" of its defer.
 	DeferResponseFormatLegacy
 )
 

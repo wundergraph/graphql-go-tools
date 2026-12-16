@@ -10,7 +10,8 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 )
 
-// This file writes defer frames in the deferSpec=20220824 format. A frame looks like this:
+// This file writes defer frames in the deferSpec=20220824 format, which the code calls legacy.
+// A frame looks like this:
 //
 //	{
 //	  "incremental": [
@@ -24,19 +25,22 @@ import (
 //
 //	{ items { id ... @defer(label: "d") { name } } }
 //
-// An anchor is an object in the data that the deferred fragment is on.
-// Here each object in items is an anchor.
+// An anchor is an object in the data that holds the fields of the deferred fragment.
+// Here each element of items is an anchor.
 // The frame has one item for each anchor the walk reaches,
 // and "path" is the full path of the anchor, with the list indices.
 // "label" and "errors" are left out when empty.
 // A frame with no item has only "hasNext".
 //
-// The frame finds the anchors in one walk of the data.
-// Each anchor is resolved on its own, like a whole defer in v0.2:
-// a check walk of its deferred fields, then a write walk if the check passed.
-// So a failed item fails alone, and it keeps its anchor in the data,
-// except after an authorizer error, which fails the whole frame.
-// While the walk looks for anchors, it only reads the data.
+// One walk of the data builds the frame. The walk has three modes:
+//   - The anchor search goes down the data and only reads it.
+//   - At each anchor, the check walk validates the deferred fields.
+//   - If the check passed, the write walk prints them.
+//
+// So each anchor is resolved on its own, like a whole defer in v0.2.
+// A failed item is sent with null data, and the other items are not affected.
+// Its anchor stays in the data, so the other defers still find it.
+// An error returned by the authorizer is different: it fails every item of the frame.
 
 // legacyDeferFrame holds the items of one frame. The Resolvable reuses it for every frame.
 type legacyDeferFrame struct {
@@ -52,9 +56,9 @@ type legacyDeferFrame struct {
 	// hardErr is the error of a failed group fetch; every item gets a copy.
 	// The caller sets it before each frame, so reset keeps it.
 	hardErr error
-	// authErr is the first error returned by the authorizer.
-	// A denied field is not such an error: it is an error of its own item, and so is a render error.
-	// With authErr, every item of the frame is written as null, and the first item gets this error.
+	// authErr is the first error returned by the authorizer in this frame.
+	// It fails the frame: every item is written as null, and the first item gets the error.
+	// A denied field and a render error fail only their own item, so they are not kept here.
 	authErr error
 
 	itemByPath map[string]int
@@ -82,7 +86,8 @@ func (f *legacyDeferFrame) reset() {
 	f.authErr = nil
 }
 
-// legacyLookingForAnchors reports whether the walk of a legacy frame is looking for anchors.
+// legacyLookingForAnchors reports whether the walk of a legacy frame is in the anchor search.
+// It is not while walkLegacyItem checks or writes an item.
 func (r *Resolvable) legacyLookingForAnchors() bool {
 	return r.currentDefer != nil &&
 		r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy &&
@@ -106,7 +111,7 @@ func (r *Resolvable) walkLegacyItem(obj *Object, value *astjson.Value, fields ma
 	start := len(f.paths)
 	f.paths = append(f.paths, r.path...)
 	it := legacyDeferItem{path: f.paths[start:]}
-	// After an authorizer error the items are only listed.
+	// After an authorizer error, an item is not walked: it has only a path and is sent as null.
 	if f.authErr == nil {
 		r.errors = nil
 		r.enableDeferRender = true
@@ -114,8 +119,8 @@ func (r *Resolvable) walkLegacyItem(obj *Object, value *astjson.Value, fields ma
 		r.enableDeferRender = false
 		it.errs, r.errors = r.errors, nil
 		if f.hardErr != nil {
-			// After a failed fetch, the item gets the hard error alone, at the item path.
-			// The walk only decides the data.
+			// After a failed fetch, the hard error at the item path replaces the errors of the walk.
+			// The walk is still needed: it gives the data of the item.
 			it.errs = nil
 			r.appendLegacyError(&it, fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.hardErr.Error(), r.path))
 		}
@@ -126,7 +131,7 @@ func (r *Resolvable) walkLegacyItem(obj *Object, value *astjson.Value, fields ma
 
 // walkLegacyItemFields checks the deferred fields and then writes them if the check passed.
 // It returns the written data, or nil when the item is null.
-// A nil parent keeps the anchor in the data.
+// The nil parent tells walkFields to leave the anchor in the data when the item fails.
 func (r *Resolvable) walkLegacyItemFields(obj *Object, value *astjson.Value, fields map[int]struct{}) []byte {
 	filter := walkFieldsFilter{renderFields: fields, enabled: true}
 	failed := r.walkFields(obj, value, nil, filter)

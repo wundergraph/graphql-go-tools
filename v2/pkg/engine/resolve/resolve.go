@@ -764,7 +764,7 @@ func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *Def
 
 	descriptor := dc.resolvable.deferDescriptors[group.DeferID]
 	dc.resolvable.currentDefer = &descriptor
-	// deferSpec=20220824: after a failed fetch each item gets a copy of the error,
+	// Legacy format: after a failed fetch each item gets a copy of the error,
 	// and the nested defers are cancelled.
 	dc.resolvable.legacyFrame.hardErr = fetchErr
 	liveChildren, err := dc.resolvable.ResolveDeferBatch(dc.response.Response.Data, dc.writer, outstanding)

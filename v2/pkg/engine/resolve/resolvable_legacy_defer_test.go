@@ -13,7 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The tests in this file pin the deferSpec=20220824 format of @defer responses.
+// The tests in this file pin the legacy format of @defer responses, deferSpec=20220824.
+// "As in graphql-js" means that the frames match graphql-js 17.0.0-alpha.2,
+// the reference implementation of this format.
 
 func newLegacyDeferContext() *Context {
 	ctx := NewContext(context.Background())
@@ -63,8 +65,8 @@ func itemsDeferResponse(initialJSON string, group *DeferFetchGroup, itemNullable
 }
 
 // legacyRun resolves response into w.
-// A panic fails the test, not the binary.
-// A panic inside a parallel group runs in its own goroutine and still stops the binary.
+// A panic in the calling goroutine fails the test, not the binary.
+// A panic in the goroutine of a parallel group still stops the binary.
 func legacyRun(t *testing.T, r *Resolver, ctx *Context, response *GraphQLDeferResponse, w DeferResponseWriter) {
 	t.Helper()
 	defer func() {
@@ -218,7 +220,8 @@ func TestLegacyDefer_Format(t *testing.T) {
 		)
 	})
 
-	// graphql-js sends one plain response here, with no hasNext and no second frame.
+	// The second frame has no item.
+	// This differs from graphql-js, which sends one plain response here, with no hasNext.
 	t.Run("defer in an empty list", func(t *testing.T) {
 		t.Parallel()
 		r := newResolver(t.Context())
@@ -315,8 +318,9 @@ func TestLegacyDefer_Format(t *testing.T) {
 		)
 	})
 
-	// The failed object fails only its own item, and the data is not changed, so inner still gets it.
 	// An object in a list of lists is an anchor like any other.
+	// The object without a name fails only its own item of outer.
+	// It stays in the data, so inner still sends an item for it.
 	t.Run("list of lists with a failed object", func(t *testing.T) {
 		t.Parallel()
 		// The operation:
@@ -418,7 +422,7 @@ func TestLegacyDefer_Format(t *testing.T) {
 	})
 }
 
-// A non-null field is null: the item fails alone.
+// A non-null field has no value: its item fails, and the other items do not.
 func TestLegacyDefer_NullBubble(t *testing.T) {
 	t.Parallel()
 
@@ -496,7 +500,7 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 	})
 
 	// As in graphql-js.
-	t.Run("single object: a failed item keeps its error", func(t *testing.T) {
+	t.Run("single object: a failed item is sent with its error", func(t *testing.T) {
 		t.Parallel()
 		response := &GraphQLDeferResponse{
 			DeferDescriptors: map[int]DeferDescriptor{1: {ID: 1, Path: []string{"item"}}},
@@ -647,8 +651,7 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		assert.Equal(t, compactJSON(t, objectHealthy, objectFailed), legacyItems(t, got))
 	})
 
-	// Correct: matches graphql-js 17.0.0-alpha.2, the reference implementation of this format.
-	// A fragment that fails as a whole does not drop the data of other fragments.
+	// As in graphql-js: a fragment that fails as a whole does not drop the data of other fragments.
 	t.Run("object siblings, b then a: a keeps its data", func(t *testing.T) {
 		t.Parallel()
 		a, b := healthy()
@@ -711,7 +714,7 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 	}
 
 	// As in graphql-js.
-	t.Run("nested: a failed outer item keeps its inner item", func(t *testing.T) {
+	t.Run("nested: inner still sends its item under a failed outer item", func(t *testing.T) {
 		t.Parallel()
 		w := &testDeferWriter{}
 		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(),
@@ -782,9 +785,10 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		}
 	}
 
-	// In the inner frame, the bad spot of a failed outer item ends the walk of that object or list.
-	// Kids after it get no inner item. Kids before the bad spot keep their inner items.
-	t.Run("bad spot below a failed item", func(t *testing.T) {
+	// A null value fails an outer item.
+	// In the inner frame, the walk leaves the object or the list that holds this null.
+	// Kids after the null get no inner item. Kids before it keep their inner items.
+	t.Run("null value below a failed item", func(t *testing.T) {
 		t.Parallel()
 		cases := []struct {
 			name, data, err string
@@ -1280,7 +1284,7 @@ func TestLegacyDefer_FailedFetch(t *testing.T) {
 	// name has no value, so its authorizer error never happens.
 	// A field with a value is still authorized: code is denied once and is sent as null.
 	// The item carries only the hard error, not the error of the denial.
-	t.Run("hard error does not authorize the fields the fetch did not load", func(t *testing.T) {
+	t.Run("after a hard error, the fields the fetch did not load are not authorized", func(t *testing.T) {
 		t.Parallel()
 		auth := &countingAuthorizer{
 			deferTestAuthorizer: deferTestAuthorizer{errOnField: "name", denyOnField: "code"},

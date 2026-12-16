@@ -175,7 +175,7 @@ type Resolvable struct {
 	// on Init, so it never leaks across defer batches.
 	deferItemDataNull bool
 
-	// legacyFrame holds the items of the current defer frame in the deferSpec=20220824 format.
+	// legacyFrame holds the items of the current defer frame in the legacy format.
 	legacyFrame legacyDeferFrame
 
 	// cursor is an opaque resume cursor for the subscription event currently being
@@ -463,7 +463,8 @@ func (r *Resolvable) Resolve(ctx context.Context, rootData *Object, fetchTree *F
 
 // ResolveDeferBatch writes the frame of r.currentDefer.
 // It returns the live direct children, so the caller schedules only them.
-// A child is live when its anchor survived the render; Defer v0.2 lists it in this frame as pending.
+// A child is live when its anchor survived the render;
+// the v0.2 format lists it in this frame as pending.
 // The outstanding count goes up by one for each live child and down by one for this defer.
 // The frame that brings it to zero writes hasNext false.
 // In the legacy format, the caller sets r.legacyFrame.hardErr before the call.
@@ -487,7 +488,7 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 
 	_ = r.walkObject(rootData, r.data)
 	if legacyDefer {
-		// An authorizer error while the walk looks for anchors fails the frame.
+		// An authorizer error in the anchor search fails the frame.
 		r.takeLegacyAuthorizerError()
 	}
 	if r.authorizationError != nil {
@@ -1480,7 +1481,7 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 
 	if len(renderFields) > 0 && r.legacyLookingForAnchors() {
 		if !r.walkLegacyItem(obj, value, renderFields) {
-			// The items of the same defer below a failed item are not sent.
+			// A failed item sends no items of the same defer from deeper in its data.
 			return false
 		}
 	} else if len(renderFields) > 0 {
@@ -1523,7 +1524,7 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 	if r.currentDefer != nil && len(passThroughFields) > 0 {
 		// look for additional nested fields which may have matching defer id
 		filter := walkFieldsFilter{passThroughFields: passThroughFields, passThrough: true, enabled: true}
-		// While the walk looks for anchors, an error ends the walk of this object only:
+		// In the anchor search, an error ends the walk of this object only:
 		// it does not go up to the parent.
 		if r.walkFields(obj, value, parent, filter) && !r.legacyLookingForAnchors() {
 			return true
@@ -1617,7 +1618,7 @@ func (r *Resolvable) fieldNodeKindAllowsSeek(field *Field) bool {
 		}
 
 		// Skip array if its item type is not an object kind.
-		// The deferSpec=20220824 format also looks into lists of lists.
+		// The legacy format also looks into lists of lists.
 		item := field.Value.(*Array).Item
 		for item.NodeKind() == NodeKindArray && r.ctx.ExecutionOptions.DeferResponseFormat == DeferResponseFormatLegacy {
 			item = item.(*Array).Item
@@ -1667,7 +1668,7 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 			skip := r.authorizeField(value, obj.Fields[i])
 			if skip {
 				if r.legacyLookingForAnchors() {
-					// While the walk looks for anchors, it nulls nothing; it only does not go into a denied field.
+					// The anchor search nulls nothing: it only skips the denied field.
 					continue
 				}
 				if obj.Fields[i].Value.NodeNullable() {
@@ -1706,7 +1707,7 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 		err := r.walkNode(obj.Fields[i].Value, value)
 		if err {
 			if r.legacyLookingForAnchors() {
-				// While the walk looks for anchors, an error nulls nothing and ends the walk of this object.
+				// The anchor search nulls nothing: it only leaves this object.
 				return true
 			}
 			if r.render() {
@@ -1758,9 +1759,13 @@ func (r *Resolvable) authorizeField(value *astjson.Value, field *Field) (skipFie
 	if len(field.Info.Source.IDs) == 0 {
 		return false
 	}
-	if r.legacyFrame.hardErr != nil && !r.legacyLookingForAnchors() && value.Get(field.Value.NodePath()...) == nil {
-		// The failed fetch did not load this field, so there is nothing to authorize.
-		return false
+	if r.legacyFrame.hardErr != nil && !r.legacyLookingForAnchors() {
+		// The group fetch failed, and the walk is inside a legacy item.
+		loaded := value.Get(field.Value.NodePath()...) != nil
+		if !loaded {
+			// There is nothing to authorize.
+			return false
+		}
 	}
 	dataSourceID := field.Info.Source.IDs[0]
 	dataSourceName := field.Info.Source.Names[0]
@@ -2008,7 +2013,7 @@ func (r *Resolvable) walkArray(arr *Array, value *astjson.Value) bool {
 		r.popArrayPathElement()
 		if err {
 			if r.legacyLookingForAnchors() {
-				// While the walk looks for anchors, an error nulls nothing and ends the walk of this list.
+				// The anchor search nulls nothing: it only leaves this list.
 				return true
 			}
 			if arr.Item.NodeKind() == NodeKindObject && arr.Item.NodeNullable() {
