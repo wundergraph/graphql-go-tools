@@ -116,6 +116,7 @@ type Resolvable struct {
 	// render (set from the loader when a fetch had errors but no data).
 	skipValueCompletion bool
 	responseBytes       int
+	rows                rowProjection
 
 	// deferMode switches rendering between a single complete response and
 	// incremental (@defer) delivery.
@@ -243,6 +244,7 @@ func (r *Resolvable) SetFieldAuthorization(authorization *FieldAuthorization) {
 }
 
 func (r *Resolvable) Reset() {
+	r.rows.release()
 	r.parsers = r.parsers[:0]
 	r.typeNames = r.typeNames[:0]
 	r.enclosingTypeNames = r.enclosingTypeNames[:0]
@@ -293,6 +295,9 @@ func (r *Resolvable) initCostControl() {
 }
 
 func (r *Resolvable) Init(ctx *Context, initialData []byte, operationType ast.OperationType) (err error) {
+	if r.rows.plan != nil {
+		r.rows.release()
+	}
 	r.ctx = ctx
 	r.responseBytes = 0
 	ctx.setResponseCacheSurrogateKeys(nil)
@@ -399,6 +404,9 @@ func (r *Resolvable) ResolveNode(node Node, data *astjson.Value, out io.Writer) 
 }
 
 func (r *Resolvable) Resolve(ctx context.Context, rootData *Object, fetchTree *FetchTreeNode, out io.Writer) error {
+	if r.rows.plan != nil {
+		defer r.rows.release()
+	}
 	r.out = out
 	r.enableRender = false
 	r.printErr = nil
