@@ -332,6 +332,7 @@ func (l *Loader) responseCacheLookup(prepared *preparedFetch) bool {
 // candidate for one GetMany. Records stay in place for responseCacheFillVariants.
 func (l *Loader) responseCacheVariantKeys(prepared *preparedFetch, items []caching.Item) (candidates [][]string, flat []string) {
 	var sent http.Header
+	grpc := fetchIsGRPC(prepared.item)
 	for i, item := range items {
 		if len(item.Vary) == 0 {
 			continue
@@ -339,10 +340,11 @@ func (l *Loader) responseCacheVariantKeys(prepared *preparedFetch, items []cachi
 		if candidates == nil {
 			candidates = make([][]string, len(items))
 			// Once: the headers builder is not free. Collect digests what was sent.
-			sent, _ = l.ctx.HeadersForSubgraphRequest(prepared.res.ds.Name)
+			built, _ := l.ctx.HeadersForSubgraphRequest(prepared.res.ds.Name)
+			sent = l.responseCacheLookupHeaders(grpc, built)
 		}
 		for _, set := range item.Vary {
-			key := caching.VariantKey(item.Key, caching.VaryDigest(set, sent))
+			key := caching.VariantKey(item.Key, responseCacheVaryDigest(grpc, set, sent))
 			candidates[i] = append(candidates[i], key)
 			flat = append(flat, key)
 		}
@@ -391,18 +393,67 @@ type responseVary struct {
 // names than a record keeps.
 // It is not ok either when the request that went out differs, on a header
 // varied on, from the headers a lookup sees: a transport hook set it.
-func responseCacheVary(headers, sent, wire http.Header) (responseVary, bool) {
+// HTTP skips responseCacheClientHeaders in that check; gRPC checks every name.
+func responseCacheVary(headers, sent, wire http.Header, grpc bool) (responseVary, bool) {
 	names, star := caching.Vary(headers)
 	if star || len(names) > caching.MaxVaryHeaders {
 		return responseVary{}, false
 	}
-	digest := caching.VaryDigest(names, sent)
+	digest := responseCacheVaryDigest(grpc, names, sent)
 	if wire != nil {
-		if hooked := responseCacheHookableNames(names); len(hooked) > 0 && caching.VaryDigest(hooked, wire) != caching.VaryDigest(hooked, sent) {
+		checked := names
+		if !grpc {
+			checked = responseCacheHookableNames(names)
+		}
+		if len(checked) > 0 && responseCacheVaryDigest(grpc, checked, wire) != responseCacheVaryDigest(grpc, checked, sent) {
 			return responseVary{}, false
 		}
 	}
 	return responseVary{names: names, digest: digest}, true
+}
+
+// responseCacheResultVary is responseCacheVary for res, against what a lookup
+// digests. For gRPC every name is checked: context metadata can set any.
+func (l *Loader) responseCacheResultVary(headers http.Header, res *result) (responseVary, bool) {
+	if g := res.grpcResponse(); g != nil {
+		return responseCacheVary(headers, l.responseCacheLookupHeaders(true, res.sentHeaders), g.Sent, true)
+	}
+	return responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res), false)
+}
+
+// responseCacheVaryDigest digests sent for names: gRPC metadata values kept
+// apart, HTTP values comma-joined as fields combine.
+func responseCacheVaryDigest(grpc bool, names []string, sent http.Header) caching.Digest {
+	if grpc {
+		return caching.VaryDigestValues(names, sent)
+	}
+	return caching.VaryDigest(names, sent)
+}
+
+// responseCacheLookupHeaders is what Vary is digested on: the built headers,
+// or for gRPC those merged into the context's metadata, as the call sends them.
+func (l *Loader) responseCacheLookupHeaders(grpc bool, built http.Header) http.Header {
+	if !grpc {
+		return built
+	}
+	return httpclient.GRPCSentHeaders(l.ctx.ctx, built)
+}
+
+// fetchIsGRPC is whether item's fetch goes to a gRPC subgraph or plugin.
+func fetchIsGRPC(item *FetchItem) bool {
+	if item == nil {
+		return false
+	}
+	var id []byte
+	switch f := item.Fetch.(type) {
+	case *SingleFetch:
+		id = f.DataSourceIdentifier
+	case *EntityFetch:
+		id = f.DataSourceIdentifier
+	case *BatchEntityFetch:
+		id = f.DataSourceIdentifier
+	}
+	return bytes.Equal(id, grpcDataSourceIdentifier)
 }
 
 // responseCacheClientHeaders are set by the HTTP client on every request,
@@ -422,9 +473,6 @@ func responseCacheHookableNames(names []string) []string {
 
 // responseCacheWireHeaders is the request the subgraph actually received.
 func responseCacheWireHeaders(res *result) http.Header {
-	if g := res.grpcResponse(); g != nil {
-		return g.Sent
-	}
 	if res.sharedWireHeaders != nil {
 		return res.sharedWireHeaders
 	}
@@ -551,13 +599,13 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := responseCachePolicy(res, sub.ttl, prepared.responseCachePrivateKeys != nil, l.ctx.responseCache.mergePolicies, collectedAt)
+	policy := l.responseCachePolicy(res, sub.ttl, prepared.responseCachePrivateKeys != nil, l.ctx.responseCache.mergePolicies, collectedAt)
 	if policy.Decision != caching.StoreDecisionStored {
 		res.responseCache.StoreDecision = policy.Decision
 		return nil
 	}
 
-	vary, ok := responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res))
+	vary, ok := l.responseCacheResultVary(headers, res)
 	if !ok {
 		res.responseCache.StoreDecision = caching.StoreDecisionUnusableVary
 		return nil
@@ -853,14 +901,14 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
 	// Merged fetches are GraphQL only, so never answered in parts.
-	policy := responseCachePolicy(res, sub.ttl, true, l.ctx.responseCache.mergePolicies, collectedAt)
+	policy := l.responseCachePolicy(res, sub.ttl, true, l.ctx.responseCache.mergePolicies, collectedAt)
 	headerDecision := policy.Decision
 
 	// One Vary as well: what the merged answer varied on covers every entry in
 	// it, even one that alone would have varied on less.
 	var vary responseVary
 	if headerDecision == caching.StoreDecisionStored {
-		if vary, ok = responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res)); !ok {
+		if vary, ok = l.responseCacheResultVary(headers, res); !ok {
 			headerDecision = caching.StoreDecisionUnusableVary
 		}
 	}
@@ -1156,7 +1204,7 @@ func responseCacheHeaders(res *result) http.Header {
 // calls reads each alone, keeps each in responseCache.Parts, and is stored
 // only if all are, as merge makes them one. Each call is aged to now: an
 // early call's lifetime runs while later calls are awaited.
-func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool, merge ResponseCachePolicyMerge, now time.Time) caching.CachePolicy {
+func (l *Loader) responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool, merge ResponseCachePolicyMerge, now time.Time) caching.CachePolicy {
 	sent := responseCachePolicySent(res)
 	if g := res.grpcResponse(); g != nil && len(g.Calls) > 0 {
 		resident := func(i int) time.Duration {
@@ -1175,7 +1223,7 @@ func responseCachePolicy(res *result, defaultTTL time.Duration, privateKeys bool
 			outcome := ResponseCachePart{StoreDecision: policies[i].Decision}
 			// In the whole fetch's order: Vary, then private without an id.
 			if outcome.StoreDecision == caching.StoreDecisionStored {
-				if _, ok := responseCacheVary(header, res.sentHeaders, responseCacheWireHeaders(res)); !ok {
+				if _, ok := l.responseCacheResultVary(header, res); !ok {
 					outcome.StoreDecision = caching.StoreDecisionUnusableVary
 				} else if policies[i].Private && !privateKeys {
 					outcome.StoreDecision = caching.StoreDecisionPrivateWithoutID

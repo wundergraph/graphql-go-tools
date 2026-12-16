@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"encoding/binary"
 	"net/http"
 	"slices"
 	"strings"
@@ -34,6 +35,25 @@ func VaryDigest(names []string, sent http.Header) Digest {
 	parts := make([][]byte, 0, 2*len(names))
 	for _, name := range names {
 		parts = append(parts, []byte(name), []byte(strings.Join(sent.Values(name), ",")))
+	}
+	return DigestParts(parts...)
+}
+
+// VaryDigestValues is VaryDigest keeping each value apart, as gRPC metadata
+// does: ["a","b"] and ["a,b"] differ. Absent still counts as one empty value.
+func VaryDigestValues(names []string, sent http.Header) Digest {
+	parts := make([][]byte, 0, 4*len(names))
+	for _, name := range names {
+		values := sent.Values(name)
+		if len(values) == 0 {
+			values = []string{""}
+		}
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(values)))
+		parts = append(parts, []byte(name), n[:])
+		for _, value := range values {
+			parts = append(parts, []byte(value))
+		}
 	}
 	return DigestParts(parts...)
 }

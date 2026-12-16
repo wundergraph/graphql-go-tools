@@ -13,19 +13,8 @@ import (
 
 type program struct {
 	stages []stage
-}
-
-// answersEntities reports whether the program answers _entities, so its
-// cache tags are declared per entity.
-func (p *program) answersEntities() bool {
-	for _, s := range p.stages {
-		for _, f := range s.fetches {
-			if f.kind == CallKindEntity || f.kind == CallKindRequired {
-				return true
-			}
-		}
-	}
-	return false
+	// answersEntities: program answers _entities, so tags are per entity.
+	answersEntities bool
 }
 
 type stage struct {
@@ -149,6 +138,9 @@ func compileProgram(plan *RPCExecutionPlan, runtime *runtimeSchema) (*program, e
 		fetch, err := compileFetch(call, runtime, dependentCall)
 		if err != nil {
 			return nil, err
+		}
+		if call.Kind == CallKindEntity || call.Kind == CallKindRequired {
+			program.answersEntities = true
 		}
 
 		stageMap[stageIndexes[i]] = append(stageMap[stageIndexes[i]], fetch)

@@ -62,6 +62,19 @@ func TestVaryDigest(t *testing.T) {
 	assert.Equal(t, VaryDigest(names[:1], noncanonical), VaryDigest(names[:1], http.Header{"Accept-Language": []string{"de"}}))
 }
 
+func TestVaryDigestValues(t *testing.T) {
+	t.Parallel()
+
+	names := []string{"x-variant-bin"}
+	split := http.Header{"X-Variant-Bin": []string{"a", "b"}}
+	joined := http.Header{"X-Variant-Bin": []string{"a,b"}}
+	assert.NotEqual(t, VaryDigestValues(names, split), VaryDigestValues(names, joined), "values keep their boundaries")
+	assert.Equal(t, VaryDigestValues(names, split), VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{"a", "b"}}))
+	assert.NotEqual(t, VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{"ab"}}), VaryDigestValues(names, split))
+	assert.Equal(t, VaryDigestValues(names, nil), VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{""}}), "an absent header digests as empty")
+	assert.NotEqual(t, VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{"", ""}}), VaryDigestValues(names, nil))
+}
+
 func TestVariantKey(t *testing.T) {
 	t.Parallel()
 
