@@ -1771,10 +1771,15 @@ func (r *Resolvable) addRejectFieldError(reason string, ds DataSourceInfo, field
 	r.popNodePathElement(nodePath)
 }
 
+// objectFieldTypeName returns the runtime parent type, if planned for the field.
+// The __typename key can be a client alias, so an unplanned value is ignored.
 func (r *Resolvable) objectFieldTypeName(v *astjson.Value, field *Field) string {
 	typeName := v.GetStringBytes("__typename")
 	if typeName != nil {
-		return string(typeName)
+		// ParentTypeNames is sorted at plan time
+		if i, ok := slices.BinarySearch(field.Info.ParentTypeNames, unsafebytes.BytesToString(typeName)); ok {
+			return field.Info.ParentTypeNames[i]
+		}
 	}
 	return field.Info.ExactParentTypeName
 }
