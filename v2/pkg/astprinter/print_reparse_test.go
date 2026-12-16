@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	gqlast "github.com/vektah/gqlparser/v2/ast"
 	"github.com/vektah/gqlparser/v2/parser"
@@ -117,15 +116,12 @@ func TestAddedStringArgumentRoundTrip(t *testing.T) {
 		doc.AddArgumentToField(0, doc.AddStringArgument("b", value))
 		printed, err := PrintString(&doc)
 		require.NoError(t, err)
-		_, err = parser.ParseQuery(&gqlast.Source{Input: printed})
-		assert.NoError(t, err, "%q", printed)
-
-		reparsed, report := astparser.ParseGraphqlDocumentString(printed)
-		require.False(t, report.HasErrors(), "%q: %s", printed, report.Error())
-		args := reparsed.FieldArguments(0)
-		require.Len(t, args, 1, printed)
-		arg := reparsed.ArgumentValue(args[0])
-		require.Equal(t, ast.ValueKindString, arg.Kind, printed)
-		assert.Equal(t, value, reparsed.StringValueAsString(arg.Ref), printed)
+		reparsed, err := parser.ParseQuery(&gqlast.Source{Input: printed})
+		require.NoError(t, err, "%q", printed)
+		field := reparsed.Operations[0].SelectionSet[0].(*gqlast.Field)
+		arg := field.Arguments.ForName("b")
+		require.NotNil(t, arg)
+		require.Equal(t, gqlast.StringValue, arg.Value.Kind)
+		require.Equal(t, value, arg.Value.Raw)
 	}
 }

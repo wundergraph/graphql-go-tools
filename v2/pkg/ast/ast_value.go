@@ -9,6 +9,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/quotes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
@@ -160,7 +161,11 @@ func (d *Document) writeJSONValue(buf *bytes.Buffer, value Value) error {
 			// Remove the extra newline that Encode adds
 			buf.Truncate(buf.Len() - 1)
 		} else {
-			writeJSONString(buf, d.StringValueContentBytes(value.Ref))
+			buf.WriteByte('"')
+			if err := escape.WriteJSONString(buf, d.StringValueAsString(value.Ref)); err != nil {
+				return err
+			}
+			buf.WriteByte('"')
 		}
 	case ValueKindList:
 		buf.WriteByte(literal.LBRACK_BYTE)
@@ -369,23 +374,4 @@ func (d *Document) GetBooleanValue(value Value) (out, valid bool) {
 func blockStringNeedsTrailingLineBreak(content []byte) bool {
 	return bytes.HasSuffix(content, literal.BACKSLASH) ||
 		(bytes.HasSuffix(content, literal.QUOTE) && !bytes.HasSuffix(content, escapedBlockQuotes))
-}
-
-// writeJSONString writes the content of a regular string as a JSON string. Its
-// escape sequences are kept. Control characters, which a GraphQL string can
-// hold as they are and a JSON string can't, are escaped.
-func writeJSONString(buf *bytes.Buffer, content []byte) {
-	const hex = "0123456789abcdef"
-	buf.WriteByte('"')
-	start := 0
-	for i, c := range content {
-		if c >= 0x20 {
-			continue
-		}
-		buf.Write(content[start:i])
-		buf.Write([]byte{'\\', 'u', '0', '0', hex[c>>4], hex[c&0xf]})
-		start = i + 1
-	}
-	buf.Write(content[start:])
-	buf.WriteByte('"')
 }

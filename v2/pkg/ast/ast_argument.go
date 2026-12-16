@@ -213,9 +213,8 @@ func (d *Document) ImportVariableValueArgument(argName, variableName ByteSlice) 
 	return
 }
 
-// AddStringArgument adds a named argument and returns its reference.
-// Pass value as the original Go string. AddStringArgument escapes it so that
-// printing and parsing the argument preserves the value.
+// AddStringArgument adds a named string argument and returns its reference.
+// Pass the unescaped UTF-8 value as it should read after printing and parsing.
 func (d *Document) AddStringArgument(name, value string) int {
 	strValueRef := d.AddStringValue(StringValue{
 		Content: d.Input.AppendEscapedStringContent(value),

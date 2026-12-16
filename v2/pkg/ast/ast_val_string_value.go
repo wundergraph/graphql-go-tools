@@ -33,6 +33,8 @@ func (d *Document) StringValueContentBytes(ref int) ByteSlice {
 	return d.Input.ByteSlice(d.StringValues[ref].Content)
 }
 
+// StringValueContentString preserves escapes in regular strings and decodes block strings.
+// Use [Document.StringValueAsString] to decode either form.
 func (d *Document) StringValueContentString(ref int) string {
 	return unsafebytes.BytesToString(d.StringValueContentBytes(ref))
 }

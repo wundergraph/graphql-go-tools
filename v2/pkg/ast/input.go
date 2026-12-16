@@ -60,7 +60,7 @@ func (i *Input) AppendInputString(input string) ByteSliceReference {
 	return i.AppendInputBytes([]byte(input))
 }
 
-// AppendEscapedStringContent appends a Go string value as the content of a regular
+// AppendEscapedStringContent appends a UTF-8 value as the content of a regular
 // GraphQL string. It escapes quotes, backslashes, and control characters and omits
 // the surrounding quotes. Use the returned range as the Content of a [StringValue]
 // with BlockString set to false.

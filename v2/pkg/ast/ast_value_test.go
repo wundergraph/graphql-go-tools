@@ -130,7 +130,10 @@ func TestDocument_ValueToJSON(t *testing.T) {
 			Kind: ValueKindString,
 			Ref:  0,
 		}
-	}, `"foo\u0000bar\u0009baz\n"`))
+	}, `"foo\u0000bar\tbaz\n"`))
+	t.Run("GraphQL Unicode escape and literal backslash", run(func(doc *Document) Value {
+		return Value{Kind: ValueKindString, Ref: doc.ImportStringValue([]byte(`\u{41}/\\u0041`), false)}
+	}, `"A/\\u0041"`))
 	t.Run("ValueKindString - block", run(func(doc *Document) Value {
 		doc.Input.AppendInputString(`"""`)
 		doc.StringValues = append(doc.StringValues, StringValue{

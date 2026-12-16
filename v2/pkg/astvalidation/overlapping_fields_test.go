@@ -39,8 +39,9 @@ func TestOverlappingFieldsCanBeMerged(t *testing.T) {
 				assert.Equal(t, tc.wantState, state, report.Error())
 
 				report.Reset()
-				astnormalization.NewWithOpts().NormalizeOperation(&operation, &definition, &report)
+				astnormalization.NewWithOpts(astnormalization.WithExtractVariables()).NormalizeOperation(&operation, &definition, &report)
 				require.False(t, report.HasErrors(), report.Error())
+				assert.Len(t, operation.VariableDefinitions, tc.wantFields)
 				root := operation.OperationDefinitions[0].SelectionSet
 				assert.Len(t, operation.SelectionSets[root].SelectionRefs, tc.wantFields)
 			})
