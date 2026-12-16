@@ -191,6 +191,18 @@ func TestResponseCacheGRPCVaryMetadata(t *testing.T) {
 		require.JSONEq(t, fr, joined.lookup(t, store))
 	})
 
+	t.Run("absent metadata is not an empty value", func(t *testing.T) {
+		store := newTestCache()
+		absent := grpcVaryRequest{}
+		empty := grpcVaryRequest{md: []string{"x-mode", ""}}
+
+		require.Equal(t, caching.StoreDecisionStored, absent.store(t, store, "X-Mode", en))
+		require.Empty(t, empty.lookup(t, store), "x-mode: \"\" is not absent")
+		require.Equal(t, caching.StoreDecisionStored, empty.store(t, store, "X-Mode", fr))
+		require.JSONEq(t, en, absent.lookup(t, store))
+		require.JSONEq(t, fr, empty.lookup(t, store))
+	})
+
 	t.Run("Accept in context metadata is varied on, not exempt", func(t *testing.T) {
 		store := newTestCache()
 		a := grpcVaryRequest{md: []string{"accept", "a"}}

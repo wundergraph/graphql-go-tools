@@ -71,8 +71,9 @@ func TestVaryDigestValues(t *testing.T) {
 	assert.NotEqual(t, VaryDigestValues(names, split), VaryDigestValues(names, joined), "values keep their boundaries")
 	assert.Equal(t, VaryDigestValues(names, split), VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{"a", "b"}}))
 	assert.NotEqual(t, VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{"ab"}}), VaryDigestValues(names, split))
-	assert.Equal(t, VaryDigestValues(names, nil), VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{""}}), "an absent header digests as empty")
-	assert.NotEqual(t, VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{"", ""}}), VaryDigestValues(names, nil))
+	assert.NotEqual(t, VaryDigestValues(names, nil), VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{""}}), "absent is not an empty value")
+	assert.Equal(t, VaryDigestValues(names, nil), VaryDigestValues(names, http.Header{}))
+	assert.NotEqual(t, VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{"", ""}}), VaryDigestValues(names, http.Header{"X-Variant-Bin": []string{""}}))
 }
 
 func TestVariantKey(t *testing.T) {

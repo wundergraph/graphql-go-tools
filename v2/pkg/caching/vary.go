@@ -40,14 +40,11 @@ func VaryDigest(names []string, sent http.Header) Digest {
 }
 
 // VaryDigestValues is VaryDigest keeping each value apart, as gRPC metadata
-// does: ["a","b"] and ["a,b"] differ. Absent still counts as one empty value.
+// does: ["a","b"] and ["a,b"] differ, and absent (no values) is not [""].
 func VaryDigestValues(names []string, sent http.Header) Digest {
 	parts := make([][]byte, 0, 4*len(names))
 	for _, name := range names {
 		values := sent.Values(name)
-		if len(values) == 0 {
-			values = []string{""}
-		}
 		var n [8]byte
 		binary.BigEndian.PutUint64(n[:], uint64(len(values)))
 		parts = append(parts, []byte(name), n[:])
