@@ -83,6 +83,9 @@ func TestGRPCSingleFlightFollower(t *testing.T) {
 
 	leaderRes, followerRes := <-leaderDone, <-followerDone
 	leader, follower := leaderRes.httpResponseContext, followerRes.httpResponseContext
+	require.Equal(t, "Bearer ctx", responseCachePolicySent(leaderRes).Get("Authorization"))
+	require.Equal(t, "Bearer ctx", responseCachePolicySent(followerRes).Get("Authorization"),
+		"a follower judges privacy by the leader's request, as the leader does")
 	require.Equal(t, leader.GRPC, follower.GRPC)
 	follower.GRPC.Calls[0].Set("Cache-Control", "no-store")
 	require.Equal(t, "max-age=60", leader.GRPC.Calls[0].Get("Cache-Control"), "a follower gets its own copy")

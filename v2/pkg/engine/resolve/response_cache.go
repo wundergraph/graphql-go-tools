@@ -114,7 +114,7 @@ func (i *ResponseCacheInfo) countKeys(found map[string]caching.Item, keys, priva
 }
 
 // rootFetchCacheable reports whether this fetch is the one shape the cache can
-// key: a root query fetch answered by a GraphQL subgraph.
+// key: a root query fetch answered by a GraphQL or gRPC subgraph.
 func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 	// Root position only: a nested fetch's request was rendered from data an
 	// earlier fetch returned.
@@ -133,8 +133,9 @@ func rootFetchCacheable(fetchItem *FetchItem, fetch *SingleFetch) bool {
 		return false
 	}
 
-	// The identifier of the graphql datasource
-	return bytes.Equal(fetch.DataSourceIdentifier, graphqlDataSourceIdentifier)
+	// GraphQL and gRPC subgraphs report cache headers.
+	return bytes.Equal(fetch.DataSourceIdentifier, graphqlDataSourceIdentifier) ||
+		bytes.Equal(fetch.DataSourceIdentifier, grpcDataSourceIdentifier)
 }
 
 // responseCacheSetKeys builds the keys of a fetch, one per entity, and
@@ -331,6 +332,7 @@ func (l *Loader) responseCacheLookup(prepared *preparedFetch) bool {
 // candidate for one GetMany. Records stay in place for responseCacheFillVariants.
 func (l *Loader) responseCacheVariantKeys(prepared *preparedFetch, items []caching.Item) (candidates [][]string, flat []string) {
 	var sent http.Header
+	grpc := fetchIsGRPC(prepared.item)
 	for i, item := range items {
 		if len(item.Vary) == 0 {
 			continue
@@ -338,10 +340,11 @@ func (l *Loader) responseCacheVariantKeys(prepared *preparedFetch, items []cachi
 		if candidates == nil {
 			candidates = make([][]string, len(items))
 			// Once: the headers builder is not free. Collect digests what was sent.
-			sent, _ = l.ctx.HeadersForSubgraphRequest(prepared.res.ds.Name)
+			built, _ := l.ctx.HeadersForSubgraphRequest(prepared.res.ds.Name)
+			sent = l.responseCacheLookupHeaders(grpc, built)
 		}
 		for _, set := range item.Vary {
-			key := caching.VariantKey(item.Key, caching.VaryDigest(set, sent))
+			key := caching.VariantKey(item.Key, responseCacheVaryDigest(grpc, set, sent))
 			candidates[i] = append(candidates[i], key)
 			flat = append(flat, key)
 		}
@@ -390,18 +393,67 @@ type responseVary struct {
 // names than a record keeps.
 // It is not ok either when the request that went out differs, on a header
 // varied on, from the headers a lookup sees: a transport hook set it.
-func responseCacheVary(headers, sent, wire http.Header) (responseVary, bool) {
+// HTTP skips responseCacheClientHeaders in that check; gRPC checks every name.
+func responseCacheVary(headers, sent, wire http.Header, grpc bool) (responseVary, bool) {
 	names, star := caching.Vary(headers)
 	if star || len(names) > caching.MaxVaryHeaders {
 		return responseVary{}, false
 	}
-	digest := caching.VaryDigest(names, sent)
+	digest := responseCacheVaryDigest(grpc, names, sent)
 	if wire != nil {
-		if hooked := responseCacheHookableNames(names); len(hooked) > 0 && caching.VaryDigest(hooked, wire) != caching.VaryDigest(hooked, sent) {
+		checked := names
+		if !grpc {
+			checked = responseCacheHookableNames(names)
+		}
+		if len(checked) > 0 && responseCacheVaryDigest(grpc, checked, wire) != responseCacheVaryDigest(grpc, checked, sent) {
 			return responseVary{}, false
 		}
 	}
 	return responseVary{names: names, digest: digest}, true
+}
+
+// responseCacheResultVary is responseCacheVary for res, against what a lookup
+// digests. For gRPC every name is checked: context metadata can set any.
+func (l *Loader) responseCacheResultVary(headers http.Header, res *result) (responseVary, bool) {
+	if g := res.grpcResponse(); g != nil {
+		return responseCacheVary(headers, l.responseCacheLookupHeaders(true, res.sentHeaders), g.Sent, true)
+	}
+	return responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res), false)
+}
+
+// responseCacheVaryDigest digests sent for names: gRPC metadata values kept
+// apart, HTTP values comma-joined as fields combine.
+func responseCacheVaryDigest(grpc bool, names []string, sent http.Header) caching.Digest {
+	if grpc {
+		return caching.VaryDigestValues(names, sent)
+	}
+	return caching.VaryDigest(names, sent)
+}
+
+// responseCacheLookupHeaders is what Vary is digested on: the built headers,
+// or for gRPC those merged into the context's metadata, as the call sends them.
+func (l *Loader) responseCacheLookupHeaders(grpc bool, built http.Header) http.Header {
+	if !grpc {
+		return built
+	}
+	return httpclient.GRPCSentHeaders(l.ctx.ctx, built)
+}
+
+// fetchIsGRPC is whether item's fetch goes to a gRPC subgraph or plugin.
+func fetchIsGRPC(item *FetchItem) bool {
+	if item == nil {
+		return false
+	}
+	var id []byte
+	switch f := item.Fetch.(type) {
+	case *SingleFetch:
+		id = f.DataSourceIdentifier
+	case *EntityFetch:
+		id = f.DataSourceIdentifier
+	case *BatchEntityFetch:
+		id = f.DataSourceIdentifier
+	}
+	return bytes.Equal(id, grpcDataSourceIdentifier)
 }
 
 // responseCacheClientHeaders are set by the HTTP client on every request,
@@ -509,13 +561,13 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 	}
 
 	res := prepared.res
-	if res.err != nil || len(res.out) == 0 || res.statusCode >= 400 {
+	if res.err != nil || len(res.out) == 0 || res.decisionStatusCode() >= 400 {
 		// A failed fetch is not cacheable, which is not a collection failure and is
 		// handled at other locations.
 		res.responseCache.StoreDecision = caching.StoreDecisionFetchFailed
 		return nil //nolint:nilerr
 	}
-	if !caching.CacheableStatus(res.statusCode) {
+	if !caching.CacheableStatus(res.decisionStatusCode()) {
 		res.responseCache.StoreDecision = caching.StoreDecisionUncacheableStatus
 		return nil
 	}
@@ -543,13 +595,13 @@ func (l *Loader) responseCacheCollect(prepared *preparedFetch) error {
 
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	policy := responseCachePolicy(res, sub.ttl)
 	if policy.Decision != caching.StoreDecisionStored {
 		res.responseCache.StoreDecision = policy.Decision
 		return nil
 	}
 
-	vary, ok := responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res))
+	vary, ok := l.responseCacheResultVary(headers, res)
 	if !ok {
 		res.responseCache.StoreDecision = caching.StoreDecisionUnusableVary
 		return nil
@@ -811,11 +863,11 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	}
 
 	res := prepared.res
-	if res.err != nil || len(res.out) == 0 || res.statusCode >= 400 {
+	if res.err != nil || len(res.out) == 0 || res.decisionStatusCode() >= 400 {
 		res.responseCache.StoreDecision = caching.StoreDecisionFetchFailed
 		return
 	}
-	if !caching.CacheableStatus(res.statusCode) {
+	if !caching.CacheableStatus(res.decisionStatusCode()) {
 		res.responseCache.StoreDecision = caching.StoreDecisionUncacheableStatus
 		return
 	}
@@ -839,14 +891,14 @@ func (l *Loader) responseCacheCollectMultiEntity(prepared *preparedFetch, respon
 	// single-fetch path does.
 	headers := responseCacheHeaders(res)
 	collectedAt := time.Now()
-	policy := caching.CachePolicyOf(headers, res.sentHeaders, sub.ttl)
+	policy := responseCachePolicy(res, sub.ttl)
 	headerDecision := policy.Decision
 
 	// One Vary as well: what the merged answer varied on covers every entry in
 	// it, even one that alone would have varied on less.
 	var vary responseVary
 	if headerDecision == caching.StoreDecisionStored {
-		if vary, ok = responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res)); !ok {
+		if vary, ok = l.responseCacheResultVary(headers, res); !ok {
 			headerDecision = caching.StoreDecisionUnusableVary
 		}
 	}
@@ -1115,10 +1167,38 @@ func remainingLifetimes(items []caching.Item, elapsed time.Duration) []caching.I
 }
 
 func responseCacheHeaders(res *result) http.Header {
-	if res.httpResponseContext == nil || res.httpResponseContext.Response == nil {
+	if res.httpResponseContext == nil {
+		return nil
+	}
+	if g := res.httpResponseContext.GRPC; g != nil {
+		if len(g.Calls) == 1 {
+			return g.Calls[0]
+		}
+		return nil
+	}
+	if res.httpResponseContext.Response == nil {
 		return nil
 	}
 	return res.httpResponseContext.Response.Header
+}
+
+// responseCachePolicy is what the response allows. A gRPC fetch of several
+// calls is not stored: its calls are not merged into one entry.
+func responseCachePolicy(res *result, defaultTTL time.Duration) caching.CachePolicy {
+	if g := res.grpcResponse(); g != nil && len(g.Calls) > 1 {
+		return caching.CachePolicy{Decision: caching.StoreDecisionUnmergedParts}
+	}
+	return caching.CachePolicyOf(responseCacheHeaders(res), responseCachePolicySent(res), defaultTTL)
+}
+
+// responseCachePolicySent is the request a response answered, for its privacy:
+// what the loader sent, or for gRPC the metadata sent, context metadata
+// included (a single flight follower's is the leader's).
+func responseCachePolicySent(res *result) http.Header {
+	if g := res.grpcResponse(); g != nil {
+		return g.Sent
+	}
+	return res.sentHeaders
 }
 
 // grpcResponse is the fetch's gRPC response; nil for any other source.
@@ -1127,6 +1207,15 @@ func (r *result) grpcResponse() *httpclient.GRPCResponse {
 		return nil
 	}
 	return r.httpResponseContext.GRPC
+}
+
+// decisionStatusCode is the status cache decisions use: the real one, or a
+// gRPC fetch's 200/500 stand-in.
+func (r *result) decisionStatusCode() int {
+	if g := r.grpcResponse(); r.statusCode == 0 && g != nil {
+		return g.DecisionStatus()
+	}
+	return r.statusCode
 }
 
 const (
@@ -1156,4 +1245,6 @@ var (
 	// What the planner records for an HTTP GraphQL subgraph: reflect.TypeOf of
 	// the datasource, see plan.Visitor.configureFetch.
 	graphqlDataSourceIdentifier = []byte("graphql_datasource.Source")
+	// Same for a gRPC subgraph or plugin.
+	grpcDataSourceIdentifier = []byte("grpcdatasource.DataSource")
 )

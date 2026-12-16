@@ -476,20 +476,6 @@ func TestLoadDeclaresCacheTags(t *testing.T) {
 	})
 }
 
-func TestSentRequestHeaders(t *testing.T) {
-	t.Run("the outgoing metadata, context metadata included, is what was sent", func(t *testing.T) {
-		ctx := metadata.AppendToOutgoingContext(t.Context(), "x-tenant", "a", "authorization", "Bearer x")
-		got := sentRequestHeaders(ctx, http.Header{"X-Tenant": {"a"}})
-		require.Equal(t, http.Header{"X-Tenant": {"a"}, "Authorization": {"Bearer x"}}, got)
-	})
-
-	t.Run("without outgoing metadata, the headers given are what was sent", func(t *testing.T) {
-		got := sentRequestHeaders(t.Context(), http.Header{"X-Tenant": {"a"}})
-		require.Equal(t, http.Header{"X-Tenant": {"a"}}, got)
-		require.NotNil(t, sentRequestHeaders(t.Context(), nil))
-	})
-}
-
 func TestCacheTags(t *testing.T) {
 	t.Run("a call's cache-tag lands once on each entity its items belong to", func(t *testing.T) {
 		m := &callMetadata{tags: []string{"a"}, entityTags: [][]string{{"x"}, {"y"}, {"z"}}, entityTagsSet: true}

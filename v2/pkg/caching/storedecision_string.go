@@ -22,11 +22,12 @@ func _() {
 	_ = x[StoreDecisionUnusableVary-11]
 	_ = x[StoreDecisionPrivateWithoutID-12]
 	_ = x[StoreDecisionNoEntity-13]
+	_ = x[StoreDecisionUnmergedParts-14]
 }
 
-const _StoreDecision_name = "nonestoredfetch_faileduncacheable_statusresponse_errorsinvalid_responseinvalid_cache_controlno_storeno_cacheno_directiveno_lifetimeunusable_varyprivate_without_idno_entity"
+const _StoreDecision_name = "nonestoredfetch_faileduncacheable_statusresponse_errorsinvalid_responseinvalid_cache_controlno_storeno_cacheno_directiveno_lifetimeunusable_varyprivate_without_idno_entityunmerged_parts"
 
-var _StoreDecision_index = [...]uint8{0, 4, 10, 22, 40, 55, 71, 92, 100, 108, 120, 131, 144, 162, 171}
+var _StoreDecision_index = [...]uint8{0, 4, 10, 22, 40, 55, 71, 92, 100, 108, 120, 131, 144, 162, 171, 185}
 
 func (i StoreDecision) String() string {
 	idx := int(i) - 0

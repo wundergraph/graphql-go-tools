@@ -12,11 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/cespare/xxhash/v2"
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/grpc/metadata"
 	protoref "google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 
@@ -125,28 +123,19 @@ func NewDataSource(transport RPCTransport, config DataSourceConfig) (*DataSource
 // The input is expected to contain the necessary information to make
 // a gRPC call, including service name, method name, and request data.
 func (d *DataSource) Load(ctx context.Context, headers http.Header, input []byte) (data []byte, err error) {
-	// convert headers to grpc metadata and attach to ctx
-	if len(headers) > 0 {
-		// assume that each header has exactly one value for default pairs size
-		pairs := make([]string, 0, len(headers)*2)
-		for headerName, headerValues := range headers {
-			headerName = strings.ToLower(headerName)
-			for _, v := range headerValues {
-				pairs = append(pairs, headerName, v)
-			}
-		}
-		ctx = metadata.AppendToOutgoingContext(ctx, pairs...)
-	}
+	// convert headers to grpc metadata and attach to ctx; the response cache
+	// keys Vary on the same merge
+	ctx = httpclient.WithGRPCHeaders(ctx, headers)
 
 	// If the datasource is disabled we will return an error message instead of executing the query.
 	if d.disabled {
-		reportResponse(ctx, headers, nil, false)
+		reportResponse(ctx, nil, false)
 		return newJSONBuilder(nil, d.mapping).writeErrorBytes(fmt.Errorf("gRPC / connect datasource needs to be enabled to be used")), nil
 	}
 
 	// If the transport is nil we will return the following error message instead
 	if d.transport == nil {
-		reportResponse(ctx, headers, nil, false)
+		reportResponse(ctx, nil, false)
 		return nil, fmt.Errorf("gRPC / connect configuration requires an rpc transport")
 	}
 
@@ -158,18 +147,18 @@ func (d *DataSource) Load(ctx context.Context, headers http.Header, input []byte
 	default:
 		data, called, ok, err = d.loadWithConnect(ctx, input)
 	}
-	reportResponse(ctx, headers, called, ok && err == nil)
+	reportResponse(ctx, called, ok && err == nil)
 	return data, err
 }
 
 // reportResponse gives the loader each call's headers, the metadata sent, and
 // whether every call succeeded.
-func reportResponse(ctx context.Context, sent http.Header, called []*callMetadata, ok bool) {
+func reportResponse(ctx context.Context, called []*callMetadata, ok bool) {
 	rc := httpclient.GetResponseContext(ctx)
 	if rc == nil {
 		return
 	}
-	g := &httpclient.GRPCResponse{OK: ok, Sent: sentRequestHeaders(ctx, sent)}
+	g := &httpclient.GRPCResponse{OK: ok, Sent: httpclient.GRPCOutgoingHeaders(ctx)}
 	if ok {
 		g.Calls = make([]http.Header, 0, len(called))
 		for _, m := range called {
@@ -177,24 +166,6 @@ func reportResponse(ctx context.Context, sent http.Header, called []*callMetadat
 		}
 	}
 	rc.GRPC = g
-}
-
-// sentRequestHeaders is what every call went out with: the outgoing metadata,
-// context metadata included. Transport interceptors' changes are not seen.
-func sentRequestHeaders(ctx context.Context, sent http.Header) http.Header {
-	// FromOutgoingContext returns a copy: its values are ours to keep.
-	md, ok := metadata.FromOutgoingContext(ctx)
-	if !ok {
-		if out := sent.Clone(); out != nil {
-			return out
-		}
-		return make(http.Header)
-	}
-	out := make(http.Header, len(md))
-	for name, values := range md {
-		out[http.CanonicalHeaderKey(name)] = values
-	}
-	return out
 }
 
 func (d *DataSource) loadWithGRPC(ctx context.Context, input []byte) ([]byte, []*callMetadata, bool, error) {

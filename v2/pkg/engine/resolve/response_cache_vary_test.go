@@ -483,7 +483,7 @@ func TestResponseCacheVaryClientHeaders(t *testing.T) {
 		{vary: "X-Tenant", ok: false},
 	} {
 		for _, sent := range []http.Header{nil, {}} {
-			vary, ok := responseCacheVary(http.Header{"Vary": {tc.vary}}, sent, wire)
+			vary, ok := responseCacheVary(http.Header{"Vary": {tc.vary}}, sent, wire, false)
 			require.Equal(t, tc.ok, ok, "%s, sent=%v", tc.vary, sent)
 			if ok {
 				names, _ := caching.Vary(http.Header{"Vary": {tc.vary}})
@@ -541,7 +541,7 @@ func TestResponseCacheVarySingleFlightFollower(t *testing.T) {
 	require.Nil(t, follower.rc.Response.Request, "no synthetic request reaches ResponseInfo")
 	for _, l := range []loaded{leader, follower} {
 		require.Equal(t, hooked, responseCacheWireHeaders(l.res))
-		_, ok := responseCacheVary(responseCacheHeaders(l.res), l.res.sentHeaders, responseCacheWireHeaders(l.res))
+		_, ok := responseCacheVary(responseCacheHeaders(l.res), l.res.sentHeaders, responseCacheWireHeaders(l.res), false)
 		require.False(t, ok, "a hook set a varied-on header")
 	}
 }
