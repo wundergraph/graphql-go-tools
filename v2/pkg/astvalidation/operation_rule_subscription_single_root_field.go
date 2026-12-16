@@ -15,7 +15,7 @@ func SubscriptionSingleRootField() Rule {
 }
 
 type subscriptionSingleRootFieldVisitor struct {
-	*astvisitor.Walker
+	Walker *astvisitor.Walker
 }
 
 func (s *subscriptionSingleRootFieldVisitor) EnterDocument(operation, definition *ast.Document) {
@@ -24,7 +24,7 @@ func (s *subscriptionSingleRootFieldVisitor) EnterDocument(operation, definition
 			selections := len(operation.SelectionSets[operation.OperationDefinitions[i].SelectionSet].SelectionRefs)
 			if selections > 1 {
 				subscriptionName := operation.Input.ByteSlice(operation.OperationDefinitions[i].Name)
-				s.StopWithExternalErr(operationreport.ErrSubscriptionMustOnlyHaveOneRootSelection(subscriptionName))
+				s.Walker.StopWithExternalErr(operationreport.ErrSubscriptionMustOnlyHaveOneRootSelection(subscriptionName))
 				return
 			} else if selections == 1 {
 				ref := operation.SelectionSets[operation.OperationDefinitions[i].SelectionSet].SelectionRefs[0]
