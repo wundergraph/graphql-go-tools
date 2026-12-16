@@ -1318,6 +1318,41 @@ func TestLegacyDefer_FailedFetch(t *testing.T) {
 		)
 		assert.Equal(t, int32(1), auth.calls.Load(), "authorizer calls")
 	})
+
+	// code has a value, so the authorizer runs on item 0 and returns an error.
+	// Item 1 is not walked, and it still gets its copy of the hard error.
+	t.Run("after a hard error and an authorizer error, every item keeps the hard error", func(t *testing.T) {
+		t.Parallel()
+		ctx := newLegacyDeferContext()
+		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
+		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
+		ctx.SetAuthorizer(&deferTestAuthorizer{errOnField: "code"})
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), ctx, authFieldsResponse(), w)
+		legacyAssertFrames(t, w,
+			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": null,
+						"path": ["items", 0],
+						"label": "outer",
+						"errors": [
+							{"message": "rate limiter hard error on ds", "path": ["items", 0]},
+							{"message": "authorizer hard error on code"}
+						]
+					},
+					{
+						"data": null,
+						"path": ["items", 1],
+						"label": "outer",
+						"errors": [{"message": "rate limiter hard error on ds", "path": ["items", 1]}]
+					}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
 }
 
 // The authorizer denies a field or returns an error.

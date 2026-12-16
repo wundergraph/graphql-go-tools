@@ -118,12 +118,12 @@ func (r *Resolvable) walkLegacyItem(obj *Object, value *astjson.Value, fields ma
 		it.data = r.walkLegacyItemFields(obj, value, fields)
 		r.enableDeferRender = false
 		it.errs, r.errors = r.errors, nil
-		if f.hardErr != nil {
-			// After a failed fetch, the hard error at the item path replaces the errors of the walk.
-			// The walk is still needed: it gives the data of the item.
-			it.errs = nil
-			r.appendLegacyError(&it, fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.hardErr.Error(), r.path))
-		}
+	}
+	if f.hardErr != nil {
+		// After a failed fetch, the hard error at the item path replaces the errors of the walk.
+		// The walk is still needed: it gives the data of the item.
+		it.errs = nil
+		r.appendLegacyError(&it, fastjsonext.CreateErrorObjectWithPath(r.astjsonArena, f.hardErr.Error(), r.path))
 	}
 	f.items = append(f.items, it)
 	return it.data != nil
