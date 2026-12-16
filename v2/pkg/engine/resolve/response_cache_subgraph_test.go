@@ -217,13 +217,13 @@ func TestResponseCacheSubgraphSingleFlightID(t *testing.T) {
 			ctx.Request.ID = 1
 			return ctx
 		}
-		leader, err := sf.GetOrCreate(as("a"), response)
+		leader, _, err := sf.join(as("a"), response)
 		require.NoError(t, err)
-		other, err := sf.GetOrCreate(as("b"), response)
+		other, _, err := sf.join(as("b"), response)
 		require.NoError(t, err)
-		require.NotEqual(t, leader.ID, other.ID)
-		sf.FinishOk(leader, nil)
-		sf.FinishOk(other, nil)
+		require.NotEqual(t, leader.key, other.key)
+		leader.publish(inboundResult{})
+		other.publish(inboundResult{})
 	})
 }
 
