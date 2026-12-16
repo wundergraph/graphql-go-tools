@@ -78,6 +78,7 @@ func (l *Loader) canOverlap() bool {
 type mergeBarrier struct {
 	ready sync.WaitGroup
 	allow bool
+	join  parallelJoin
 }
 
 func (b *mergeBarrier) canMerge() bool {
@@ -85,18 +86,23 @@ func (b *mergeBarrier) canMerge() bool {
 	return b.allow
 }
 
-func (l *Loader) startEarly(branch *FetchTreeNode, scope *parallelScope, done chan *parallelTask, barrier *mergeBarrier) {
+func (l *Loader) startEarly(branch *FetchTreeNode, scope *parallelScope, barrier *mergeBarrier) {
 	head := branch
 	if branch.Kind == FetchTreeNodeKindSequence {
 		head = branch.ChildNodes[0]
 	}
 	task := acquireParallelTask()
-	task.loader, task.node, task.scope, task.done = l, branch, scope, done
+	task.loader, task.node, task.scope = l, branch, scope
 	task.prepared.barrier = barrier
+	task.join = &barrier.join
 
 	l.dataBuffer.Lock()
 	defer l.dataBuffer.Unlock()
-	if _, err := l.preparePhaseLocked(head.Item, &task.prepared); err != nil {
+	_, err := l.preparePhaseLocked(head.Item, &task.prepared)
+	// Count the task before completion or launch. A skipped fetch or a source
+	// that calls runtime.Goexit can reach Done without waiting for the merge.
+	barrier.join.pending.Add(1)
+	if err != nil {
 		task.err = err
 		task.complete()
 		return
@@ -123,10 +129,9 @@ func (l *Loader) resolveOverlapping(first *FetchTreeNode) (err error) {
 	scope := &parallelScope{ctx: ctx, cancel: cancel}
 	// If the groups run back to back, reuse the drained completion channel.
 	parents := make(chan *parallelTask, max(len(first.ChildNodes), len(plan.next.ChildNodes)))
-	children := parents
 	var barrier *mergeBarrier
-	l.startParallel(first.ChildNodes, scope, parents)
-	pending, started := len(first.ChildNodes), 0
+	l.startParallel(first.ChildNodes, scope, parents, nil)
+	pending := len(first.ChildNodes)
 	defer func() {
 		// Preparation may unwind before all parents are drained.
 		if barrier != nil && !barrier.allow {
@@ -137,9 +142,7 @@ func (l *Loader) resolveOverlapping(first *FetchTreeNode) (err error) {
 		}
 		if barrier != nil {
 			barrier.ready.Done()
-		}
-		for range started {
-			if childErr := (<-children).release(); err == nil {
+			if childErr := barrier.join.wait(); err == nil {
 				err = childErr
 			}
 		}
@@ -160,19 +163,20 @@ func (l *Loader) resolveOverlapping(first *FetchTreeNode) (err error) {
 			if barrier == nil {
 				barrier = new(mergeBarrier)
 				barrier.ready.Add(1)
-				children = make(chan *parallelTask, len(plan.next.ChildNodes))
 			}
-			l.startEarly(branch, scope, children, barrier)
-			started++
+			l.startEarly(branch, scope, barrier)
 		}
 	}
 	if barrier == nil {
-		l.startParallel(plan.next.ChildNodes, scope, children)
-		started = len(plan.next.ChildNodes)
+		l.startParallel(plan.next.ChildNodes, scope, parents, nil)
+		for range plan.next.ChildNodes {
+			if childErr := (<-parents).release(); err == nil {
+				err = childErr
+			}
+		}
 	} else {
-		l.startParallel(plan.rest, scope, children)
-		started += len(plan.rest)
+		l.startParallel(plan.rest, scope, nil, &barrier.join)
 		barrier.allow = true
 	}
-	return nil
+	return err
 }
