@@ -179,6 +179,18 @@ func TestResponseCacheGRPCVaryMetadata(t *testing.T) {
 		require.JSONEq(t, fr, both.lookup(t, store))
 	})
 
+	t.Run("repeated metadata values are not one comma-joined value", func(t *testing.T) {
+		store := newTestCache()
+		split := grpcVaryRequest{md: []string{"x-variant-bin", "a", "x-variant-bin", "b"}}
+		joined := grpcVaryRequest{md: []string{"x-variant-bin", "a,b"}}
+
+		require.Equal(t, caching.StoreDecisionStored, split.store(t, store, "X-Variant-Bin", en))
+		require.Empty(t, joined.lookup(t, store), "[a,b] is not [a b]")
+		require.Equal(t, caching.StoreDecisionStored, joined.store(t, store, "X-Variant-Bin", fr))
+		require.JSONEq(t, en, split.lookup(t, store))
+		require.JSONEq(t, fr, joined.lookup(t, store))
+	})
+
 	t.Run("Accept in context metadata is varied on, not exempt", func(t *testing.T) {
 		store := newTestCache()
 		a := grpcVaryRequest{md: []string{"accept", "a"}}

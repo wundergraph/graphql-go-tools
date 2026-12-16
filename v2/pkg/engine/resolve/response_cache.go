@@ -332,6 +332,7 @@ func (l *Loader) responseCacheLookup(prepared *preparedFetch) bool {
 // candidate for one GetMany. Records stay in place for responseCacheFillVariants.
 func (l *Loader) responseCacheVariantKeys(prepared *preparedFetch, items []caching.Item) (candidates [][]string, flat []string) {
 	var sent http.Header
+	grpc := fetchIsGRPC(prepared.item)
 	for i, item := range items {
 		if len(item.Vary) == 0 {
 			continue
@@ -340,10 +341,10 @@ func (l *Loader) responseCacheVariantKeys(prepared *preparedFetch, items []cachi
 			candidates = make([][]string, len(items))
 			// Once: the headers builder is not free. Collect digests what was sent.
 			built, _ := l.ctx.HeadersForSubgraphRequest(prepared.res.ds.Name)
-			sent = l.responseCacheLookupHeaders(fetchIsGRPC(prepared.item), built)
+			sent = l.responseCacheLookupHeaders(grpc, built)
 		}
 		for _, set := range item.Vary {
-			key := caching.VariantKey(item.Key, caching.VaryDigest(set, sent))
+			key := caching.VariantKey(item.Key, responseCacheVaryDigest(grpc, set, sent))
 			candidates[i] = append(candidates[i], key)
 			flat = append(flat, key)
 		}
@@ -392,19 +393,19 @@ type responseVary struct {
 // names than a record keeps.
 // It is not ok either when the request that went out differs, on a header
 // varied on, from the headers a lookup sees: a transport hook set it.
-// clientSet skips responseCacheClientHeaders in that check: HTTP only.
-func responseCacheVary(headers, sent, wire http.Header, clientSet bool) (responseVary, bool) {
+// HTTP skips responseCacheClientHeaders in that check; gRPC checks every name.
+func responseCacheVary(headers, sent, wire http.Header, grpc bool) (responseVary, bool) {
 	names, star := caching.Vary(headers)
 	if star || len(names) > caching.MaxVaryHeaders {
 		return responseVary{}, false
 	}
-	digest := caching.VaryDigest(names, sent)
+	digest := responseCacheVaryDigest(grpc, names, sent)
 	if wire != nil {
 		checked := names
-		if clientSet {
+		if !grpc {
 			checked = responseCacheHookableNames(names)
 		}
-		if len(checked) > 0 && caching.VaryDigest(checked, wire) != caching.VaryDigest(checked, sent) {
+		if len(checked) > 0 && responseCacheVaryDigest(grpc, checked, wire) != responseCacheVaryDigest(grpc, checked, sent) {
 			return responseVary{}, false
 		}
 	}
@@ -415,9 +416,18 @@ func responseCacheVary(headers, sent, wire http.Header, clientSet bool) (respons
 // digests. For gRPC every name is checked: context metadata can set any.
 func (l *Loader) responseCacheResultVary(headers http.Header, res *result) (responseVary, bool) {
 	if g := res.grpcResponse(); g != nil {
-		return responseCacheVary(headers, l.responseCacheLookupHeaders(true, res.sentHeaders), g.Sent, false)
+		return responseCacheVary(headers, l.responseCacheLookupHeaders(true, res.sentHeaders), g.Sent, true)
 	}
-	return responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res), true)
+	return responseCacheVary(headers, res.sentHeaders, responseCacheWireHeaders(res), false)
+}
+
+// responseCacheVaryDigest digests sent for names: gRPC metadata values kept
+// apart, HTTP values comma-joined as fields combine.
+func responseCacheVaryDigest(grpc bool, names []string, sent http.Header) caching.Digest {
+	if grpc {
+		return caching.VaryDigestValues(names, sent)
+	}
+	return caching.VaryDigest(names, sent)
 }
 
 // responseCacheLookupHeaders is what Vary is digested on: the built headers,
