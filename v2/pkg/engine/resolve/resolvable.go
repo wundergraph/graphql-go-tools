@@ -534,7 +534,8 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 	// Direct children whose anchor survived the render are announced now (lazily)
 	// and scheduled by the caller; the rest are cancelled.
 	// In the legacy format, a failed fetch or an authorizer error cancels all of them.
-	if !legacyDefer || r.legacyFrame.hardErr == nil && r.legacyFrame.authErr == nil {
+	legacyFrameFailed := legacyDefer && (r.legacyFrame.hardErr != nil || r.legacyFrame.authErr != nil)
+	if !legacyFrameFailed {
 		liveChildren = r.liveChildDescriptors(r.currentDefer.ID)
 	}
 
@@ -1479,12 +1480,16 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 
 	renderFields, passThroughFields := r.collectDeferFields(obj)
 
-	if len(renderFields) > 0 && r.legacyLookingForAnchors() {
+	switch {
+	case len(renderFields) == 0:
+		// obj has no fields to render.
+	case r.legacyLookingForAnchors():
+		// obj is an anchor.
 		if !r.walkLegacyItem(obj, value, renderFields) {
 			// A failed item sends no items of the same defer from deeper in its data.
 			return false
 		}
-	} else if len(renderFields) > 0 {
+	default:
 		startedRender := false
 
 		if !r.enableDeferRender {

@@ -231,12 +231,13 @@ func (r *Resolvable) appendLegacyError(it *legacyDeferItem, e *astjson.Value) {
 // An error without a path, or under no item, goes to the first item.
 func (r *Resolvable) placeLegacyFetchErrors() {
 	f := &r.legacyFrame
-	clear(f.itemByPath)
+	indexed := false
 	for _, e := range f.fetchErrs {
 		k := 0
 		if path := e.GetArray("path"); len(path) > 0 {
-			if len(f.itemByPath) == 0 {
+			if !indexed {
 				f.indexItemPaths()
+				indexed = true
 			}
 			k = f.deepestItem(path)
 		}
@@ -265,10 +266,12 @@ func (f *legacyDeferFrame) deepestItem(path []*astjson.Value) int {
 	return k
 }
 
+// indexItemPaths fills itemByPath from items.
 func (f *legacyDeferFrame) indexItemPaths() {
 	if f.itemByPath == nil {
 		f.itemByPath = make(map[string]int, len(f.items))
 	}
+	clear(f.itemByPath)
 	for k := range f.items {
 		f.keyBuf = f.keyBuf[:0]
 		for _, el := range f.items[k].path {

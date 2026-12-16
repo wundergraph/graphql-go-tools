@@ -1282,7 +1282,8 @@ func TestLegacyDefer_FailedFetch(t *testing.T) {
 
 	// After a failed fetch, a field without a value is not authorized:
 	// name has no value, so its authorizer error never happens.
-	// A field with a value is still authorized: code is denied once and is sent as null.
+	// A field with a value is still authorized: code is denied and is sent as null.
+	// The decision is cached by field coordinate, so the authorizer runs once for both items.
 	// The item carries only the hard error, not the error of the denial.
 	t.Run("after a hard error, the fields the fetch did not load are not authorized", func(t *testing.T) {
 		t.Parallel()
