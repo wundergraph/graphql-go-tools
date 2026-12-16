@@ -55,8 +55,6 @@ type DataSource struct {
 
 	pool    *arena.Pool
 	program *program
-	// answersEntities is whether the program answers _entities.
-	answersEntities bool
 }
 
 type DataSourceConfig struct {
@@ -113,7 +111,6 @@ func NewDataSource(transport RPCTransport, config DataSourceConfig) (*DataSource
 		useProtoReflect:   config.UseProtoReflect,
 		pool:              arena.NewArenaPool(),
 		program:           program,
-		answersEntities:   program.answersEntities(),
 	}, nil
 }
 
@@ -261,8 +258,10 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 			}
 
 			var positions []int
+			items := 0
 			switch result.kind {
 			case CallKindResolve, CallKindRequired:
+				items = len(result.response.GetArray(resolveResponsePath))
 				positions, err = builder.mergeWithPath(root, result.response, result.responsePath, result.entityIndexMap, result.metadata.declaresTags())
 			default:
 				root, err = builder.mergeValues(root, result)
@@ -270,7 +269,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 					positions = result.entityIndexMap
 				}
 			}
-			tagged = append(tagged, callTags{metadata: result.metadata, positions: positions})
+			tagged = append(tagged, callTags{metadata: result.metadata, positions: positions, items: items})
 			if err != nil {
 				return builder.writeErrorBytes(err), nil, false, nil
 			}
@@ -278,7 +277,7 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 	}
 
 	resultValue := builder.toDataObject(root)
-	flat, perEntity := cacheTags(tagged, len(getRepresentations(astJsonVariables)), d.answersEntities)
+	flat, perEntity := cacheTags(tagged, len(getRepresentations(astJsonVariables)), d.program.answersEntities)
 	builder.setCacheTags(resultValue, flat, perEntity)
 	return resultValue.MarshalTo(nil), metadataOf(tagged), true, err
 }

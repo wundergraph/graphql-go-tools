@@ -171,6 +171,8 @@ func (s *tagSet) add(tags ...string) {
 type callTags struct {
 	metadata  *callMetadata
 	positions []int
+	// items is the number of results a resolver call answered.
+	items int
 }
 
 // cacheTags is what the calls declared, as a GraphQL subgraph declares it in
@@ -180,7 +182,14 @@ func cacheTags(calls []callTags, entities int, isEntityFetch bool) (flat []strin
 	if !isEntityFetch {
 		var set tagSet
 		for _, c := range calls {
-			set.add(c.metadata.tags...)
+			m := c.metadata
+			set.add(m.tags...)
+			// One entry: a resolver's per-item tags all apply. Count mismatch drops them.
+			if m.entityTagsSet && len(m.entityTags) == c.items {
+				for _, tags := range m.entityTags {
+					set.add(tags...)
+				}
+			}
 			if len(set.list) > maxCacheTagsPerCall || set.bytes > maxCacheTagBytesPerCall {
 				return nil, nil
 			}
