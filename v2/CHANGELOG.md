@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.37.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.4...v2.37.0) (2026-12-16)
+
+
+### Features
+
+* **plan:** add context provider and context argument metadata ([#1860](https://github.com/wundergraph/graphql-go-tools/issues/1860)) ([9412c6d](https://github.com/wundergraph/graphql-go-tools/commit/9412c6dfd0debaa9797c96d04f29492c28c8e1d5))
+
 ## [2.36.4](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.3...v2.36.4) (2026-12-15)
 
 
