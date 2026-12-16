@@ -19,6 +19,7 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/errorcodes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/fastjsonext"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/pool"
 )
@@ -622,7 +623,7 @@ func (r *Resolvable) renderPath() {
 		}
 		if p.Name != "" {
 			r.printBytes(quote)
-			r.printBytes(unsafebytes.StringToBytes(p.Name))
+			r.printJSONStringContent(p.Name)
 			r.printBytes(quote)
 		} else {
 			r.printBytes(unsafebytes.StringToBytes(strconv.Itoa(p.Idx)))
@@ -823,7 +824,7 @@ func (r *Resolvable) printDeferSubPathIfAny() {
 		p := r.path[i]
 		if p.Name != "" {
 			r.printBytes(quote)
-			r.printBytes(unsafebytes.StringToBytes(p.Name))
+			r.printJSONStringContent(p.Name)
 			r.printBytes(quote)
 		} else {
 			r.printBytes(unsafebytes.StringToBytes(strconv.Itoa(p.Idx)))
@@ -1209,6 +1210,15 @@ func (r *Resolvable) printBytes(b []byte) {
 		return
 	}
 	_, r.printErr = r.out.Write(b)
+}
+
+// printJSONStringContent escapes s; response keys come from the operation
+func (r *Resolvable) printJSONStringContent(s string) {
+	if !escape.NeedsJSONEscape(s) {
+		r.printBytes(unsafebytes.StringToBytes(s))
+		return
+	}
+	r.printBytes(escape.JSONString(nil, s))
 }
 
 func (r *Resolvable) printNode(value *astjson.Value) {
@@ -1662,7 +1672,7 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 				r.printBytes(comma)
 			}
 			r.printBytes(quote)
-			r.printBytes(obj.Fields[i].Name)
+			r.printJSONStringContent(unsafebytes.BytesToString(obj.Fields[i].Name))
 			r.printBytes(quote)
 			r.printBytes(colon)
 			r.recordFieldReached(value, obj.Fields[i])

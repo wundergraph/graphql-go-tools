@@ -53,6 +53,13 @@ func (l *Lexer) Read() (tok token.Token) {
 		return
 	}
 
+	// spec: name starts with letter or underscore
+	if !runeIsNameStart(next) {
+		tok.Keyword = keyword.UNDEFINED
+		tok.SetEnd(l.input.InputPosition, l.input.TextPosition)
+		return
+	}
+
 	l.readIdent()
 	tok.Keyword = keyword.IDENT
 	tok.SetEnd(l.input.InputPosition, l.input.TextPosition)
@@ -308,13 +315,15 @@ func (l *Lexer) runeIsIdent(r byte) bool {
 		return true
 	case r >= '0' && r <= '9':
 		return true
-	case r == runes.SUB:
-		return true
 	case r == runes.UNDERSCORE:
 		return true
 	default:
 		return false
 	}
+}
+
+func runeIsNameStart(r byte) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == runes.UNDERSCORE
 }
 
 func runeIsDigit(r byte) bool {

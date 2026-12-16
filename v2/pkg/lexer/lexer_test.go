@@ -349,7 +349,27 @@ func TestLexer_Peek_Read(t *testing.T) {
 		run("foo:", mustRead(keyword.IDENT, "foo"))
 	})
 	t.Run("read ident with negative sign", func(t *testing.T) {
-		run("foo-bar", mustRead(keyword.IDENT, "foo-bar"))
+		run("foo-bar",
+			mustRead(keyword.IDENT, "foo"),
+			mustRead(keyword.SUB, "-"),
+			mustRead(keyword.IDENT, "bar"),
+		)
+	})
+	t.Run("read ident starting with underscore", func(t *testing.T) {
+		run("_foo_1", mustRead(keyword.IDENT, "_foo_1"))
+	})
+	t.Run("read undefined for invalid name start", func(t *testing.T) {
+		// spec: name starts with letter or underscore
+		for _, in := range []string{`\u0023x`, `\`, "\x01a", "é", "~a"} {
+			run(in, mustRead(keyword.UNDEFINED, in[:1]))
+		}
+	})
+	t.Run("read ident stops at invalid byte", func(t *testing.T) {
+		run(`a\u0023x`,
+			mustRead(keyword.IDENT, "a"),
+			mustRead(keyword.UNDEFINED, `\`),
+			mustRead(keyword.IDENT, "u0023x"),
+		)
 	})
 	t.Run("read true", func(t *testing.T) {
 		run("true", mustRead(keyword.IDENT, "true"))

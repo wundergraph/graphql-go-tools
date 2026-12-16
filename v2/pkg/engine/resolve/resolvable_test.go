@@ -3,6 +3,7 @@ package resolve
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -91,6 +92,33 @@ func TestResolvable_Resolve(t *testing.T) {
 	err = res.Resolve(context.Background(), object, nil, out)
 	assert.NoError(t, err)
 	assert.Equal(t, `{"data":{"topProducts":[{"name":"Table","stock":8,"reviews":[{"body":"Love Table!","author":{"name":"user-1"}},{"body":"Prefer other Table.","author":{"name":"user-2"}}]},{"name":"Couch","stock":2,"reviews":[{"body":"Couch Too expensive.","author":{"name":"user-1"}}]},{"name":"Chair","stock":5,"reviews":[{"body":"Chair Could be better.","author":{"name":"user-2"}}]}]}}`, out.String())
+}
+
+func TestResolvable_EscapesResponseKeys(t *testing.T) {
+	res := NewResolvable(nil, ResolvableOptions{})
+	err := res.Init(&Context{}, []byte(`{"a\"":{"b":"x"}}`), ast.OperationTypeQuery)
+	assert.NoError(t, err)
+	object := &Object{
+		Fields: []*Field{
+			{
+				Name: []byte("q\"\\\n"),
+				Value: &Object{
+					Path:     []string{`a"`},
+					Nullable: true,
+					Fields: []*Field{
+						{Name: []byte("ok"), Value: &String{Path: []string{"b"}}},
+						{Name: []byte(`m"`), Value: &String{Path: []string{`m"`}}},
+					},
+				},
+			},
+		},
+	}
+
+	out := &bytes.Buffer{}
+	err = res.Resolve(context.Background(), object, nil, out)
+	assert.NoError(t, err)
+	assert.True(t, json.Valid(out.Bytes()), out.String())
+	assert.Equal(t, `{"errors":[{"message":"Cannot return null for non-nullable field 'Query.a\".m\"'.","path":["a\"","m\""]}],"data":{"q\"\\\n":null}}`, out.String())
 }
 
 func TestResolvable_ResolveWithTypeMismatch(t *testing.T) {
