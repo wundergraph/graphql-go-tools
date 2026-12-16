@@ -533,8 +533,9 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 
 	// Direct children whose anchor survived the render are announced now (lazily)
 	// and scheduled by the caller; the rest are cancelled.
-	// In the legacy format, a failed fetch or an authorizer error cancels all of them.
-	legacyFrameFailed := legacyDefer && (r.legacyFrame.hardErr != nil || r.legacyFrame.authErr != nil)
+	// In the legacy format, a failed fetch, an authorizer error or a failed single object cancels all of them.
+	legacyFrameFailed := legacyDefer &&
+		(r.legacyFrame.hardErr != nil || r.legacyFrame.authErr != nil || r.legacyObjectFailed())
 	if !legacyFrameFailed {
 		liveChildren = r.liveChildDescriptors(r.currentDefer.ID)
 	}

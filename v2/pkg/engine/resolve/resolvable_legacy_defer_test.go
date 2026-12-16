@@ -738,6 +738,100 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		assert.True(t, w.complete, "the stream did not complete")
 	})
 
+	// nestedObjectResponse builds the query of nestedResponse on a single object, or at the root:
+	//
+	//	{ item { id ... @defer(label: "outer") { score ... @defer(label: "inner") { rating } } } }
+	//	{ id ... @defer(label: "outer") { score ... @defer(label: "inner") { rating } } }
+	nestedObjectResponse := func(initialJSON string, atRoot bool) *GraphQLDeferResponse {
+		fields := []*Field{
+			{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+			deferredField("score", 1, &Integer{Path: []string{"score"}}, nil),
+			deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+		}
+		var path []string
+		data := &Object{Nullable: true, Fields: fields}
+		if !atRoot {
+			path = []string{"item"}
+			data = &Object{Nullable: true, Fields: []*Field{{
+				Name:  []byte("item"),
+				Value: &Object{Path: path, Nullable: true, Fields: fields},
+			}}}
+		}
+		return &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{
+				1: {ID: 1, Label: "outer", Path: path},
+				2: {ID: 2, ParentID: 1, Label: "inner", Path: path},
+			},
+			DeferTree: DeferSequence(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
+			Response:  &GraphQLResponse{Info: deferQueryInfo(), Fetches: simpleFetch(initialJSON), Data: data},
+		}
+	}
+
+	// On a single object, a failed outer item cancels inner: the frame of outer is the last one.
+	t.Run("nested, single object: a failed outer item cancels inner", func(t *testing.T) {
+		t.Parallel()
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(),
+			nestedObjectResponse(`{"item": {"id": "1", "rating": 1}}`, false), w)
+		legacyAssertFrames(t, w,
+			`{"data": {"item": {"id": "1"}}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": null,
+						"path": ["item"],
+						"label": "outer",
+						"errors": [
+							{
+								"message": "Cannot return null for non-nullable field 'Query.item.score'.",
+								"path": ["item", "score"]
+							}
+						]
+					}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
+	// Positive control: a healthy outer item keeps inner.
+	t.Run("nested, single object: a healthy outer item keeps inner", func(t *testing.T) {
+		t.Parallel()
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(),
+			nestedObjectResponse(`{"item": {"id": "1", "score": 10, "rating": 1}}`, false), w)
+		legacyAssertFrames(t, w,
+			`{"data": {"item": {"id": "1"}}, "hasNext": true}`,
+			`{"incremental": [{"data": {"score": 10}, "path": ["item"], "label": "outer"}], "hasNext": true}`,
+			`{"incremental": [{"data": {"rating": 1}, "path": ["item"], "label": "inner"}], "hasNext": false}`,
+		)
+	})
+
+	// At the root, inner still sends its item under a failed outer item, as in a list.
+	t.Run("nested, at the root: inner still sends its item under a failed outer item", func(t *testing.T) {
+		t.Parallel()
+		w := &testDeferWriter{}
+		legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(),
+			nestedObjectResponse(`{"id": "1", "rating": 1}`, true), w)
+		legacyAssertFrames(t, w,
+			`{"data": {"id": "1"}, "hasNext": true}`,
+			`{
+				"incremental": [
+					{
+						"data": null,
+						"path": [],
+						"label": "outer",
+						"errors": [
+							{"message": "Cannot return null for non-nullable field 'Query.score'.", "path": ["score"]}
+						]
+					}
+				],
+				"hasNext": true
+			}`,
+			`{"incremental": [{"data": {"rating": 1}, "path": [], "label": "inner"}], "hasNext": false}`,
+		)
+	})
+
 	// kidsResponse builds
 	//
 	//	{
@@ -1362,7 +1456,7 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 	// secretResponse builds
 	//
 	//	{
-	//	  item {
+	//	  items {
 	//	    id
 	//	    ... @defer(label: "outer") {
 	//	      secret {   # secret: Secret!, with an authorization rule
@@ -1374,6 +1468,7 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 	//	  }
 	//	}
 	//
+	// items is a list, so a failed outer item does not cancel inner and late.
 	// late runs after inner, to keep the order of the frames fixed.
 	secretResponse := func() *GraphQLDeferResponse {
 		info := &FieldInfo{
@@ -1383,9 +1478,9 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 		}
 		return &GraphQLDeferResponse{
 			DeferDescriptors: map[int]DeferDescriptor{
-				1: {ID: 1, Label: "outer", Path: []string{"item"}},
-				2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"item", "secret"}},
-				3: {ID: 3, ParentID: 1, Label: "late", Path: []string{"item"}},
+				1: {ID: 1, Label: "outer", Path: []string{"items"}},
+				2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"items"}},
+				3: {ID: 3, ParentID: 1, Label: "late", Path: []string{"items"}},
 			},
 			DeferTree: DeferSequence(
 				DeferSingle(simpleGroup(1, `{}`)),
@@ -1394,17 +1489,17 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 			),
 			Response: &GraphQLResponse{
 				Info:    deferQueryInfo(),
-				Fetches: simpleFetch(`{"item": {"id": "1", "secret": {"name": "n", "code": "LEAKED"}, "extra": "x"}}`),
+				Fetches: simpleFetch(`{"items": [{"id": "1", "secret": {"name": "n", "code": "LEAKED"}, "extra": "x"}]}`),
 				Data: &Object{Nullable: true, Fields: []*Field{{
-					Name: []byte("item"),
-					Value: &Object{Path: []string{"item"}, Nullable: true, Fields: []*Field{
+					Name: []byte("items"),
+					Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{Nullable: true, Fields: []*Field{
 						{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
 						deferredField("secret", 1, &Object{Path: []string{"secret"}, Fields: []*Field{
 							deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, nil),
 							deferredField("code", 2, &String{Path: []string{"code"}, Nullable: true}, nil),
 						}}, info),
 						deferredField("extra", 3, &String{Path: []string{"extra"}, Nullable: true}, nil),
-					}},
+					}}},
 				}}},
 			},
 		}
@@ -1412,7 +1507,7 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 
 	// secret is non-null and denied, so outer fails.
 	// No walk goes into the denied field, so inner sends an empty frame and code does not leak.
-	// No walk nulls item either, so late keeps its item.
+	// No walk nulls the list element either, so late keeps its item.
 	t.Run("child defer under a denied field", func(t *testing.T) {
 		t.Parallel()
 		t.Run("denied", func(t *testing.T) {
@@ -1425,17 +1520,17 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 				assert.NotContains(t, p, "LEAKED", "frame %d", i)
 			}
 			legacyAssertFrames(t, w,
-				`{"data": {"item": {"id": "1"}}, "hasNext": true}`,
+				`{"data": {"items": [{"id": "1"}]}, "hasNext": true}`,
 				`{
 					"incremental": [
 						{
 							"data": null,
-							"path": ["item"],
+							"path": ["items", 0],
 							"label": "outer",
 							"errors": [
 								{
-									"message": "Unauthorized to load field 'Query.item.secret', Reason: missing scope.",
-									"path": ["item", "secret"],
+									"message": "Unauthorized to load field 'Query.items.secret', Reason: missing scope.",
+									"path": ["items", 0, "secret"],
 									"extensions": {"code": "UNAUTHORIZED_FIELD_OR_TYPE"}
 								}
 							]
@@ -1444,7 +1539,7 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 					"hasNext": true
 				}`,
 				`{"hasNext": true}`,
-				`{"incremental": [{"data": {"extra": "x"}, "path": ["item"], "label": "late"}], "hasNext": false}`,
+				`{"incremental": [{"data": {"extra": "x"}, "path": ["items", 0], "label": "late"}], "hasNext": false}`,
 			)
 		})
 		// Positive control: with nothing denied, inner sends code.
@@ -1455,16 +1550,16 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 			w := &testDeferWriter{}
 			legacyRun(t, newResolver(t.Context()), ctx, secretResponse(), w)
 			legacyAssertFrames(t, w,
-				`{"data": {"item": {"id": "1"}}, "hasNext": true}`,
+				`{"data": {"items": [{"id": "1"}]}, "hasNext": true}`,
 				`{
-					"incremental": [{"data": {"secret": {"name": "n"}}, "path": ["item"], "label": "outer"}],
+					"incremental": [{"data": {"secret": {"name": "n"}}, "path": ["items", 0], "label": "outer"}],
 					"hasNext": true
 				}`,
 				`{
-					"incremental": [{"data": {"code": "LEAKED"}, "path": ["item", "secret"], "label": "inner"}],
+					"incremental": [{"data": {"code": "LEAKED"}, "path": ["items", 0, "secret"], "label": "inner"}],
 					"hasNext": true
 				}`,
-				`{"incremental": [{"data": {"extra": "x"}, "path": ["item"], "label": "late"}], "hasNext": false}`,
+				`{"incremental": [{"data": {"extra": "x"}, "path": ["items", 0], "label": "late"}], "hasNext": false}`,
 			)
 		})
 	})

@@ -40,6 +40,8 @@ import (
 // So each anchor is resolved on its own, like a whole defer in v0.2.
 // A failed item is sent with null data, and the other items are not affected.
 // Its anchor stays in the data, so the other defers still find it.
+// A failed item on a single object also cancels the nested defers.
+// In a list and at the root, the nested defers still run.
 // An error returned by the authorizer is different: it fails every item of the frame.
 
 // legacyDeferFrame holds the items of one frame. The Resolvable reuses it for every frame.
@@ -103,6 +105,24 @@ func (r *Resolvable) startLegacyFrame() {
 	if f.hardErr == nil {
 		f.fetchErrs = r.errors.GetArray()
 	}
+}
+
+// legacyObjectFailed reports whether the frame has one item, on a single object below the root,
+// and this item failed.
+func (r *Resolvable) legacyObjectFailed() bool {
+	items := r.legacyFrame.items
+	if len(items) != 1 {
+		return false
+	}
+	item := items[0]
+	if item.data != nil {
+		return false
+	}
+	// The path of a defer has no list index, so the path of an item in a list is longer.
+	deferPath := r.currentDefer.Path
+	atRoot := len(deferPath) == 0
+	inList := len(item.path) > len(deferPath)
+	return !atRoot && !inList
 }
 
 // walkLegacyItem adds the item of the anchor obj, whose data is value, and reports whether it has data.
