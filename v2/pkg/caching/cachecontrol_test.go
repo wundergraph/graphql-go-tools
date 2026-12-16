@@ -334,4 +334,12 @@ func TestCachePolicyAfter(t *testing.T) {
 			assert.InDelta(t, tc.wantTTL, p.TTL, float64(time.Second))
 		})
 	}
+
+	t.Run("under a second resident leaves whole-second lifetimes", func(t *testing.T) {
+		t.Parallel()
+		p := CachePolicyAfter(http.Header{"Cache-Control": {"max-age=30"}}, nil, 30*time.Second, 3*time.Millisecond)
+		assert.Equal(t, 30*time.Second, p.TTL)
+		p = CachePolicyAfter(http.Header{"Cache-Control": {"max-age=30"}}, nil, 30*time.Second, 1999*time.Millisecond)
+		assert.Equal(t, 29*time.Second, p.TTL)
+	})
 }

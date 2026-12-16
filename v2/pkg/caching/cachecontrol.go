@@ -106,6 +106,8 @@ func CachePolicyAfter(headers, sent http.Header, defaultTTL, resident time.Durat
 	// Explicit freshness takes precedence over the configured fallback.
 	// Time already spent in upstream caches is gone (RFC 9111 §4.2.3).
 	spent := age(headers)
+	// Whole seconds, as Age: a fresh max-age=30 stays 30.
+	resident = resident.Truncate(time.Second)
 	if resident > 0 {
 		spent = min(spent, math.MaxInt64-resident) + resident
 	}
