@@ -158,6 +158,13 @@ func validateContextSelection(selection *ast.Document, provider ast.Node, argume
 			return fmt.Errorf("field %q is not defined on type %q", fieldName, schema.NodeNameString(parent))
 		}
 
+		// Selections can't pass arguments, so the field must work without them.
+		for _, argumentRef := range schema.FieldDefinitionArgumentsDefinitions(definitionRef) {
+			if !schema.InputValueDefinitionArgumentIsOptional(argumentRef) {
+				return fmt.Errorf("field %q has required arguments, which is not supported", fieldName)
+			}
+		}
+
 		fieldType := schema.FieldDefinitionType(definitionRef)
 		// One nullable field on the path is enough for the selected value to be null,
 		// even when the last field is non-null.

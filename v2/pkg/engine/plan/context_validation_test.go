@@ -42,6 +42,9 @@ const contextValidationSchema = `
 		address: Address!
 		optionalAddress: Address
 		addresses: [Address!]!
+		localizedIsoCode(locale: String!): String!
+		localizedAddress(locale: String!): Address!
+		isoCodeWithDefaults(locale: String! = "en", upper: String): String!
 	}
 
 	# Some tests add: @context(name: "userContext")
@@ -168,6 +171,11 @@ func TestContextValidation_ValidConfiguration(t *testing.T) {
 			name:      "non-null value for a non-null argument",
 			argument:  "requiredIsoCode",
 			selection: "{ address { isoCode } }",
+		},
+		{
+			name:      "field with only optional arguments",
+			argument:  "isoCode",
+			selection: "{ isoCodeWithDefaults }",
 		},
 	}
 
@@ -424,6 +432,20 @@ func TestContextValidation_InvalidSelection(t *testing.T) {
 			argument:  "isoCode",
 			selection: "{ address { unknown } }",
 			wantErr:   `field "unknown" is not defined on type "Address"`,
+		},
+
+		// The selected field can't be requested without arguments.
+		{
+			name:      "field with a required argument",
+			argument:  "isoCode",
+			selection: "{ localizedIsoCode }",
+			wantErr:   `field "localizedIsoCode" has required arguments, which is not supported`,
+		},
+		{
+			name:      "parent field with a required argument",
+			argument:  "isoCode",
+			selection: "{ localizedAddress { isoCode } }",
+			wantErr:   `field "localizedAddress" has required arguments, which is not supported`,
 		},
 
 		// The selected value does not fit the argument.
