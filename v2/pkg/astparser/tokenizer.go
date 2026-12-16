@@ -93,26 +93,27 @@ func (t *Tokenizer) TokenizeWithLimits(limits TokenizerLimits, input *ast.Input)
 		case keyword.SPREAD:
 			lastWasSpread = true
 		case keyword.IDENT:
-			key := identkeyword.KeywordFromLiteral(input.ByteSlice(next.Literal))
-			switch key {
-			case identkeyword.FRAGMENT, identkeyword.QUERY, identkeyword.MUTATION, identkeyword.SUBSCRIPTION:
-				// When starting a new operation or fragment, add the local depth peak
-				// to global depth and reset local tracking
-				globalDepth += localDepthPeak
-				localDepth = 0
-				localDepthPeak = 0
-			default:
-				// localDepth > 0 means that we are inside a selection set, otherwise we're not counting fields
-				// if lastWasSpread, it means that the next token is an identifier of a fragment spread, we dismiss it
-				if localDepth > 0 && !lastWasSpread {
-					fieldsCount++
+			if localDepth == 0 {
+				// here we are outside of a selection set
+				key := identkeyword.KeywordFromLiteral(input.ByteSlice(next.Literal))
+
+				if key == identkeyword.FRAGMENT ||
+					key == identkeyword.QUERY ||
+					key == identkeyword.MUTATION ||
+					key == identkeyword.SUBSCRIPTION {
+					globalDepth += localDepthPeak
+					localDepthPeak = 0
 				}
+			} else if !lastWasSpread {
+				// here we are inside a selection set
+				fieldsCount++
 				if limitFields && fieldsCount > limits.MaxFields {
 					return TokenizerStats{TotalDepth: globalDepth + localDepthPeak, TotalFields: fieldsCount}, ErrFieldsLimitExceeded{
 						limit: limits.MaxFields,
 					}
 				}
 			}
+
 			lastWasSpread = false
 		}
 		t.tokens = append(t.tokens, next)
