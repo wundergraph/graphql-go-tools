@@ -7,16 +7,12 @@ import (
 
 // deduplicateFields registers a visitor to remove duplicate fields in a GraphQL operation.
 func deduplicateFields(walker *astvisitor.Walker) {
-	visitor := deduplicateFieldsVisitor{
-		Walker: walker,
-	}
+	var visitor deduplicateFieldsVisitor
 	walker.RegisterEnterDocumentVisitor(&visitor)
 	walker.RegisterEnterSelectionSetVisitor(&visitor)
 }
 
 type deduplicateFieldsVisitor struct {
-	*astvisitor.Walker
-
 	operation *ast.Document
 }
 
