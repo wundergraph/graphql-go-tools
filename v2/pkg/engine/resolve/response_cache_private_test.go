@@ -400,27 +400,27 @@ func TestInboundSingleFlight_PrivateID(t *testing.T) {
 
 	t.Run("different users do not share a resolution", func(t *testing.T) {
 		sf := NewRequestSingleFlight(1)
-		leader, err := sf.GetOrCreate(newCtx("u1"), response)
+		leader, _, err := sf.join(newCtx("u1"), response)
 		require.NoError(t, err)
-		other, err := sf.GetOrCreate(newCtx("u2"), response)
+		other, _, err := sf.join(newCtx("u2"), response)
 		require.NoError(t, err)
-		require.NotEqual(t, leader.ID, other.ID)
-		sf.FinishOk(leader, nil)
-		sf.FinishOk(other, nil)
+		require.NotEqual(t, leader.key, other.key)
+		leader.publish(inboundResult{})
+		other.publish(inboundResult{})
 	})
 
 	t.Run("the same user does", func(t *testing.T) {
 		sf := NewRequestSingleFlight(1)
-		leader, err := sf.GetOrCreate(newCtx("u1"), response)
+		leader, _, err := sf.join(newCtx("u1"), response)
 		require.NoError(t, err)
-		done := make(chan *InflightRequest, 1)
+		done := make(chan *inboundResult, 1)
 		go func() {
-			follower, err := sf.GetOrCreate(newCtx("u1"), response)
+			_, shared, err := sf.join(newCtx("u1"), response)
 			require.NoError(t, err)
-			done <- follower
+			done <- shared
 		}()
-		require.Eventually(t, leader.HasFollowers, time.Second, time.Millisecond)
-		sf.FinishOk(leader, []byte("ok"))
-		require.Equal(t, leader.ID, (<-done).ID)
+		require.Eventually(t, func() bool { return sf.maxFollowers() > 0 }, time.Second, time.Millisecond)
+		leader.publish(inboundResult{body: []byte("ok")})
+		require.Equal(t, "ok", string((<-done).body))
 	})
 }

@@ -8,6 +8,46 @@ import (
 	"github.com/wundergraph/astjson"
 )
 
+func TestSubscriptionFilterDecodesStrings(t *testing.T) {
+	t.Parallel()
+
+	variable := TemplateSegment{
+		SegmentType:        VariableSegmentType,
+		VariableKind:       ContextVariableKind,
+		VariableSourcePath: []string{"value"},
+		Renderer:           NewPlainVariableRenderer(),
+	}
+	for _, test := range []struct {
+		name      string
+		variables string
+		event     string
+		segments  []TemplateSegment
+	}{
+		{"variable", `{"value":"part\\name"}`, `{"event":"part\u005cname"}`, []TemplateSegment{variable}},
+		{"array value", `{"value":["part\\name"]}`, `{"event":"part\u005cname"}`, []TemplateSegment{variable}},
+		{"prefixed variable", `{"value":"part\\name"}`, `{"event":"id:part\u005cname"}`, []TemplateSegment{
+			{SegmentType: StaticSegmentType, Data: []byte("id:")}, variable,
+		}},
+		{"static string", `{}`, `{"event":"say \u0022hi\u0022"}`, []TemplateSegment{
+			{SegmentType: StaticSegmentType, Data: []byte(`"say \"hi\""`)},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			filter := SubscriptionFieldFilter{
+				FieldPath: []string{"event"},
+				Values:    []InputTemplate{{Segments: test.segments}},
+			}
+			ctx := NewContext(t.Context())
+			ctx.Variables = astjson.MustParseBytes([]byte(test.variables))
+			skip, err := filter.SkipEvent(ctx, []byte(test.event))
+			assert.NoError(t, err)
+			assert.False(t, skip)
+		})
+	}
+}
+
 func TestSubscriptionFilter(t *testing.T) {
 	t.Run("in: predicate is true (boolean)", func(t *testing.T) {
 		filter := &SubscriptionFilter{
