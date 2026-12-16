@@ -1771,9 +1771,12 @@ func (r *Resolvable) addRejectFieldError(reason string, ds DataSourceInfo, field
 	r.popNodePathElement(nodePath)
 }
 
-// objectFieldTypeName returns the runtime parent type, if planned for the field.
-// The __typename key can be a client alias, so an unplanned value is ignored.
+// objectFieldTypeName returns the runtime parent type for interface parents, if planned.
+// The __typename key can be a client alias, so concrete parents use the plan type.
 func (r *Resolvable) objectFieldTypeName(v *astjson.Value, field *Field) string {
+	if !field.Info.ExactParentIsInterface {
+		return field.Info.ExactParentTypeName
+	}
 	typeName := v.GetStringBytes("__typename")
 	if typeName != nil {
 		// ParentTypeNames is sorted at plan time
