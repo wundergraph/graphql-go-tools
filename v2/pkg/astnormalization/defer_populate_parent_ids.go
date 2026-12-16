@@ -23,7 +23,7 @@ var parentDeferIDArgName = []byte("parentDeferId")
 //   - repairs a stale parent (its defer id no longer exists in the document) to
 //     the nearest enclosing deferred ancestor, or removes it when there is none.
 func deferPopulateParentIds(walker *astvisitor.Walker) {
-	visitor := &deferPopulateParentIdsVisitor{Walker: walker}
+	visitor := &deferPopulateParentIdsVisitor{}
 	walker.RegisterEnterDocumentVisitor(visitor)
 	walker.RegisterFieldVisitor(visitor)
 }
@@ -34,8 +34,6 @@ type deferStackEntry struct {
 }
 
 type deferPopulateParentIdsVisitor struct {
-	*astvisitor.Walker
-
 	operation        *ast.Document
 	deferStack       []deferStackEntry
 	existingDeferIds map[int]struct{}

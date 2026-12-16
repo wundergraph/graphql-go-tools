@@ -10,16 +10,12 @@ import (
 // mergeInlineFragmentSelections registers a visitor that
 // merges inline fragment and field selections.
 func mergeInlineFragmentSelections(walker *astvisitor.Walker) {
-	visitor := inlineFragmentSelectionMergeVisitor{
-		Walker: walker,
-	}
+	var visitor inlineFragmentSelectionMergeVisitor
 	walker.RegisterEnterDocumentVisitor(&visitor)
 	walker.RegisterEnterSelectionSetVisitor(&visitor)
 }
 
 type inlineFragmentSelectionMergeVisitor struct {
-	*astvisitor.Walker
-
 	operation *ast.Document
 }
 

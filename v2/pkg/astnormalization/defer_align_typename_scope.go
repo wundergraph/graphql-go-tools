@@ -36,7 +36,7 @@ func deferAlignTypenameScope(walker *astvisitor.Walker) {
 }
 
 type deferAlignTypenameScopeVisitor struct {
-	*astvisitor.Walker
+	Walker *astvisitor.Walker
 
 	operation *ast.Document
 }
@@ -79,7 +79,7 @@ func (v *deferAlignTypenameScopeVisitor) LeaveField(ref int) {}
 // (the object the current field belongs to). deferred is false when there is no
 // ancestor field or that field carries no @__defer_internal.
 func (v *deferAlignTypenameScopeVisitor) enclosingObjectFieldDefer() (id int, label string, parentID int, deferred bool) {
-	fieldRef := v.EnclosingFieldRef()
+	fieldRef := v.Walker.EnclosingFieldRef()
 	if fieldRef == ast.InvalidRef {
 		return 0, "", 0, false
 	}
