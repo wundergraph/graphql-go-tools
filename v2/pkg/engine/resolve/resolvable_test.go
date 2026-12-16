@@ -13,6 +13,14 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 )
 
+func TestPendingLabelEscaping(t *testing.T) {
+	var out bytes.Buffer
+	r := Resolvable{out: &out}
+	r.printPendingEntries(map[int]DeferDescriptor{1: {ID: 1, Label: "one\v\ntwo"}})
+	assert.JSONEq(t, `{"data":{},"pending":[{"id":"1","path":[],"label":"one\u000b\ntwo"}]}`,
+		`{"data":{}`+out.String()+`}`)
+}
+
 func TestResolvable_Resolve(t *testing.T) {
 	topProducts := `{"topProducts":[{"name":"Table","__typename":"Product","upc":"1","reviews":[{"body":"Love Table!","author":{"__typename":"User","id":"1","name":"user-1"}},{"body":"Prefer other Table.","author":{"__typename":"User","id":"2","name":"user-2"}}],"stock":8},{"name":"Couch","__typename":"Product","upc":"2","reviews":[{"body":"Couch Too expensive.","author":{"__typename":"User","id":"1","name":"user-1"}}],"stock":2},{"name":"Chair","__typename":"Product","upc":"3","reviews":[{"body":"Chair Could be better.","author":{"__typename":"User","id":"2","name":"user-2"}}],"stock":5}]}`
 	res := NewResolvable(nil, ResolvableOptions{})

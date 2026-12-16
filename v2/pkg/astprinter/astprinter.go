@@ -300,10 +300,12 @@ func (p *printVisitor) EnterOperationDefinition(ref int) {
 
 	hasName := p.document.OperationDefinitions[ref].Name.Length() > 0
 	hasVariables := p.document.OperationDefinitions[ref].HasVariableDefinitions
+	hasDescription := p.document.OperationDefinitions[ref].Description.IsDefined
 
 	switch p.document.OperationDefinitions[ref].OperationType {
 	case ast.OperationTypeQuery:
-		if hasName || hasVariables {
+		// The short form has no place for a description.
+		if hasName || hasVariables || hasDescription {
 			p.write(literal.QUERY)
 		}
 	case ast.OperationTypeMutation:
