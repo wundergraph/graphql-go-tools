@@ -177,7 +177,10 @@ func (v *valuesVisitor) valueSatisfiesInputValueDefinitionType(value ast.Value, 
 	}
 }
 
-func (v *valuesVisitor) variableValueSatisfiesDefinitionType(value ast.Value, definitionTypeRef int) bool {
+// variableValueSatisfiesDefinitionType checks a variable used at a position of the given definition type.
+// hasLocationDefaultValue tells if the position (an input object field) declares a default value,
+// which allows a nullable variable in a non-null position (spec: IsVariableUsageAllowed).
+func (v *valuesVisitor) variableValueSatisfiesDefinitionType(value ast.Value, definitionTypeRef int, hasLocationDefaultValue bool) bool {
 	variableDefinitionRef, variableTypeRef, _, exists := v.operationVariableType(value.Ref)
 	if !exists {
 		v.handleUndefinedVarError(value)
@@ -186,7 +189,7 @@ func (v *valuesVisitor) variableValueSatisfiesDefinitionType(value ast.Value, de
 
 	hasDefaultValue := v.operation.VariableDefinitionHasDefaultValue(variableDefinitionRef)
 
-	if !v.operationTypeSatisfiesDefinitionType(variableTypeRef, definitionTypeRef, hasDefaultValue) {
+	if !v.operationTypeSatisfiesDefinitionType(variableTypeRef, definitionTypeRef, hasDefaultValue || hasLocationDefaultValue) {
 		v.handleVariableHasIncompatibleTypeError(value, definitionTypeRef)
 		return false
 	}
@@ -204,7 +207,7 @@ func (v *valuesVisitor) valuesSatisfiesNonNullType(value ast.Value, definitionTy
 		v.handleUnexpectedNullError(value, definitionTypeRef)
 		return false
 	case ast.ValueKindVariable:
-		return v.variableValueSatisfiesDefinitionType(value, definitionTypeRef)
+		return v.variableValueSatisfiesDefinitionType(value, definitionTypeRef, false)
 	}
 	return v.valueSatisfiesInputValueDefinitionType(value, v.definition.Types[definitionTypeRef].OfType)
 }
@@ -229,7 +232,7 @@ func (v *valuesVisitor) valueSatisfiesListType(value ast.Value, definitionTypeRe
 	listItemType := v.definition.Types[definitionTypeRef].OfType
 
 	if value.Kind == ast.ValueKindVariable {
-		return v.variableValueSatisfiesDefinitionType(value, definitionTypeRef)
+		return v.variableValueSatisfiesDefinitionType(value, definitionTypeRef, false)
 	}
 
 	if value.Kind == ast.ValueKindNull {
@@ -575,6 +578,10 @@ func (v *valuesVisitor) objectValueSatisfiesInputValueDefinition(objectValue ast
 	for _, i := range v.operation.ObjectValues[objectValue.Ref].Refs {
 		if bytes.Equal(name, v.operation.ObjectFieldNameBytes(i)) {
 			value := v.operation.ObjectFieldValue(i)
+			if value.Kind == ast.ValueKindVariable && v.definition.Types[definitionTypeRef].TypeKind == ast.TypeKindNonNull {
+				hasLocationDefaultValue := v.validDefaultValue(v.definition.InputValueDefinitions[inputValueDefinition].DefaultValue)
+				return v.variableValueSatisfiesDefinitionType(value, definitionTypeRef, hasLocationDefaultValue)
+			}
 			return v.valueSatisfiesInputValueDefinitionType(value, definitionTypeRef)
 		}
 	}

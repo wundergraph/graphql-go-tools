@@ -5217,6 +5217,44 @@ type Query {
 				`, Values(), Invalid,
 					withValidationErrors(`variable "$undefinedVar" is not defined on operation, locations: [{Line:3 Column:43}]`))
 			})
+			t.Run("nullable variable in non-null input object field with default value", func(t *testing.T) {
+				run(t, `
+					query nested($a: String!, $b: String, $c: [String]!, $d: [String], $e: [String!]!) {
+						nested(input: {
+							requiredString: $a,
+							requiredStringWithDefault: $b,
+							requiredListOfOptionalStrings: $c,
+							requiredListOfOptionalStringsWithDefault: $d,
+							requiredListOfRequiredStrings: $e,
+						})
+					}
+				`, Values(), Valid)
+			})
+			t.Run("nullable variable in non-null input object field without default value", func(t *testing.T) {
+				run(t, `
+					query nested($a: String, $c: [String]!, $e: [String!]!) {
+						nested(input: {
+							requiredString: $a,
+							requiredListOfOptionalStrings: $c,
+							requiredListOfRequiredStrings: $e,
+						})
+					}
+				`, Values(), Invalid,
+					withValidationErrors(`Variable "$a" of type "String" used in position expecting type "String!"`))
+			})
+			t.Run("variable of wrong type in non-null input object field with default value", func(t *testing.T) {
+				run(t, `
+					query nested($a: String!, $b: Int, $c: [String]!, $e: [String!]!) {
+						nested(input: {
+							requiredString: $a,
+							requiredStringWithDefault: $b,
+							requiredListOfOptionalStrings: $c,
+							requiredListOfRequiredStrings: $e,
+						})
+					}
+				`, Values(), Invalid,
+					withValidationErrors(`Variable "$b" of type "Int" used in position expecting type "String!"`))
+			})
 
 			t.Run("variables for OneOf fields must be non-nullable", func(t *testing.T) {
 				t.Run("non-nullable var", func(t *testing.T) {
