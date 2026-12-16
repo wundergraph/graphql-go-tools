@@ -97,10 +97,8 @@ func (t *Tokenizer) TokenizeWithLimits(limits TokenizerLimits, input *ast.Input)
 				// here we are outside of a selection set
 				key := identkeyword.KeywordFromLiteral(input.ByteSlice(next.Literal))
 
-				if key == identkeyword.FRAGMENT ||
-					key == identkeyword.QUERY ||
-					key == identkeyword.MUTATION ||
-					key == identkeyword.SUBSCRIPTION {
+				switch key {
+				case identkeyword.FRAGMENT, identkeyword.QUERY, identkeyword.MUTATION, identkeyword.SUBSCRIPTION:
 					globalDepth += localDepthPeak
 					localDepthPeak = 0
 				}
