@@ -849,12 +849,12 @@ func TestPrintDescriptionRoundTrip(t *testing.T) {
     """
     An example query:
 
-    query {
-      users {
-        id
-        name
-      }
-    }
+        query {
+          users {
+            id
+            name
+          }
+        }
     """
     example: String
 }`)

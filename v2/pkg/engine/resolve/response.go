@@ -44,16 +44,10 @@ type GraphQLResponse struct {
 }
 
 func (g *GraphQLResponse) SingleFlightAllowed() bool {
-	if g == nil {
+	if g == nil || g.Info == nil {
 		return false
 	}
-	if g.Info == nil {
-		return false
-	}
-	if g.Info.OperationType == ast.OperationTypeQuery {
-		return true
-	}
-	return false
+	return g.Info.OperationType == ast.OperationTypeQuery && len(g.Info.AuthorizationCoordinates) == 0
 }
 
 type GraphQLDeferResponse struct {

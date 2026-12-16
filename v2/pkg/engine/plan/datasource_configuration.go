@@ -85,8 +85,13 @@ type fieldsIndex struct {
 	externalFields map[string]struct{}
 }
 
+// Init builds the lookup indexes for nodes, context providers and arguments, and keys.
+// It must run before the metadata is used for planning.
 func (d *DataSourceMetadata) Init() error {
 	d.InitNodesIndex()
+	if err := d.FederationMetaData.initContextIndexes(); err != nil {
+		return err
+	}
 	return d.InitKeys()
 }
 
