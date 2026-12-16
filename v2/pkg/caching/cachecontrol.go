@@ -34,8 +34,8 @@ const (
 	StoreDecisionUnusableVary                             // unusable_vary
 	StoreDecisionPrivateWithoutID                         // private_without_id
 	StoreDecisionNoEntity                                 // no_entity
-	// StoreDecisionUnmergedParts is a response of several parts, which are
-	// not merged into one entry.
+	// StoreDecisionUnmergedParts is a response of several parts with no merge
+	// configured to make them one entry.
 	StoreDecisionUnmergedParts // unmerged_parts
 )
 
@@ -65,6 +65,8 @@ type CachePolicy struct {
 
 	// Public is the response's own public directive.
 	Public bool
+	// AnyPublic is whether any response said public; Public for one.
+	AnyPublic bool
 	// Private is stored per user only: private, or a request with
 	// Authorization the response did not allow to be shared.
 	Private bool
@@ -75,6 +77,12 @@ type CachePolicy struct {
 // shared when the response allows it (RFC 9111 §3.5), and is otherwise
 // private.
 func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePolicy {
+	return CachePolicyAfter(headers, sent, defaultTTL, 0)
+}
+
+// CachePolicyAfter is CachePolicyOf for a response held for resident since
+// it arrived: that time counts as age (RFC 9111 §4.2.3).
+func CachePolicyAfter(headers, sent http.Header, defaultTTL, resident time.Duration) CachePolicy {
 	cc, err := cache.ParseCacheControlResponse(headers)
 	if err != nil {
 		return CachePolicy{Decision: StoreDecisionInvalidCacheControl}
@@ -98,6 +106,11 @@ func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePol
 	// Explicit freshness takes precedence over the configured fallback.
 	// Time already spent in upstream caches is gone (RFC 9111 §4.2.3).
 	spent := age(headers)
+	// Whole seconds, as Age: a fresh max-age=30 stays 30.
+	resident = resident.Truncate(time.Second)
+	if resident > 0 {
+		spent = min(spent, math.MaxInt64-resident) + resident
+	}
 	hasExpires := len(headers.Values("Expires")) > 0
 	var ttl time.Duration
 	switch {
@@ -117,7 +130,7 @@ func CachePolicyOf(headers, sent http.Header, defaultTTL time.Duration) CachePol
 		return CachePolicy{Decision: StoreDecisionNoLifetime}
 	}
 
-	p := CachePolicy{Decision: StoreDecisionStored, TTL: ttl, Public: cc.Public, Private: private}
+	p := CachePolicy{Decision: StoreDecisionStored, TTL: ttl, Public: cc.Public, AnyPublic: cc.Public, Private: private}
 	// A client's lifetime is max-age, else Expires; s-maxage is for shared
 	// caches only (RFC 9111 §5.2.2.10).
 	switch {

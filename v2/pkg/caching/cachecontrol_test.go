@@ -308,3 +308,38 @@ func TestCacheableStatus(t *testing.T) {
 		assert.Equal(t, want, CacheableStatus(code), "status %d", code)
 	}
 }
+
+func TestCachePolicyAfter(t *testing.T) {
+	t.Parallel()
+	at := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(http.TimeFormat) }
+	for _, tc := range []struct {
+		name     string
+		headers  http.Header
+		resident time.Duration
+		want     StoreDecision
+		wantTTL  time.Duration
+	}{
+		{name: "max-age less resident", headers: http.Header{"Cache-Control": {"max-age=10"}}, resident: 4 * time.Second, want: StoreDecisionStored, wantTTL: 6 * time.Second},
+		{name: "added to Age", headers: http.Header{"Cache-Control": {"max-age=10"}, "Age": {"3"}}, resident: 4 * time.Second, want: StoreDecisionStored, wantTTL: 3 * time.Second},
+		{name: "used up", headers: http.Header{"Cache-Control": {"max-age=1"}}, resident: 1250 * time.Millisecond, want: StoreDecisionNoLifetime},
+		{name: "s-maxage less resident", headers: http.Header{"Cache-Control": {"s-maxage=10"}}, resident: 4 * time.Second, want: StoreDecisionStored, wantTTL: 6 * time.Second},
+		{name: "fallback less resident", headers: http.Header{"Cache-Control": {"public"}}, resident: 4 * time.Second, want: StoreDecisionStored, wantTTL: 26 * time.Second},
+		{name: "Expires with Date less resident", headers: http.Header{"Expires": {at(10 * time.Second)}, "Date": {at(0)}}, resident: 4 * time.Second, want: StoreDecisionStored, wantTTL: 6 * time.Second},
+		{name: "huge Age does not overflow", headers: http.Header{"Cache-Control": {"max-age=10"}, "Age": {"99999999999999999999"}}, resident: time.Second, want: StoreDecisionNoLifetime},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := CachePolicyAfter(tc.headers, nil, 30*time.Second, tc.resident)
+			assert.Equal(t, tc.want, p.Decision)
+			assert.InDelta(t, tc.wantTTL, p.TTL, float64(time.Second))
+		})
+	}
+
+	t.Run("under a second resident leaves whole-second lifetimes", func(t *testing.T) {
+		t.Parallel()
+		p := CachePolicyAfter(http.Header{"Cache-Control": {"max-age=30"}}, nil, 30*time.Second, 3*time.Millisecond)
+		assert.Equal(t, 30*time.Second, p.TTL)
+		p = CachePolicyAfter(http.Header{"Cache-Control": {"max-age=30"}}, nil, 30*time.Second, 1999*time.Millisecond)
+		assert.Equal(t, 29*time.Second, p.TTL)
+	})
+}

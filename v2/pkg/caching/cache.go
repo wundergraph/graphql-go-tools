@@ -38,6 +38,9 @@ type Item struct {
 	Vary [][]string
 	// Public is whether the response said public, so a hit says it only then.
 	Public bool
+	// AnyPublic is whether any of the responses stored together said public;
+	// Public for one response.
+	AnyPublic bool
 	// SharedOnly is CachePolicy.SharedOnly: a hit gives a client no max-age of
 	// its own. Stored and returned with the value.
 	SharedOnly bool

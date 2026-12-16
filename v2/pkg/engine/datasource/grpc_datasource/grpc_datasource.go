@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 	"golang.org/x/sync/errgroup"
@@ -161,8 +162,10 @@ func reportResponse(ctx context.Context, called []*callMetadata, ok bool) {
 	g := &httpclient.GRPCResponse{OK: ok, Sent: httpclient.GRPCOutgoingHeaders(ctx)}
 	if ok {
 		g.Calls = make([]http.Header, 0, len(called))
+		g.Received = make([]time.Time, 0, len(called))
 		for _, m := range called {
 			g.Calls = append(g.Calls, m.header)
+			g.Received = append(g.Received, m.receivedAt)
 		}
 	}
 	rc.GRPC = g

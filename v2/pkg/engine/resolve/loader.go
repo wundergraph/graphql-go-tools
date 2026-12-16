@@ -106,13 +106,25 @@ type ResponseCacheInfo struct {
 	// ClientTTL, Public and SharedOnly are what a client may be told of a hit:
 	// the subgraph's max-age net of time cached, whether every entry said
 	// public, and whether none gave a client lifetime (caching.Item.SharedOnly).
+	// AnyPublic is Public with each entry's caching.Item.AnyPublic.
 	ClientTTL  time.Duration
 	Public     bool
+	AnyPublic  bool
 	SharedOnly bool
 	// KeysRequested and KeysFound count what the cache was asked for and answered.
 	KeysRequested  int
 	KeysFound      int
 	LookupDuration time.Duration
+	// Parts is what each response alone would have been stored with, in
+	// GRPC.Calls order: not what was written, which StoreDecision
+	// says. Nil when the fetch failed before its responses were judged.
+	Parts []ResponseCachePart
+}
+
+// ResponseCachePart is what one response alone would have been stored with.
+type ResponseCachePart struct {
+	StoreDecision caching.StoreDecision
+	StoredTTL     time.Duration
 }
 
 func (r *ResponseInfo) GetResponseBody() string {

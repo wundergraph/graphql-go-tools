@@ -14,7 +14,7 @@ import (
 // under, newest first.
 // kind      1 byte, entryFormatBody or entryFormatRecord
 // body:
-// flags     1 byte, bit 0 public, bit 1 shared only
+// flags     1 byte, bit 0 public, bit 1 shared only, bit 2 any public
 // gap       uvarint, TTL less ClientTTL in ms; both count down together
 // count     uvarint, number of surrogate keys
 // keys      count times: 1 byte tier, uvarint byte length, then the key, that many bytes
@@ -41,6 +41,8 @@ const (
 const (
 	entryFlagPublic     byte = 1
 	entryFlagSharedOnly byte = 2
+	// entryFlagAnyPublic is set only when it differs from entryFlagPublic.
+	entryFlagAnyPublic byte = 4
 )
 
 var ErrEntryFormat = errors.New("cache entry is not in a known format")
@@ -74,6 +76,9 @@ func encodeBody(item Item) []byte {
 	}
 	if item.SharedOnly {
 		flags |= entryFlagSharedOnly
+	}
+	if item.AnyPublic && !item.Public {
+		flags |= entryFlagAnyPublic
 	}
 	out = append(out, flags)
 	out = binary.AppendUvarint(out, uint64(max(item.TTL-item.ClientTTL, 0)/time.Millisecond))
@@ -163,6 +168,7 @@ func DecodeItem(b []byte, ttl time.Duration) (Item, error) {
 			TTL:           ttl,
 			SurrogateKeys: surrogateKeys,
 			Public:        flags&entryFlagPublic != 0,
+			AnyPublic:     flags&(entryFlagPublic|entryFlagAnyPublic) != 0,
 			SharedOnly:    flags&entryFlagSharedOnly != 0,
 			ClientTTL:     max(ttl-time.Duration(gap)*time.Millisecond, 0),
 		}, nil
