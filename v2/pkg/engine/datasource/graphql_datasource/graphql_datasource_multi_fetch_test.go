@@ -410,7 +410,8 @@ func TestGraphQLDataSourceFederation_MultiFetch(t *testing.T) {
 											SetTemplateOutputToNullOnVariableNull: true,
 										},
 									},
-									DataSource: &Source{},
+									DataSource:           &Source{},
+									DataSourceIdentifier: []byte("graphql_datasource.Source"),
 									PostProcessing: resolve.PostProcessingConfiguration{
 										SelectResponseDataPath:   []string{"data", "_entities"},
 										SelectResponseErrorsPath: []string{"errors"},
@@ -465,7 +466,8 @@ func TestGraphQLDataSourceFederation_MultiFetch(t *testing.T) {
 											SetTemplateOutputToNullOnVariableNull: true,
 										},
 									},
-									DataSource: &Source{},
+									DataSource:           &Source{},
+									DataSourceIdentifier: []byte("graphql_datasource.Source"),
 									PostProcessing: resolve.PostProcessingConfiguration{
 										SelectResponseDataPath:   []string{"data", "_entities", "0"},
 										SelectResponseErrorsPath: []string{"errors"},
@@ -1398,7 +1400,8 @@ func TestGraphQLDataSourceFederation_MultiFetch_WaveSeparation(t *testing.T) {
 					SetTemplateOutputToNullOnVariableNull: true,
 				},
 			},
-			DataSource: &Source{},
+			DataSource:           &Source{},
+			DataSourceIdentifier: []byte("graphql_datasource.Source"),
 			PostProcessing: resolve.PostProcessingConfiguration{
 				SelectResponseDataPath:   []string{"data", "_entities", "0"},
 				SelectResponseErrorsPath: []string{"errors"},
@@ -1856,7 +1859,8 @@ func TestGraphQLDataSourceFederation_MultiFetch_Subscription(t *testing.T) {
 												SetTemplateOutputToNullOnVariableNull: true,
 											},
 										},
-										DataSource: &Source{},
+										DataSource:           &Source{},
+										DataSourceIdentifier: []byte("graphql_datasource.Source"),
 										PostProcessing: resolve.PostProcessingConfiguration{
 											SelectResponseDataPath:   []string{"data", "_entities", "0"},
 											SelectResponseErrorsPath: []string{"errors"},

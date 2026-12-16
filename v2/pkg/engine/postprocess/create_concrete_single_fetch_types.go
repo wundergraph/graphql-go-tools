@@ -96,8 +96,9 @@ func (d *createConcreteSingleFetchTypes) createEntityBatchFetch(fetch *resolve.S
 				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
 			},
 		},
-		DataSource:     fetch.DataSource,
-		PostProcessing: fetch.PostProcessing,
+		DataSource:           fetch.DataSource,
+		DataSourceIdentifier: fetch.DataSourceIdentifier,
+		PostProcessing:       fetch.PostProcessing,
 	}
 }
 
@@ -129,7 +130,8 @@ func (d *createConcreteSingleFetchTypes) createEntityFetch(fetch *resolve.Single
 				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
 			},
 		},
-		DataSource:     fetch.DataSource,
-		PostProcessing: fetch.PostProcessing,
+		DataSource:           fetch.DataSource,
+		DataSourceIdentifier: fetch.DataSourceIdentifier,
+		PostProcessing:       fetch.PostProcessing,
 	}
 }
