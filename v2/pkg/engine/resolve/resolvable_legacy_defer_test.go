@@ -191,311 +191,7 @@ func failingGroup(deferID int) *DeferFetchGroup {
 	}
 }
 
-// legacyKidsResponse builds
-//
-//	{
-//	  items {
-//	    id
-//	    ... @defer(label: "outer") {
-//	      meta { note }   # meta: Meta!
-//	      kids {          # kids: [Item], or [Item!]! when strict
-//	        id
-//	        ... @defer(label: "inner") { rating }
-//	      }
-//	    }
-//	  }
-//	}
-func legacyKidsResponse(data string, strict bool) *GraphQLDeferResponse {
-	return &GraphQLDeferResponse{
-		DeferDescriptors: map[int]DeferDescriptor{
-			1: {ID: 1, Label: "outer", Path: []string{"items"}},
-			2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"items"}},
-		},
-		DeferTree: DeferSequence(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
-		Response: &GraphQLResponse{
-			Info:    deferQueryInfo(),
-			Fetches: simpleFetch(data),
-			Data: &Object{Nullable: true, Fields: []*Field{{
-				Name: []byte("items"),
-				Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{Nullable: true, Fields: []*Field{
-					{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
-					deferredField("meta", 1, &Object{Path: []string{"meta"}, Fields: []*Field{
-						deferredField("note", 1, &String{Path: []string{"note"}, Nullable: true}, nil),
-					}}, nil),
-					deferredField("kids", 1, &Array{Path: []string{"kids"}, Nullable: !strict, Item: &Object{Nullable: !strict, Fields: []*Field{
-						deferredField("id", 1, &String{Path: []string{"id"}}, nil),
-						deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
-					}}}, nil),
-				}}},
-			}}},
-		},
-	}
-}
-
-// legacyMatrixResponse builds
-//
-//	{
-//	  matrix {   # matrix: [[Item]]
-//	    id
-//	    ... @defer(label: "outer") {
-//	      name   # name: String!
-//	      ... @defer(label: "inner") { rating }
-//	    }
-//	  }
-//	}
-//
-// Element matrix[0][1] has no name.
-func legacyMatrixResponse() *GraphQLDeferResponse {
-	return &GraphQLDeferResponse{
-		DeferDescriptors: map[int]DeferDescriptor{
-			1: {ID: 1, Label: "outer", Path: []string{"matrix"}},
-			2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"matrix"}},
-		},
-		DeferTree: DeferSequence(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
-		Response: &GraphQLResponse{
-			Info: deferQueryInfo(),
-			Fetches: simpleFetch(`{
-				"matrix": [
-					[{"id": "1", "name": "N1", "rating": 1}, {"id": "2", "rating": 2}],
-					[{"id": "3", "name": "N3", "rating": 3}]
-				]
-			}`),
-			Data: &Object{Nullable: true, Fields: []*Field{{
-				Name: []byte("matrix"),
-				Value: &Array{Path: []string{"matrix"}, Nullable: true, Item: &Array{Nullable: true, Item: &Object{
-					Nullable: true,
-					Fields: []*Field{
-						{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
-						deferredField("name", 1, &String{Path: []string{"name"}}, nil),
-						deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
-					},
-				}}},
-			}}},
-		},
-	}
-}
-
-// legacySameDeferResponse builds
-//
-//	{
-//	  user {
-//	    name
-//	    info { email }
-//	    ... @defer(label: "d") {
-//	      title            # title: String!, missing in the data
-//	      info { phone }
-//	    }
-//	  }
-//	}
-//
-// info is also selected outside the defer, so the defer has two anchors: user and user.info.
-// The deferred fetch returns an error at user.info.phone.
-func legacySameDeferResponse() *GraphQLDeferResponse {
-	return &GraphQLDeferResponse{
-		DeferDescriptors: map[int]DeferDescriptor{1: {ID: 1, Label: "d", Path: []string{"user"}}},
-		DeferTree: DeferSingle(errorGroup(`{
-			"data": {},
-			"errors": [{"message": "bad phone", "path": ["user", "info", "phone"]}]
-		}`)),
-		Response: &GraphQLResponse{
-			Info:    deferQueryInfo(),
-			Fetches: simpleFetch(`{"user": {"name": "Black", "info": {"email": "e"}}}`),
-			Data: &Object{Nullable: true, Fields: []*Field{{
-				Name: []byte("user"),
-				Value: &Object{Path: []string{"user"}, Nullable: true, Fields: []*Field{
-					{Name: []byte("name"), Value: &String{Path: []string{"name"}}},
-					{Name: []byte("info"), Value: &Object{Path: []string{"info"}, Nullable: true, Fields: []*Field{
-						{Name: []byte("email"), Value: &String{Path: []string{"email"}}},
-						deferredField("phone", 1, &String{Path: []string{"phone"}, Nullable: true}, nil),
-					}}},
-					deferredField("title", 1, &String{Path: []string{"title"}}, nil),
-				}},
-			}}},
-		},
-	}
-}
-
-// legacyDeniedParentResponse builds
-//
-//	{
-//	  item {
-//	    id
-//	    ... @defer(label: "outer") {
-//	      secret {   # secret: Secret!, with an authorization rule
-//	        name
-//	        ... @defer(label: "inner") { code }
-//	      }
-//	      ... @defer(label: "late") { extra }
-//	    }
-//	  }
-//	}
-//
-// late runs after inner.
-func legacyDeniedParentResponse() *GraphQLDeferResponse {
-	info := &FieldInfo{
-		Name:                 "secret",
-		HasAuthorizationRule: true,
-		Source:               TypeFieldSource{IDs: []string{"ds"}, Names: []string{"ds"}},
-	}
-	return &GraphQLDeferResponse{
-		DeferDescriptors: map[int]DeferDescriptor{
-			1: {ID: 1, Label: "outer", Path: []string{"item"}},
-			2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"item", "secret"}},
-			3: {ID: 3, ParentID: 1, Label: "late", Path: []string{"item"}},
-		},
-		DeferTree: DeferSequence(
-			DeferSingle(simpleGroup(1, `{}`)),
-			DeferSingle(simpleGroup(2, `{}`)),
-			DeferSingle(simpleGroup(3, `{}`)),
-		),
-		Response: &GraphQLResponse{
-			Info:    deferQueryInfo(),
-			Fetches: simpleFetch(`{"item": {"id": "1", "secret": {"name": "n", "code": "LEAKED"}, "extra": "x"}}`),
-			Data: &Object{Nullable: true, Fields: []*Field{{
-				Name: []byte("item"),
-				Value: &Object{Path: []string{"item"}, Nullable: true, Fields: []*Field{
-					{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
-					deferredField("secret", 1, &Object{Path: []string{"secret"}, Fields: []*Field{
-						deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, nil),
-						deferredField("code", 2, &String{Path: []string{"code"}, Nullable: true}, nil),
-					}}, info),
-					deferredField("extra", 3, &String{Path: []string{"extra"}, Nullable: true}, nil),
-				}},
-			}}},
-		},
-	}
-}
-
-// legacyHardErrorResponse builds
-//
-//	{
-//	  items {
-//	    id
-//	    ... @defer(label: "outer") {
-//	      name
-//	      ... @defer(label: "inner") { rating }
-//	    }
-//	  }
-//	}
-//
-// The fetch of outer fails with a hard error.
-func legacyHardErrorResponse() *GraphQLDeferResponse {
-	return &GraphQLDeferResponse{
-		DeferDescriptors: map[int]DeferDescriptor{
-			1: {ID: 1, Label: "outer", Path: []string{"items"}},
-			2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"items"}},
-		},
-		DeferTree: DeferSequence(DeferSingle(failingGroup(1)), DeferSingle(simpleGroup(2, `{}`))),
-		Response: &GraphQLResponse{
-			Info:    deferQueryInfo(),
-			Fetches: simpleFetch(`{"items": [{"id": "1", "rating": 1}, {"id": "2", "rating": 2}]}`),
-			Data: &Object{Nullable: true, Fields: []*Field{{
-				Name: []byte("items"),
-				Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{
-					Nullable: true,
-					Fields: []*Field{
-						{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
-						deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, nil),
-						deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
-					},
-				}},
-			}}},
-		},
-	}
-}
-
-// legacyHardErrorAuthResponse builds
-//
-//	{
-//	  items {
-//	    id
-//	    ... @defer(label: "outer") { name code }   # name and code have an authorization rule
-//	  }
-//	}
-//
-// The fetch of outer fails with a hard error. code is already in the data, name is not.
-func legacyHardErrorAuthResponse() *GraphQLDeferResponse {
-	info := func(name string) *FieldInfo {
-		return &FieldInfo{
-			Name:                 name,
-			HasAuthorizationRule: true,
-			Source:               TypeFieldSource{IDs: []string{"ds"}, Names: []string{"ds"}},
-		}
-	}
-	return &GraphQLDeferResponse{
-		DeferDescriptors: map[int]DeferDescriptor{
-			1: {ID: 1, Label: "outer", Path: []string{"items"}},
-		},
-		DeferTree: DeferSingle(failingGroup(1)),
-		Response: &GraphQLResponse{
-			Info:    deferQueryInfo(),
-			Fetches: simpleFetch(`{"items": [{"id": "1", "code": "c1"}, {"id": "2", "code": "c2"}]}`),
-			Data: &Object{Nullable: true, Fields: []*Field{{
-				Name: []byte("items"),
-				Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{
-					Nullable: true,
-					Fields: []*Field{
-						{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
-						deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, info("name")),
-						deferredField("code", 1, &String{Path: []string{"code"}, Nullable: true}, info("code")),
-					},
-				}},
-			}}},
-		},
-	}
-}
-
-// legacyAuthErrorResponse builds
-//
-//	{
-//	  items {
-//	    id
-//	    ... @defer(label: "a") { secret }   # secret has an authorization rule
-//	    ... @defer(label: "b") { score }
-//	  }
-//	}
-//
-// items has three elements. The fetch of b waits until the frame of a is written.
-func legacyAuthErrorResponse() (*GraphQLDeferResponse, *releaseWriter) {
-	info := &FieldInfo{
-		Name:                 "secret",
-		HasAuthorizationRule: true,
-		Source:               TypeFieldSource{IDs: []string{"ds"}, Names: []string{"ds"}},
-	}
-	item := &Object{
-		Nullable: true,
-		Fields: []*Field{
-			{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
-			deferredField("secret", 1, &String{Path: []string{"secret"}, Nullable: true}, info),
-			deferredField("score", 2, &Integer{Path: []string{"score"}, Nullable: true}, nil),
-		},
-	}
-	a, b := simpleGroup(1, `{}`), simpleGroup(2, `{}`)
-	w := &releaseWriter{release: holdGroup(b)}
-	return &GraphQLDeferResponse{
-		DeferDescriptors: map[int]DeferDescriptor{
-			1: {ID: 1, Label: "a", Path: []string{"items"}},
-			2: {ID: 2, Label: "b", Path: []string{"items"}},
-		},
-		DeferTree: DeferParallel(DeferSingle(a), DeferSingle(b)),
-		Response: &GraphQLResponse{
-			Info: deferQueryInfo(),
-			Fetches: simpleFetch(`{
-				"items": [
-					{"id": "1", "secret": "s1", "score": 1},
-					{"id": "2", "secret": "s2", "score": 2},
-					{"id": "3", "secret": "s3", "score": 3}
-				]
-			}`),
-			Data: &Object{Nullable: true, Fields: []*Field{{
-				Name:  []byte("items"),
-				Value: &Array{Path: []string{"items"}, Nullable: true, Item: item},
-			}}},
-		},
-	}, w
-}
-
-// Healthy data: the frames, the labels and the item paths.
+// The shape of the stream: the frames, the labels and the item paths.
 func TestLegacyDefer_Format(t *testing.T) {
 	t.Parallel()
 
@@ -623,10 +319,52 @@ func TestLegacyDefer_Format(t *testing.T) {
 	// An object in a list of lists is an anchor like any other.
 	t.Run("list of lists with a failed object", func(t *testing.T) {
 		t.Parallel()
+		// The operation:
+		//
+		//	{
+		//	  matrix {   # matrix: [[Item]]
+		//	    id
+		//	    ... @defer(label: "outer") {
+		//	      name   # name: String!
+		//	      ... @defer(label: "inner") { rating }
+		//	    }
+		//	  }
+		//	}
+		//
+		// Element matrix[0][1] has no name.
+		response := func() *GraphQLDeferResponse {
+			return &GraphQLDeferResponse{
+				DeferDescriptors: map[int]DeferDescriptor{
+					1: {ID: 1, Label: "outer", Path: []string{"matrix"}},
+					2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"matrix"}},
+				},
+				DeferTree: DeferSequence(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
+				Response: &GraphQLResponse{
+					Info: deferQueryInfo(),
+					Fetches: simpleFetch(`{
+						"matrix": [
+							[{"id": "1", "name": "N1", "rating": 1}, {"id": "2", "rating": 2}],
+							[{"id": "3", "name": "N3", "rating": 3}]
+						]
+					}`),
+					Data: &Object{Nullable: true, Fields: []*Field{{
+						Name: []byte("matrix"),
+						Value: &Array{Path: []string{"matrix"}, Nullable: true, Item: &Array{Nullable: true, Item: &Object{
+							Nullable: true,
+							Fields: []*Field{
+								{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+								deferredField("name", 1, &String{Path: []string{"name"}}, nil),
+								deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+							},
+						}}},
+					}}},
+				},
+			}
+		}
 		t.Run("legacy", func(t *testing.T) {
 			t.Parallel()
 			w := &testDeferWriter{}
-			legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), legacyMatrixResponse(), w)
+			legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), response(), w)
 			legacyAssertFrames(t, w,
 				`{"data": {"matrix": [[{"id": "1"}, {"id": "2"}], [{"id": "3"}]]}, "hasNext": true}`,
 				`{
@@ -661,7 +399,7 @@ func TestLegacyDefer_Format(t *testing.T) {
 		t.Run("v0.2 control", func(t *testing.T) {
 			t.Parallel()
 			w := &testDeferWriter{}
-			legacyRun(t, newResolver(t.Context()), NewContext(context.Background()), legacyMatrixResponse(), w)
+			legacyRun(t, newResolver(t.Context()), NewContext(context.Background()), response(), w)
 			legacyAssertFrames(t, w,
 				`{
 					"data": {"matrix": [[{"id": "1"}, {"id": "2"}], [{"id": "3"}]]},
@@ -997,16 +735,63 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		assert.True(t, w.complete, "the stream did not complete")
 	})
 
+	// kidsResponse builds
+	//
+	//	{
+	//	  items {
+	//	    id
+	//	    ... @defer(label: "outer") {
+	//	      meta { note }   # meta: Meta!
+	//	      kids {          # kids: [Item], or [Item!]! when kidsNonNull
+	//	        id
+	//	        ... @defer(label: "inner") { rating }
+	//	      }
+	//	    }
+	//	  }
+	//	}
+	kidsResponse := func(data string, kidsNonNull bool) *GraphQLDeferResponse {
+		item := &Object{Nullable: true, Fields: []*Field{
+			{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+			deferredField("meta", 1, &Object{Path: []string{"meta"}, Fields: []*Field{
+				deferredField("note", 1, &String{Path: []string{"note"}, Nullable: true}, nil),
+			}}, nil),
+			deferredField("kids", 1, &Array{
+				Path:     []string{"kids"},
+				Nullable: !kidsNonNull,
+				Item: &Object{Nullable: !kidsNonNull, Fields: []*Field{
+					deferredField("id", 1, &String{Path: []string{"id"}}, nil),
+					deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+				}},
+			}, nil),
+		}}
+		return &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{
+				1: {ID: 1, Label: "outer", Path: []string{"items"}},
+				// The planner ends a defer path at the first list, so this is not ["items", "kids"].
+				2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"items"}},
+			},
+			DeferTree: DeferSequence(DeferSingle(simpleGroup(1, `{}`)), DeferSingle(simpleGroup(2, `{}`))),
+			Response: &GraphQLResponse{
+				Info:    deferQueryInfo(),
+				Fetches: simpleFetch(data),
+				Data: &Object{Nullable: true, Fields: []*Field{{
+					Name:  []byte("items"),
+					Value: &Array{Path: []string{"items"}, Nullable: true, Item: item},
+				}}},
+			},
+		}
+	}
+
 	// In the inner frame, the bad spot of a failed outer item ends the walk of that object or list.
-	// Kids after it get no inner item.
+	// Kids after it get no inner item. Kids before the bad spot keep their inner items.
 	t.Run("bad spot below a failed item", func(t *testing.T) {
 		t.Parallel()
 		cases := []struct {
 			name, data, err string
-			strict          bool
+			kidsNonNull     bool
 		}{
 			{
-				name: "null non-null field before kids",
+				name: "meta is null",
 				data: `{
 					"items": [
 						{"id": "1", "meta": {"note": "m1"}, "kids": [{"id": "11", "rating": 11}]},
@@ -1019,7 +804,7 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 				}`,
 			},
 			{
-				name: "null element in a non-null list",
+				name: "a kid is null",
 				data: `{
 					"items": [
 						{"id": "1", "meta": {"note": "m1"}, "kids": [{"id": "11", "rating": 11}]},
@@ -1030,14 +815,14 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 					"message": "Cannot return null for non-nullable field 'Query.items.kids'.",
 					"path": ["items", 1, "kids", 0]
 				}`,
-				strict: true,
+				kidsNonNull: true,
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				w := &testDeferWriter{}
-				legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), legacyKidsResponse(tc.data, tc.strict), w)
+				legacyRun(t, newResolver(t.Context()), newLegacyDeferContext(), kidsResponse(tc.data, tc.kidsNonNull), w)
 				legacyAssertFrames(t, w,
 					`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
 					`{
@@ -1060,12 +845,52 @@ func TestLegacyDefer_NullBubble(t *testing.T) {
 		}
 	})
 
+	// twoAnchorResponse builds
+	//
+	//	{
+	//	  user {
+	//	    name
+	//	    info { email }
+	//	    ... @defer(label: "d") {
+	//	      title            # title: String!, missing in the data
+	//	      info { phone }
+	//	    }
+	//	  }
+	//	}
+	//
+	// info is also selected outside the defer, so the defer has two anchors: user and user.info.
+	// The deferred fetch returns an error at user.info.phone.
+	twoAnchorResponse := func() *GraphQLDeferResponse {
+		return &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{1: {ID: 1, Label: "d", Path: []string{"user"}}},
+			DeferTree: DeferSingle(errorGroup(`{
+				"data": {},
+				"errors": [{"message": "bad phone", "path": ["user", "info", "phone"]}]
+			}`)),
+			Response: &GraphQLResponse{
+				Info:    deferQueryInfo(),
+				Fetches: simpleFetch(`{"user": {"name": "Black", "info": {"email": "e"}}}`),
+				Data: &Object{Nullable: true, Fields: []*Field{{
+					Name: []byte("user"),
+					Value: &Object{Path: []string{"user"}, Nullable: true, Fields: []*Field{
+						{Name: []byte("name"), Value: &String{Path: []string{"name"}}},
+						{Name: []byte("info"), Value: &Object{Path: []string{"info"}, Nullable: true, Fields: []*Field{
+							{Name: []byte("email"), Value: &String{Path: []string{"email"}}},
+							deferredField("phone", 1, &String{Path: []string{"phone"}, Nullable: true}, nil),
+						}}},
+						deferredField("title", 1, &String{Path: []string{"title"}}, nil),
+					}},
+				}}},
+			},
+		}
+	}
+
 	// The item at user.info is dropped under the failed item at user.
 	// Its errors go on user, after the errors of user.
 	t.Run("nested item of the same defer under a failed item", func(t *testing.T) {
 		t.Parallel()
 		w := &testDeferWriter{}
-		legacyRun(t, passThroughResolver(t), newLegacyDeferContext(), legacySameDeferResponse(), w)
+		legacyRun(t, passThroughResolver(t), newLegacyDeferContext(), twoAnchorResponse(), w)
 		legacyAssertFrames(t, w,
 			`{"data": {"user": {"name": "Black", "info": {"email": "e"}}}, "hasNext": true}`,
 			`{
@@ -1294,14 +1119,56 @@ func TestLegacyDefer_FailedFetch(t *testing.T) {
 		)
 	})
 
-	// Each item gets a copy of the hard error and renders from the data; the nested defer is cancelled.
+	// nestedResponse builds
+	//
+	//	{
+	//	  items {
+	//	    id
+	//	    ... @defer(label: "outer") {
+	//	      name
+	//	      ... @defer(label: "inner") { rating }
+	//	    }
+	//	  }
+	//	}
+	//
+	// The fetch of outer is from "ds", so a rate limiter on "ds" fails it.
+	nestedResponse := func() *GraphQLDeferResponse {
+		return &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{
+				1: {ID: 1, Label: "outer", Path: []string{"items"}},
+				2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"items"}},
+			},
+			DeferTree: DeferSequence(
+				DeferSingle(failingGroup(1)),
+				DeferSingle(simpleGroup(2, `{}`)),
+			),
+			Response: &GraphQLResponse{
+				Info:    deferQueryInfo(),
+				Fetches: simpleFetch(`{"items": [{"id": "1", "rating": 1}, {"id": "2", "rating": 2}]}`),
+				Data: &Object{Nullable: true, Fields: []*Field{{
+					Name: []byte("items"),
+					Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{
+						Nullable: true,
+						Fields: []*Field{
+							{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+							deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, nil),
+							deferredField("rating", 2, &Integer{Path: []string{"rating"}, Nullable: true}, nil),
+						},
+					}},
+				}}},
+			},
+		}
+	}
+
+	// Each item gets a copy of the hard error at its own path and still sends its data.
+	// The nested defer is cancelled.
 	t.Run("hard error with a nested defer", func(t *testing.T) {
 		t.Parallel()
 		ctx := newLegacyDeferContext()
 		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
 		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
 		w := &testDeferWriter{}
-		legacyRun(t, newResolver(t.Context()), ctx, legacyHardErrorResponse(), w)
+		legacyRun(t, newResolver(t.Context()), ctx, nestedResponse(), w)
 		legacyAssertFrames(t, w,
 			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
 			`{
@@ -1327,8 +1194,9 @@ func TestLegacyDefer_FailedFetch(t *testing.T) {
 	// The hard error of a frame is not kept for the next frame.
 	t.Run("hard error then a healthy sibling", func(t *testing.T) {
 		t.Parallel()
-		response := legacyHardErrorResponse()
-		// inner becomes a sibling of outer. Its fetch waits until the frame of outer is written.
+		response := nestedResponse()
+		// The response is made flat: inner becomes a sibling of outer.
+		// Its fetch waits until the frame of outer is written.
 		response.DeferDescriptors[2] = DeferDescriptor{ID: 2, Label: "sibling", Path: []string{"items"}}
 		sibling := simpleGroup(2, `{}`)
 		w := &releaseWriter{release: holdGroup(sibling)}
@@ -1366,18 +1234,63 @@ func TestLegacyDefer_FailedFetch(t *testing.T) {
 		)
 	})
 
+	// authFieldsResponse builds
+	//
+	//	{
+	//	  items {
+	//	    id
+	//	    ... @defer(label: "outer") { name code }   # name and code have an authorization rule
+	//	  }
+	//	}
+	//
+	// The fetch of outer is from "ds", so a rate limiter on "ds" fails it.
+	// code is already in the data, name is not.
+	authFieldsResponse := func() *GraphQLDeferResponse {
+		info := func(name string) *FieldInfo {
+			return &FieldInfo{
+				Name:                 name,
+				HasAuthorizationRule: true,
+				Source:               TypeFieldSource{IDs: []string{"ds"}, Names: []string{"ds"}},
+			}
+		}
+		return &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{
+				1: {ID: 1, Label: "outer", Path: []string{"items"}},
+			},
+			DeferTree: DeferSingle(failingGroup(1)),
+			Response: &GraphQLResponse{
+				Info:    deferQueryInfo(),
+				Fetches: simpleFetch(`{"items": [{"id": "1", "code": "c1"}, {"id": "2", "code": "c2"}]}`),
+				Data: &Object{Nullable: true, Fields: []*Field{{
+					Name: []byte("items"),
+					Value: &Array{Path: []string{"items"}, Nullable: true, Item: &Object{
+						Nullable: true,
+						Fields: []*Field{
+							{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+							deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, info("name")),
+							deferredField("code", 1, &String{Path: []string{"code"}, Nullable: true}, info("code")),
+						},
+					}},
+				}}},
+			},
+		}
+	}
+
 	// After a failed fetch, a field without a value is not authorized:
 	// name has no value, so its authorizer error never happens.
-	// A field with a value is still authorized: code is denied once and stays null.
+	// A field with a value is still authorized: code is denied once and is sent as null.
+	// The item carries only the hard error, not the error of the denial.
 	t.Run("hard error does not authorize the fields the fetch did not load", func(t *testing.T) {
 		t.Parallel()
-		auth := &countingAuthorizer{deferTestAuthorizer: deferTestAuthorizer{errOnField: "name", denyOnField: "code"}}
+		auth := &countingAuthorizer{
+			deferTestAuthorizer: deferTestAuthorizer{errOnField: "name", denyOnField: "code"},
+		}
 		ctx := newLegacyDeferContext()
 		ctx.RateLimitOptions = RateLimitOptions{Enable: true}
 		ctx.SetRateLimiter(&deferTestRateLimiter{errOnDataSourceID: "ds"})
 		ctx.SetAuthorizer(auth)
 		w := &testDeferWriter{}
-		legacyRun(t, newResolver(t.Context()), ctx, legacyHardErrorAuthResponse(), w)
+		legacyRun(t, newResolver(t.Context()), ctx, authFieldsResponse(), w)
 		legacyAssertFrames(t, w,
 			`{"data": {"items": [{"id": "1"}, {"id": "2"}]}, "hasNext": true}`,
 			`{
@@ -1406,7 +1319,59 @@ func TestLegacyDefer_FailedFetch(t *testing.T) {
 func TestLegacyDefer_Authorization(t *testing.T) {
 	t.Parallel()
 
-	// No walk goes into the denied field, so inner sends no data.
+	// secretResponse builds
+	//
+	//	{
+	//	  item {
+	//	    id
+	//	    ... @defer(label: "outer") {
+	//	      secret {   # secret: Secret!, with an authorization rule
+	//	        name
+	//	        ... @defer(label: "inner") { code }
+	//	      }
+	//	      ... @defer(label: "late") { extra }
+	//	    }
+	//	  }
+	//	}
+	//
+	// late runs after inner, to keep the order of the frames fixed.
+	secretResponse := func() *GraphQLDeferResponse {
+		info := &FieldInfo{
+			Name:                 "secret",
+			HasAuthorizationRule: true,
+			Source:               TypeFieldSource{IDs: []string{"ds"}, Names: []string{"ds"}},
+		}
+		return &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{
+				1: {ID: 1, Label: "outer", Path: []string{"item"}},
+				2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"item", "secret"}},
+				3: {ID: 3, ParentID: 1, Label: "late", Path: []string{"item"}},
+			},
+			DeferTree: DeferSequence(
+				DeferSingle(simpleGroup(1, `{}`)),
+				DeferSingle(simpleGroup(2, `{}`)),
+				DeferSingle(simpleGroup(3, `{}`)),
+			),
+			Response: &GraphQLResponse{
+				Info:    deferQueryInfo(),
+				Fetches: simpleFetch(`{"item": {"id": "1", "secret": {"name": "n", "code": "LEAKED"}, "extra": "x"}}`),
+				Data: &Object{Nullable: true, Fields: []*Field{{
+					Name: []byte("item"),
+					Value: &Object{Path: []string{"item"}, Nullable: true, Fields: []*Field{
+						{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+						deferredField("secret", 1, &Object{Path: []string{"secret"}, Fields: []*Field{
+							deferredField("name", 1, &String{Path: []string{"name"}, Nullable: true}, nil),
+							deferredField("code", 2, &String{Path: []string{"code"}, Nullable: true}, nil),
+						}}, info),
+						deferredField("extra", 3, &String{Path: []string{"extra"}, Nullable: true}, nil),
+					}},
+				}}},
+			},
+		}
+	}
+
+	// secret is non-null and denied, so outer fails.
+	// No walk goes into the denied field, so inner sends an empty frame and code does not leak.
 	// No walk nulls item either, so late keeps its item.
 	t.Run("child defer under a denied field", func(t *testing.T) {
 		t.Parallel()
@@ -1415,7 +1380,7 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 			ctx := newLegacyDeferContext()
 			ctx.SetAuthorizer(&deferTestAuthorizer{denyOnField: "secret"})
 			w := &testDeferWriter{}
-			legacyRun(t, newResolver(t.Context()), ctx, legacyDeniedParentResponse(), w)
+			legacyRun(t, newResolver(t.Context()), ctx, secretResponse(), w)
 			for i, p := range w.payloads {
 				assert.NotContains(t, p, "LEAKED", "frame %d", i)
 			}
@@ -1448,7 +1413,7 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 			ctx := newLegacyDeferContext()
 			ctx.SetAuthorizer(&deferTestAuthorizer{})
 			w := &testDeferWriter{}
-			legacyRun(t, newResolver(t.Context()), ctx, legacyDeniedParentResponse(), w)
+			legacyRun(t, newResolver(t.Context()), ctx, secretResponse(), w)
 			legacyAssertFrames(t, w,
 				`{"data": {"item": {"id": "1"}}, "hasNext": true}`,
 				`{
@@ -1464,12 +1429,61 @@ func TestLegacyDefer_Authorization(t *testing.T) {
 		})
 	})
 
+	// siblingsResponse builds
+	//
+	//	{
+	//	  items {
+	//	    id
+	//	    ... @defer(label: "a") { secret }   # secret has an authorization rule
+	//	    ... @defer(label: "b") { score }
+	//	  }
+	//	}
+	//
+	// items has three elements. The fetch of b waits until the frame of a is written.
+	siblingsResponse := func() (*GraphQLDeferResponse, *releaseWriter) {
+		info := &FieldInfo{
+			Name:                 "secret",
+			HasAuthorizationRule: true,
+			Source:               TypeFieldSource{IDs: []string{"ds"}, Names: []string{"ds"}},
+		}
+		item := &Object{
+			Nullable: true,
+			Fields: []*Field{
+				{Name: []byte("id"), Value: &String{Path: []string{"id"}}},
+				deferredField("secret", 1, &String{Path: []string{"secret"}, Nullable: true}, info),
+				deferredField("score", 2, &Integer{Path: []string{"score"}, Nullable: true}, nil),
+			},
+		}
+		a, b := simpleGroup(1, `{}`), simpleGroup(2, `{}`)
+		w := &releaseWriter{release: holdGroup(b)}
+		return &GraphQLDeferResponse{
+			DeferDescriptors: map[int]DeferDescriptor{
+				1: {ID: 1, Label: "a", Path: []string{"items"}},
+				2: {ID: 2, Label: "b", Path: []string{"items"}},
+			},
+			DeferTree: DeferParallel(DeferSingle(a), DeferSingle(b)),
+			Response: &GraphQLResponse{
+				Info: deferQueryInfo(),
+				Fetches: simpleFetch(`{
+					"items": [
+						{"id": "1", "secret": "s1", "score": 1},
+						{"id": "2", "secret": "s2", "score": 2},
+						{"id": "3", "secret": "s3", "score": 3}
+					]
+				}`),
+				Data: &Object{Nullable: true, Fields: []*Field{{
+					Name:  []byte("items"),
+					Value: &Array{Path: []string{"items"}, Nullable: true, Item: item},
+				}}},
+			},
+		}, w
+	}
+
 	// An authorizer error fails every item of a, goes on item 0, and the authorizer runs once.
 	// The anchors stay in the data, so b keeps all three items.
-	// a and b run in parallel: a panic in a group stops the binary.
 	t.Run("authorizer error over three items", func(t *testing.T) {
 		t.Parallel()
-		response, w := legacyAuthErrorResponse()
+		response, w := siblingsResponse()
 		auth := &countingAuthorizer{deferTestAuthorizer: deferTestAuthorizer{errOnField: "secret"}}
 		ctx := newLegacyDeferContext()
 		ctx.SetAuthorizer(auth)
