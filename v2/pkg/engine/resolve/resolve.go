@@ -96,6 +96,7 @@ type Resolver struct {
 	resolveArenaPool   *arena.Pool
 	responseBufferPool responseBufferPool
 	loaderPool         chan *Loader
+	parallelLoaders    parallelLoaderPool
 	rowDecoders        chan *astjson.RowDecoder
 
 	// subgraphRequestSingleFlight is used to de-duplicate subgraph requests
@@ -234,6 +235,9 @@ type ResolverOptions struct {
 }
 
 // New returns a new Resolver. ctx.Done() is used to cancel all active subscriptions and streams.
+// Pooled loaders can keep up to 8 parallel fetch workers each, with at
+// most 32 * min(MaxConcurrency, 64) per resolver. Cancel ctx on shutdown.
+// Otherwise workers can remain for one second after the loader returns to the pool.
 func New(ctx context.Context, options ResolverOptions) *Resolver {
 	// options.Debug = true
 	if options.MaxConcurrency <= 0 {
@@ -312,10 +316,14 @@ func New(ctx context.Context, options ResolverOptions) *Resolver {
 		resolveArenaPool:             arena.NewArenaPool(),
 		responseBufferPool:           responseBufferPool{small: make(chan *bytes.Buffer, min(options.MaxConcurrency, 64))},
 		loaderPool:                   make(chan *Loader, min(options.MaxConcurrency, 64)),
+		parallelLoaders:              parallelLoaderPool{ctx: ctx},
 		rowDecoders:                  make(chan *astjson.RowDecoder, min(options.MaxConcurrency, 64)),
 		subgraphRequestSingleFlight:  NewSingleFlight(options.SubgraphRequestDeduplicationShardCount),
 		inboundRequestSingleFlight:   NewRequestSingleFlight(options.InboundRequestDeduplicationShardCount),
 	}
+	// Allow for parallel defer groups and workers whose loaders were
+	// evicted from sync.Pool but whose idle timers have yet to fire.
+	resolver.parallelLoaders.limit = int32(cap(resolver.loaderPool) * 4 * maxWorkersPerLoader)
 	resolver.maxConcurrency = make(chan struct{}, options.MaxConcurrency)
 	for i := 0; i < options.MaxConcurrency; i++ {
 		resolver.maxConcurrency <- struct{}{}
@@ -374,12 +382,7 @@ func (r *Resolver) loadResponseData(resolvable *Resolvable, response *GraphQLRes
 		resolvable.errors = astjson.DeepCopy(resolvable.astjsonArena, resolvable.errors)
 		resolvable.rows.release()
 	}
-	var loader *Loader
-	select {
-	case loader = <-r.loaderPool:
-	default:
-		loader = NewLoader(r.options, r.allowedErrorExtensionFields, r.allowedErrorFields, r.subgraphRequestSingleFlight, nil, &DataBuffer{}, nil)
-	}
+	loader := r.acquireLoader(response.Fetches)
 	loader.dataBuffer.Set(resolvable.data)
 	loader.jsonArena = resolvable.astjsonArena
 	loader.retainBody = retainBody
@@ -387,7 +390,7 @@ func (r *Resolver) loadResponseData(resolvable *Resolvable, response *GraphQLRes
 		loader.rows = rowProjection{plan: response, pool: r.rowDecoders}
 	}
 	loader.authorization = resolvable.authorization
-	defer r.releaseLoader(loader)
+	defer r.releaseLoader(loader, loader.dataBuffer)
 
 	if err := loader.LoadGraphQLResponseData(resolvable.ctx, response); err != nil {
 		return nil, err
@@ -410,11 +413,66 @@ func (r *Resolver) loadResponseData(resolvable *Resolvable, response *GraphQLRes
 	return loader.responseBody, nil
 }
 
-func (r *Resolver) releaseLoader(loader *Loader) {
+// Keep the workers with their loader. sync.Pool lets parallel requests
+// borrow loaders locally without going through a shared dispatch channel.
+type parallelLoaderPool struct {
+	ctx     context.Context
+	loaders sync.Pool
+	live    atomic.Int32
+	limit   int32
+}
+
+// Only cold starts touch the resolver-wide budget. A discarded sync.Pool
+// entry still counts until its idle timer retires the workers.
+func (p *parallelLoaderPool) reserve() bool {
+	for {
+		n := p.live.Load()
+		if n >= p.limit {
+			return false
+		}
+		if p.live.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func hasParallelFetch(root *FetchTreeNode) bool {
+	return root != nil && (root.Kind == FetchTreeNodeKindParallel ||
+		root.Kind == FetchTreeNodeKindSequence && slices.ContainsFunc(root.ChildNodes, hasParallelFetch))
+}
+
+func (r *Resolver) acquireLoader(root *FetchTreeNode) *Loader {
+	parallel := hasParallelFetch(root)
+	if parallel {
+		if l, ok := r.parallelLoaders.loaders.Get().(*Loader); ok {
+			return l
+		}
+	} else {
+		select {
+		case l := <-r.loaderPool:
+			return l
+		default:
+		}
+	}
+	l := NewLoader(r.options, r.allowedErrorExtensionFields, r.allowedErrorFields, r.subgraphRequestSingleFlight, nil, &DataBuffer{}, nil)
+	if parallel {
+		l.workerPool = &r.parallelLoaders
+	}
+	return l
+}
+
+func (r *Resolver) releaseLoader(loader *Loader, private *DataBuffer) {
+	// Deferred groups temporarily replace the loader's private buffer.
+	loader.dataBuffer = private
 	loader.Free()
 	loader.dataBuffer.Set(nil)
 	loader.authorization = nil
 	loader.jsonArena = nil
+	if pool := loader.workerPool; pool != nil {
+		loader.parkWorkers()
+		pool.loaders.Put(loader)
+		return
+	}
 	select {
 	case r.loaderPool <- loader:
 	default:
@@ -643,11 +701,6 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 		return nil, err
 	}
 
-	// The DataBuffer wraps the base tree produced by Init. The loader and every
-	// defer group merge into it.
-	db := &DataBuffer{data: resolvable.data}
-	loader := NewLoader(r.options, r.allowedErrorExtensionFields, r.allowedErrorFields, r.subgraphRequestSingleFlight, resolveArena.Arena, db, authorization)
-
 	if !ctx.ExecutionOptions.SkipLoader {
 		// Pre-fetch field authorization: seed the batch decisions before the initial fetch, so denied
 		// fields are skipped/nulled during the initial and deferred renders, matching the
@@ -657,21 +710,10 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 			return nil, err
 		}
 
-		loader.Init(ctx, response.Response.Info)
-
-		// fetch initial response
-		if err := loader.ResolveFetchNode(response.Response.Fetches); err != nil {
-			loader.appendSubgraphErrorsToContext()
+		// Return the initial loader before rendering so deferred groups can reuse it.
+		if err := r.loadResponse(resolvable, response.Response); err != nil {
 			return nil, err
 		}
-
-		loader.appendSubgraphErrorsToContext()
-
-		// Inject loader output before the initial defer render.
-		resolvable.data = loader.dataBuffer.Get()
-		resolvable.errors = loader.errors
-		resolvable.subgraphExtensions = loader.subgraphExtensions
-		resolvable.skipValueCompletion = loader.skipValueCompletion
 
 		resolvable.deferMode = true
 		resolvable.currentDefer = nil
@@ -712,7 +754,7 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 				dc := &deferContext{
 					response:   response,
 					info:       response.Response.Info,
-					db:         db,
+					db:         &DataBuffer{data: resolvable.data},
 					resolvable: resolvable,
 					writer:     writer,
 					arena:      resolveArena.Arena,
@@ -795,8 +837,8 @@ func (dc *deferContext) flush(ctx context.Context, final bool) error {
 // the pending entries for its direct children whose anchor survived, and returns
 // those live child ids so the caller can schedule exactly them.
 //
-// Each defer group gets its OWN Loader (via NewLoader) sharing only the parent
-// DataBuffer; the render phase is serialised by db.Lock(). Network I/O via
+// Each defer group borrows its own Loader and shares the parent DataBuffer.
+// The render phase is serialised by db.Lock(). Network I/O via
 // ResolveFetchNode runs before the lock, allowing sibling defer fetches to overlap.
 func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *DeferFetchGroup) (map[int]DeferDescriptor, error) {
 	// FETCH PHASE — runs outside the DataBuffer lock.
@@ -805,7 +847,9 @@ func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *Def
 	// the arena only in its prepare and merge phases, both of which hold
 	// dc.db.Lock(), and the off-lock network phase allocates nothing from it. The
 	// lock therefore serialises every arena allocation across all groups.
-	groupLoader := NewLoader(r.options, r.allowedErrorExtensionFields, r.allowedErrorFields, r.subgraphRequestSingleFlight, dc.arena, dc.db, nil)
+	groupLoader := r.acquireLoader(group.Fetches)
+	defer r.releaseLoader(groupLoader, groupLoader.dataBuffer)
+	groupLoader.jsonArena, groupLoader.dataBuffer = dc.arena, dc.db
 	groupLoader.Init(ctx, dc.info) // fresh taintedObjs; errors=nil
 
 	fetchErr := groupLoader.ResolveFetchNode(group.Fetches)
