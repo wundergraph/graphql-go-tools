@@ -66,6 +66,7 @@ type fieldHint struct {
 }
 
 type fieldHints struct {
+	layout   *rowLayout
 	fields   []fieldHint
 	typeName int // Index of the __typename path, or -1 when absent.
 }
@@ -118,6 +119,23 @@ func (r *Resolvable) appendFastObject(dst []byte, obj *Object, value *astjson.Va
 	}
 	var typeValue *astjson.Value
 	if hints != nil && hints.lookup(row) {
+		// Layouts exclude type conditions and __typename. A full key
+		// match proves there is no extra __typename to check.
+		if hints.layout != nil {
+			for i, prefix := range hints.layout.prefixes {
+				dst = append(dst, prefix...)
+				v := hints.fields[i].value
+				if v.Type() == hints.layout.fields[i].Kind {
+					dst = v.MarshalTo(dst)
+					continue
+				}
+				dst = r.appendFastValue(dst, obj.Fields[i].Value, v)
+				if dst == nil {
+					return nil
+				}
+			}
+			return append(dst, '}')
+		}
 		// An exact match also proves the absence of an unselected __typename.
 		if hints.typeName >= 0 {
 			typeValue = hints.fields[hints.typeName].value
@@ -209,7 +227,7 @@ func (r *Resolvable) appendFastValue(dst []byte, node Node, value *astjson.Value
 		if value.Type() != astjson.TypeArray {
 			return nil
 		}
-		return r.appendFastArray(dst, n.Item, value.GetArray())
+		return r.appendFastArray(dst, n.Item, value)
 	case *String:
 		if value.Type() != astjson.TypeString || n.IsTypeName && len(r.renameTypeNames) != 0 {
 			return nil
@@ -234,12 +252,30 @@ func (r *Resolvable) appendFastValue(dst []byte, node Node, value *astjson.Value
 	return value.MarshalTo(dst)
 }
 
-func (r *Resolvable) appendFastArray(dst []byte, item Node, values []*astjson.Value) []byte {
+func (r *Resolvable) appendFastArray(dst []byte, item Node, array *astjson.Value) []byte {
+	// Another selection can request different fields from the same list.
+	// Element access (including an entity merge) invalidates the range.
+	var layout *rowLayout
+	if r.rows.plan != nil {
+		layout = r.rows.plan.rows.forItem(item)
+		if layout != nil && r.rows.decoder != nil {
+			if out, ok := array.AppendRows(dst, layout.matcher); ok {
+				return out
+			}
+		}
+	}
+	values := array.GetArray()
+	if layout != nil && r.rows.decoder != nil && len(values) >= 128 {
+		// A short list (including an empty sibling) shouldn't prevent
+		// projection. Back off for 15 large bodies after a sizable miss.
+		r.rows.plan.rows.skip.Store(15)
+	}
 	var hints fieldHints
 	obj, ok := item.(*Object)
 	if ok && len(values) > 1 {
 		var buf [32]fieldHint
 		hints = obj.prepareFieldHints(buf[:])
+		hints.layout = layout
 	}
 	dst = append(dst, '[')
 	for i, value := range values {

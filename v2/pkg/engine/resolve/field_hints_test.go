@@ -162,12 +162,12 @@ func (n *countedFieldPath) NodePath() []string {
 func TestSinglePassListPathReads(t *testing.T) {
 	field := &countedFieldPath{Node: &Scalar{Path: []string{"code"}}}
 	obj := &Object{Fields: []*Field{{Name: []byte("id"), Value: field}}}
-	rows := astjson.MustParse(`[{"code":1},{"extra":true,"code":2},{"code":3}]`).GetArray()
+	rows := astjson.MustParse(`[{"code":1},{"extra":true,"code":2},{"code":3}]`)
 	r := NewResolvable(nil, ResolvableOptions{})
 	got := r.appendFastArray(nil, obj, rows)
 	require.Equal(t, `[{"id":1},{"id":2},{"id":3}]`, string(got))
 	require.Equal(t, 2, field.reads, "the plan and the row with an extra key each need the path once")
 	field.reads = 0
-	require.Equal(t, `[{"id":2}]`, string(r.appendFastArray(nil, obj, rows[1:2])))
+	require.Equal(t, `[{"id":2}]`, string(r.appendFastArray(nil, obj, astjson.MustParse(`[{"extra":true,"code":2}]`))))
 	require.Equal(t, 1, field.reads)
 }
