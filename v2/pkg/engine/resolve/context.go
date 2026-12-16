@@ -70,10 +70,11 @@ type Context struct {
 	// GetDeduplicationData is called after the leader of an inbound singleflight request
 	// finishes resolving. It extracts data from the leader's context (e.g. accumulated
 	// response headers) that should be shared with all follower requests.
-	// The returned value is stored on the InflightRequest and passed to each follower's
-	// SetDeduplicationData callback before the follower writes its response.
+	// The leader hands the returned value to its followers with its result.
+	// Each follower passes it to its SetDeduplicationData callback before it writes its response.
 	// Use SetDeduplicationCallbacks to set both callbacks with type safety.
 	GetDeduplicationData func(ctx context.Context) any
+
 	// SetDeduplicationData is called for each follower of an inbound singleflight request,
 	// before the response body is written to the client. The data argument is the value
 	// returned by the leader's GetDeduplicationData call.

@@ -2,7 +2,6 @@ package resolve
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"regexp"
 
@@ -10,6 +9,7 @@ import (
 
 	"github.com/wundergraph/astjson"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/pool"
 )
@@ -90,8 +90,12 @@ func (f *SubscriptionFieldFilter) SkipEvent(ctx *Context, data []byte) (bool, er
 		return false, nil
 	}
 
-	expected, expectedDataType, _, _err := jsonparser.Get(data, f.FieldPath...)
-	if _err != nil {
+	expected, expectedDataType, _, err := jsonparser.Get(data, f.FieldPath...)
+	if err != nil {
+		return true, nil
+	}
+	expected, err = escape.JSONValueBytes(expected, expectedDataType)
+	if err != nil {
 		return true, nil
 	}
 
@@ -113,11 +117,12 @@ func (f *SubscriptionFieldFilter) SkipEvent(ctx *Context, data []byte) (bool, er
 			// When more than one segment is used, we always byte-compare the values because two segments
 			// are concatenated, and the type is always a string.
 			if len(f.Values[i].Segments) == 1 {
+				segment := f.Values[i].Segments[0]
 				var valueType jsonparser.ValueType
 
-				switch f.Values[i].Segments[0].SegmentType {
+				switch segment.SegmentType {
 				case VariableSegmentType:
-					value := ctx.VariablesView().Get(f.Values[i].Segments[0].VariableSourcePath...)
+					value := ctx.VariablesView().Get(segment.VariableSourcePath...)
 					if value == nil {
 						return true, nil
 					}
@@ -138,7 +143,7 @@ func (f *SubscriptionFieldFilter) SkipEvent(ctx *Context, data []byte) (bool, er
 						return true, nil
 					}
 				case StaticSegmentType:
-					_, valueType, _, err = jsonparser.Get(f.Values[i].Segments[0].Data)
+					_, valueType, _, err = jsonparser.Get(segment.Data)
 					if err != nil {
 						return true, nil
 					}
@@ -148,43 +153,21 @@ func (f *SubscriptionFieldFilter) SkipEvent(ctx *Context, data []byte) (bool, er
 					return true, nil
 				}
 
-				// Short circuit if the types are the same we can compare the bytes directly
-				if expectedDataType == valueType {
-					if bytes.Equal(expected, actualRawBytes) {
-						return false, nil
+				if valueType == jsonparser.String && (segment.SegmentType == StaticSegmentType ||
+					segment.Renderer != nil && segment.Renderer.GetKind() != VariableRendererKindPlain) {
+					value, kind, end, err := jsonparser.Get(actualRawBytes)
+					if err == nil && kind == jsonparser.String && len(bytes.TrimSpace(actualRawBytes[end:])) == 0 {
+						actualRawBytes, err = escape.JSONValueBytes(value, kind)
+						if err != nil {
+							return true, nil
+						}
 					}
 				}
-
-				// The event data must be stringified to match against the stringified expected value
-				// This is only necessary when the expected value is a string because all other types
-				// are already the JSON representation of the actual value. Examples:
-				// String: "foo" -> JSON: "\"foo\""
-				// Boolean: true -> JSON: "true"
-				// Number: 42 -> JSON: "42"
-				// Null: null -> JSON: "null"
-				if expectedDataType == jsonparser.String {
-					expected, err = json.Marshal(string(expected))
-					if err != nil {
-						return true, err
-					}
-				}
-
-				if bytes.Equal(expected, actualRawBytes) {
-					return false, nil
-				}
-
-				// Make sure we checked all values
-				continue
-			} else {
-				// If we have more than one segment we always compare the bytes
-				// because the segments are concatenated and the type is always a string
-				if bytes.Equal(expected, actualRawBytes) {
-					return false, nil
-				}
-
-				// Make sure we checked all values
-				continue
 			}
+			if bytes.Equal(expected, actualRawBytes) {
+				return false, nil
+			}
+			continue
 		}
 		// check if the actual value contains an array, e.g. [1, 2, 3] or ["a", "b", "c"]
 		// if it does, explode the array values into multiple values and compare each one
@@ -204,9 +187,13 @@ func (f *SubscriptionFieldFilter) SkipEvent(ctx *Context, data []byte) (bool, er
 		}
 		arrayValue := matches[0][0]
 		arrayMatch := false
-		_, _ = jsonparser.ArrayEach(arrayValue, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
+		_, _ = jsonparser.ArrayEach(arrayValue, func(value []byte, dataType jsonparser.ValueType, _ int, err error) {
 			// type must match
-			if expectedDataType != dataType {
+			if err != nil || expectedDataType != dataType {
+				return
+			}
+			value, err = escape.JSONValueBytes(value, dataType)
+			if err != nil {
 				return
 			}
 			replaced := bytes.Replace(actualRawBytes, matches[0][0], value, 1)
