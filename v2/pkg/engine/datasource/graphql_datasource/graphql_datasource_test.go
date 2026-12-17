@@ -8971,6 +8971,40 @@ func TestLoadFiles(t *testing.T) {
 
 	})
 
+	t.Run("file stays on disk for a later fetch", func(t *testing.T) {
+		queryString := `mutation($file: Upload!){singleUpload(file: $file)}`
+		variableString := `{"file":null}`
+		fileName := uuid.NewString()
+		fileContent := "hello"
+
+		var requests int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			_, _ = io.Copy(io.Discard, r.Body)
+			_, _ = fmt.Fprint(w, `{"data":{"singleUpload":true}}`)
+		}))
+		defer ts.Close()
+
+		dir := t.TempDir()
+		f, err := os.CreateTemp(dir, fileName)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(f.Name(), []byte(fileContent), 0644))
+
+		input := httpclient.SetInputURL(nil, []byte(ts.URL))
+		input = httpclient.SetInputBodyWithPath(input, []byte(variableString), "variables")
+		input = httpclient.SetInputBodyWithPath(input, []byte(queryString), "query")
+		uploads := []*httpclient.FileUpload{httpclient.NewFileUpload(f.Name(), fileName, "variables.file")}
+
+		src := &Source{httpClient: &http.Client{}}
+		_, err = src.LoadWithFiles(context.Background(), nil, input, uploads)
+		require.NoError(t, err)
+		_, err = os.Stat(f.Name())
+		require.NoError(t, err)
+		_, err = src.LoadWithFiles(context.Background(), nil, input, uploads)
+		require.NoError(t, err)
+		require.Equal(t, 2, requests)
+	})
+
 	t.Run("multiple files", func(t *testing.T) {
 		queryString := `mutation($files: [Upload!]!) { multipleUpload(files: $files)}`
 		variableString := `{"files":[null,null]}`
