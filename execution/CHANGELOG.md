@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.21.0](https://github.com/wundergraph/graphql-go-tools/compare/execution/v1.20.3...execution/v1.21.0) (2026-12-15)
+
+
+### Features
+
+* add OnSubscriptionEnd hook ([#1796](https://github.com/wundergraph/graphql-go-tools/issues/1796)) ([496a0a9](https://github.com/wundergraph/graphql-go-tools/commit/496a0a97f0d2afe7648a617fb36553ac2276119f))
+
+
+### Bug Fixes
+
+* **execution:** follow fragments when detecting introspection queries ([#1832](https://github.com/wundergraph/graphql-go-tools/issues/1832)) ([635b978](https://github.com/wundergraph/graphql-go-tools/commit/635b978d539f01b12c35135a5b7ef8ba8dd3fdbe))
+
 ## [1.20.3](https://github.com/wundergraph/graphql-go-tools/compare/execution/v1.20.2...execution/v1.20.3) (2026-12-07)
 
 

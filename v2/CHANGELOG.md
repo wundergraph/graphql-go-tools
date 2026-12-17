@@ -1,5 +1,35 @@
 # Changelog
 
+## [2.37.1](https://github.com/wundergraph/graphql-go-tools/compare/v2.37.0...v2.37.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **ast:** print nested values through a single print writer ([#1888](https://github.com/wundergraph/graphql-go-tools/issues/1888)) ([e47b3eb](https://github.com/wundergraph/graphql-go-tools/commit/e47b3ebaf3b323ed28ce963b3067874cd2745b7f))
+* **tokenizer:** reset field count outside selection sets only ([#1889](https://github.com/wundergraph/graphql-go-tools/issues/1889)) ([e377d59](https://github.com/wundergraph/graphql-go-tools/commit/e377d59a29891ba74a5628666a870ad5ec8c0b1b))
+
+## [2.37.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.4...v2.37.0) (2026-12-16)
+
+
+### Features
+
+* **plan:** add context provider and context argument metadata ([#1860](https://github.com/wundergraph/graphql-go-tools/issues/1860)) ([9412c6d](https://github.com/wundergraph/graphql-go-tools/commit/9412c6dfd0debaa9797c96d04f29492c28c8e1d5))
+
+## [2.36.4](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.3...v2.36.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* do not fail followers when the leader's client cancels ([7ff6003](https://github.com/wundergraph/graphql-go-tools/commit/7ff6003245d45432fc50f902cce00453532d890b))
+* serve late followers of a deduplicated inbound request ([#1800](https://github.com/wundergraph/graphql-go-tools/issues/1800)) ([f0264fe](https://github.com/wundergraph/graphql-go-tools/commit/f0264fef4b49348b57866e69b2ecd1c0b6e20a1b))
+
+## [2.36.3](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.2...v2.36.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **plan:** saturate unrepresentable operation costs ([#1827](https://github.com/wundergraph/graphql-go-tools/issues/1827)) ([aa1bc47](https://github.com/wundergraph/graphql-go-tools/commit/aa1bc47adacd97c00a83f525bae5ce461f867542))
+
 ## [2.36.2](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.1...v2.36.2) (2026-12-14)
 
 
