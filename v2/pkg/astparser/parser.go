@@ -58,6 +58,7 @@ func ParseGraphqlDocumentBytes(input []byte) (ast.Document, operationreport.Repo
 	return *doc, report
 }
 
+// max level of nesting. 200 is not expected to be reached by realistic queries.
 const maxNestingDepth = 200
 
 // Parser takes a raw input and turns it into an AST
