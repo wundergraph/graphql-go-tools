@@ -56,7 +56,7 @@ type legacyDeferFrame struct {
 	// fetchErrs are the loader errors of the group.
 	fetchErrs []*astjson.Value
 	// hardErr is the error of a failed group fetch; every item gets a copy.
-	// The caller sets it before each frame, so reset keeps it.
+	// The caller sets it before each frame.
 	hardErr error
 	// authErr is the first error returned by the authorizer in this frame.
 	// It fails the frame: every item is written as null, and the first item gets the error.
@@ -80,14 +80,6 @@ type legacyDeferItem struct {
 	errs *astjson.Value
 }
 
-func (f *legacyDeferFrame) reset() {
-	f.items = f.items[:0]
-	f.paths = f.paths[:0]
-	f.dataBuf = nil
-	f.fetchErrs = nil
-	f.authErr = nil
-}
-
 // legacyLookingForAnchors reports whether the walk of a legacy frame is in the anchor search.
 // It is not while walkLegacyItem checks or writes an item.
 func (r *Resolvable) legacyLookingForAnchors() bool {
@@ -100,8 +92,11 @@ func (r *Resolvable) legacyLookingForAnchors() bool {
 // With a hard error, every item gets a copy of it and the loader errors are dropped.
 func (r *Resolvable) startLegacyFrame() {
 	f := &r.legacyFrame
-	f.reset()
+	f.items = f.items[:0]
+	f.paths = f.paths[:0]
 	f.dataBuf = arena.NewArenaBuffer(r.astjsonArena)
+	f.authErr = nil
+	f.fetchErrs = nil
 	if f.hardErr == nil {
 		f.fetchErrs = r.errors.GetArray()
 	}
@@ -178,14 +173,12 @@ func (r *Resolvable) walkLegacyItemFields(obj *Object, value *astjson.Value, fie
 // takeLegacyAuthorizerError takes the authorizer error, keeps the first one in the frame,
 // and reports whether there was one.
 func (r *Resolvable) takeLegacyAuthorizerError() bool {
-	if r.authorizationError == nil {
-		return false
-	}
-	if r.legacyFrame.authErr == nil {
-		r.legacyFrame.authErr = r.authorizationError
-	}
+	err := r.authorizationError
 	r.authorizationError = nil
-	return true
+	if r.legacyFrame.authErr == nil {
+		r.legacyFrame.authErr = err
+	}
+	return err != nil
 }
 
 // printLegacyDeferFrame writes `{"incremental":[...],"hasNext":b}`, or `{"hasNext":b}` with no item.
@@ -215,10 +208,9 @@ func (r *Resolvable) printLegacyDeferFrame(hasNext bool) {
 
 // printLegacyDeferItem writes `{"data":...,"path":[...],"label":"l","errors":[...]}`.
 func (r *Resolvable) printLegacyDeferItem(it *legacyDeferItem) {
-	f := &r.legacyFrame
 	r.printBytes(lBrace)
 	r.printKey(literalData)
-	if it.data != nil && f.authErr == nil {
+	if it.data != nil && r.legacyFrame.authErr == nil {
 		r.printBytes(it.data)
 	} else {
 		r.printBytes(null)

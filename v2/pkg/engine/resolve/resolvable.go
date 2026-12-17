@@ -274,8 +274,7 @@ func (r *Resolvable) Reset() {
 	r.enableDeferRender = false
 	r.deferIncrementalItemWritten = false
 	r.deferItemDataNull = false
-	r.legacyFrame.reset()
-	r.legacyFrame.hardErr = nil
+	r.legacyFrame = legacyDeferFrame{}
 }
 
 // initCostControl prepares typeNameStats collection for this walk when cost control is active.
@@ -1529,10 +1528,7 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 	// we do not search for the other fields when defer is 0 because it is impossible to have non-deferred fields under the deferred parent
 	if r.currentDefer != nil && len(passThroughFields) > 0 {
 		// look for additional nested fields which may have matching defer id
-		filter := walkFieldsFilter{passThroughFields: passThroughFields, passThrough: true, enabled: true}
-		// In the anchor search, an error ends the walk of this object only:
-		// it does not go up to the parent.
-		if r.walkFields(obj, value, parent, filter) && !r.legacyLookingForAnchors() {
+		if r.walkFields(obj, value, parent, walkFieldsFilter{passThroughFields: passThroughFields, passThrough: true, enabled: true}) {
 			return true
 		}
 	}
@@ -1714,7 +1710,8 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 		if err {
 			if r.legacyLookingForAnchors() {
 				// The anchor search nulls nothing: it only leaves this object.
-				return true
+				// The error does not go up to the parent.
+				return false
 			}
 			if r.render() {
 				// Field key already written; complete with null to produce valid JSON.
