@@ -117,6 +117,12 @@ func (i *introspectionVisitor) LeaveObjectTypeDefinition(ref int) {
 	if strings.HasPrefix(i.currentType.Name, "__") {
 		return
 	}
+	// Meta-fields such as __schema are not part of the introspection field
+	// list. An object that only has those still has to report fields as [],
+	// not omit the key. Clients treat a missing key as null.
+	if i.currentType.Fields == nil {
+		i.currentType.Fields = []Field{}
+	}
 	i.data.Schema.AddType(i.currentType)
 }
 
@@ -226,6 +232,9 @@ func (i *introspectionVisitor) EnterInterfaceTypeDefinition(ref int) {
 func (i *introspectionVisitor) LeaveInterfaceTypeDefinition(ref int) {
 	if strings.HasPrefix(i.currentType.Name, "__") {
 		return
+	}
+	if i.currentType.Fields == nil {
+		i.currentType.Fields = []Field{}
 	}
 	i.data.Schema.AddType(i.currentType)
 }
