@@ -233,6 +233,14 @@ func (d *Document) ValueToJSON(value Value) ([]byte, error) {
 
 func (d *Document) PrintValue(value Value, writer io.Writer) error {
 	w := &printWriter{w: writer}
+	d.printValue(value, w)
+	return w.err
+}
+
+// printValue writes value to w. List elements and object field values are
+// written to the same w, so that every byte goes through one Write call, at
+// any nesting depth. It stops after the first write error, which w keeps.
+func (d *Document) printValue(value Value, w *printWriter) {
 	switch value.Kind {
 	case ValueKindBoolean:
 		if d.BooleanValues[value.Ref] {
@@ -278,8 +286,9 @@ func (d *Document) PrintValue(value Value, writer io.Writer) error {
 	case ValueKindList:
 		w.emit(literal.LBRACK)
 		for i, j := range d.ListValues[value.Ref].Refs {
-			if err := d.PrintValue(d.Value(j), w); err != nil {
-				return err
+			d.printValue(d.Value(j), w)
+			if w.err != nil {
+				return
 			}
 			if i != len(d.ListValues[value.Ref].Refs)-1 {
 				w.emit(literal.COMMA)
@@ -292,8 +301,9 @@ func (d *Document) PrintValue(value Value, writer io.Writer) error {
 			w.emit(d.ObjectFieldNameBytes(j))
 			w.emit(literal.COLON)
 			w.emit(literal.SPACE)
-			if err := d.PrintValue(d.ObjectFieldValue(j), w); err != nil {
-				return err
+			d.printValue(d.ObjectFieldValue(j), w)
+			if w.err != nil {
+				return
 			}
 			if i != len(d.ObjectValues[value.Ref].Refs)-1 {
 				w.emit(literal.COMMA)
@@ -303,7 +313,6 @@ func (d *Document) PrintValue(value Value, writer io.Writer) error {
 	case ValueKindEnum:
 		w.emit(d.Input.ByteSlice(d.EnumValues[value.Ref].Name))
 	}
-	return w.err
 }
 
 func (d *Document) PrintValueBytes(value Value, buf []byte) ([]byte, error) {
