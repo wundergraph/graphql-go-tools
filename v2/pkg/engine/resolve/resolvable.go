@@ -381,15 +381,22 @@ func (r *Resolvable) ResolveNode(node Node, data *astjson.Value, out io.Writer) 
 	case *bytes.Buffer, *arena.Buffer:
 		if r.depth == 1 && !r.requiresFieldWalk() && fastPlanEligible(node, r.options.ApolloCompatibilityTruncateFloatValues) {
 			if rendered := r.appendFastNode(r.marshalBuf[:0], node, data); rendered != nil {
-				if cap(rendered) <= maxRetainedResponseSize {
-					r.marshalBuf = rendered
-				}
-				_, err := out.Write(rendered)
-				return err
+				return r.writeVariable(out, rendered)
 			}
 		}
 	}
+	return r.walkVariable(node, data)
+}
 
+func (r *Resolvable) writeVariable(out io.Writer, rendered []byte) error {
+	if cap(rendered) <= maxRetainedResponseSize {
+		r.marshalBuf = rendered
+	}
+	_, err := out.Write(rendered)
+	return err
+}
+
+func (r *Resolvable) walkVariable(node Node, data *astjson.Value) error {
 	hasErrors := r.walkNode(node, data)
 	if hasErrors {
 		return fmt.Errorf("error resolving node")
@@ -400,7 +407,7 @@ func (r *Resolvable) ResolveNode(node Node, data *astjson.Value, out io.Writer) 
 	if hasErrors {
 		return fmt.Errorf("error resolving node: %w", r.printErr)
 	}
-	return nil
+	return r.printErr
 }
 
 func (r *Resolvable) Resolve(ctx context.Context, rootData *Object, fetchTree *FetchTreeNode, out io.Writer) error {

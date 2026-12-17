@@ -167,11 +167,13 @@ func NewResolvableObjectVariable(node *Object) *ResolvableObjectVariable {
 	}
 }
 
+// TemplateSegment freezes eligible entity keys when the planner builds the input template.
+// The variable's own renderer continues to read the mutable selection.
 func (h *ResolvableObjectVariable) TemplateSegment() TemplateSegment {
 	return TemplateSegment{
 		SegmentType:  VariableSegmentType,
 		VariableKind: ResolvableObjectVariableKind,
-		Renderer:     h.Renderer,
+		Renderer:     h.Renderer.planEntityKey(),
 	}
 }
 
