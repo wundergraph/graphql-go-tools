@@ -296,6 +296,16 @@ func RunTestWithVariables(definition, operation, operationName, variables string
 			IncludeUnexported: false,
 			Formatter:         formatterConfig,
 		}
+		// Compare representation selections even when the renderer stores them privately.
+		formatterConfig[reflect.TypeFor[resolve.VariableRenderer]()] = func(r resolve.VariableRenderer) string {
+			switch r.(type) {
+			case *resolve.GraphQLVariableResolveRenderer, json.Marshaler:
+				if printed, err := json.Marshal(r); err == nil {
+					return string(printed)
+				}
+			}
+			return prettyCfg.Sprint(r)
+		}
 
 		exp := prettyCfg.Sprint(expectedPlan)
 		act := prettyCfg.Sprint(actualPlan)

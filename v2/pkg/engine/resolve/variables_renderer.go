@@ -347,7 +347,7 @@ var (
 	_graphQLVariableResolveRendererPool = &sync.Pool{}
 )
 
-func (g *GraphQLVariableResolveRenderer) getResolvable() *Resolvable {
+func getVariableResolvable() *Resolvable {
 	v := _graphQLVariableResolveRendererPool.Get()
 	if v == nil {
 		return NewResolvable(nil, ResolvableOptions{})
@@ -367,7 +367,7 @@ func (g *GraphQLVariableResolveRenderer) RenderVariable(ctx context.Context, dat
 // RenderVariableWithArena may mutate data during null propagation. dataArena must be
 // the arena that owns data, or nil for heap-backed data.
 func (g *GraphQLVariableResolveRenderer) RenderVariableWithArena(ctx context.Context, dataArena arena.Arena, data *astjson.Value, out io.Writer) error {
-	r := g.getResolvable()
+	r := getVariableResolvable()
 	r.astjsonArena = dataArena
 	defer g.putResolvable(r)
 
