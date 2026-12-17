@@ -35,24 +35,38 @@ import (
 // Reasons a context argument test is skipped. When the engine gains one of these
 // capabilities, delete its constant: the compiler then lists the tests to unskip.
 const (
+	skipNoContextPlanning = "the planner does not resolve context arguments yet"
 	skipNoContextValues   = "the engine does not send context values to subgraphs yet"
 	skipNoContextGrouping = "the loader does not split requests by context value yet"
 )
 
-// federationContextSDL is the accounts subgraph: User sets userContext, and
-// Transaction.amountInUserCurrency(isoCode:) reads { isoCode } from it.
+// federationContextSDL is the accounts subgraph. User and Team set userContext, and every
+// Transaction field with an isoCode or locale argument reads it from the nearest of the two.
 const federationContextSDL = `
 	type Query {
 		user: User!
 		users: [User!]!
+		team: Team!
+		# Reaches Transaction with no object that sets userContext on the way.
+		transaction: Transaction!
 	}
 
 	# @context(name: "userContext")
 	type User @key(fields: "id") {
 		id: ID!
-		isoCode: String!
+		isoCode: String
+		locale: String
 		lastTransaction: Transaction!
+		transactions: [Transaction!]!
 		account: Account!
+	}
+
+	# Also sets userContext, so a member's transactions have two enclosing objects that set it.
+	# @context(name: "userContext")
+	type Team {
+		isoCode: String
+		locale: String
+		members: [User!]!
 	}
 
 	type Account {
@@ -64,20 +78,40 @@ const federationContextSDL = `
 		amount: Int!
 		# isoCode: String @fromContext(field: "$userContext { isoCode }")
 		amountInUserCurrency(isoCode: String): Int!
+		# A second field reading the same context.
+		# isoCode: String @fromContext(field: "$userContext { isoCode }")
+		feeInUserCurrency(isoCode: String): Int!
+		# A client argument next to a context argument.
+		# isoCode: String @fromContext(field: "$userContext { isoCode }")
+		convertedAmount(precision: Int, isoCode: String): Int!
+		# Two context arguments on one field.
+		# isoCode: String @fromContext(field: "$userContext { isoCode }")
+		# locale: String @fromContext(field: "$userContext { locale }")
+		formattedAmount(isoCode: String, locale: String): String!
 	}`
 
-// federationContextClientSDL is the client schema for federationContextSDL. It has no isoCode argument.
+// federationContextClientSDL is the client schema for federationContextSDL. It has none of the context arguments.
 const federationContextClientSDL = `
 	type Query {
 		user: User!
 		users: [User!]!
+		team: Team!
+		transaction: Transaction!
 	}
 
 	type User {
 		id: ID!
-		isoCode: String!
+		isoCode: String
+		locale: String
 		lastTransaction: Transaction!
+		transactions: [Transaction!]!
 		account: Account!
+	}
+
+	type Team {
+		isoCode: String
+		locale: String
+		members: [User!]!
 	}
 
 	type Account {
@@ -88,6 +122,9 @@ const federationContextClientSDL = `
 		id: ID!
 		amount: Int!
 		amountInUserCurrency: Int!
+		feeInUserCurrency: Int!
+		convertedAmount(precision: Int): Int!
+		formattedAmount: String!
 	}`
 
 // federationContextEntityQuery is the entity fetch for amountInUserCurrency.
@@ -192,25 +229,71 @@ func federationContextOperation(query string) func(t *testing.T) graphql.Request
 	}
 }
 
-// federationContextAccounts builds the accounts subgraph of federationContextSDL, served at https://accounts/.
-// Building it validates the context configuration, even when the test using it is skipped.
+// federationContextAccounts builds the accounts subgraph of federationContextSDL.
 func federationContextAccounts(t *testing.T, responses map[string]sendResponse) plan.DataSource {
 	t.Helper()
 
-	return mustGraphqlDataSourceConfigurationWithName(t, "accounts", "accounts",
-		mustFactory(t, testConditionalNetHttpClient(t, conditionalTestCase{
-			expectedHost: "accounts",
-			expectedPath: "/",
-			responses:    responses,
-		})),
+	return federationContextDataSource(t, "accounts", federationContextSDL,
 		&plan.DataSourceMetadata{
 			RootNodes: []plan.TypeField{
-				{TypeName: "Query", FieldNames: []string{"user", "users"}},
-				{TypeName: "User", FieldNames: []string{"id", "isoCode", "lastTransaction", "account"}},
-				{TypeName: "Transaction", FieldNames: []string{"id", "amount", "amountInUserCurrency"}},
+				{TypeName: "Query", FieldNames: []string{"user", "users", "team", "transaction"}},
+				{TypeName: "User", FieldNames: []string{"id", "isoCode", "locale", "lastTransaction", "transactions", "account"}},
+				{TypeName: "Transaction", FieldNames: []string{"id", "amount", "amountInUserCurrency", "feeInUserCurrency", "convertedAmount", "formattedAmount"}},
 			},
 			ChildNodes: []plan.TypeField{
+				{TypeName: "Team", FieldNames: []string{"isoCode", "locale", "members"}},
 				{TypeName: "Account", FieldNames: []string{"lastTransaction"}},
+			},
+			FederationMetaData: plan.FederationMetaData{
+				Keys: plan.FederationFieldConfigurations{
+					{TypeName: "User", SelectionSet: "id"},
+					{TypeName: "Transaction", SelectionSet: "id"},
+				},
+				ContextProviders: []plan.ContextProvider{
+					{ContextName: "userContext", Provider: plan.ConcreteContextProvider{TypeName: "User"}},
+					{ContextName: "userContext", Provider: plan.ConcreteContextProvider{TypeName: "Team"}},
+				},
+				ContextArguments: []plan.ContextArgument{
+					federationContextArgument("amountInUserCurrency", "isoCode"),
+					federationContextArgument("feeInUserCurrency", "isoCode"),
+					federationContextArgument("convertedAmount", "isoCode"),
+					federationContextArgument("formattedAmount", "isoCode"),
+					federationContextArgument("formattedAmount", "locale"),
+				},
+			},
+		},
+		responses,
+	)
+}
+
+// federationContextAccountsAndUsers builds two subgraphs: accounts, where User sets userContext but
+// declares isoCode external, and users, which owns User.isoCode.
+func federationContextAccountsAndUsers(t *testing.T, accountsResponses, usersResponses map[string]sendResponse) []plan.DataSource {
+	t.Helper()
+
+	accounts := federationContextDataSource(t, "accounts", `
+		type Query {
+			user: User!
+		}
+
+		# @context(name: "userContext")
+		type User @key(fields: "id") {
+			id: ID!
+			isoCode: String @external
+			lastTransaction: Transaction!
+		}
+
+		type Transaction @key(fields: "id") {
+			id: ID!
+			amount: Int!
+			# isoCode: String @fromContext(field: "$userContext { isoCode }")
+			amountInUserCurrency(isoCode: String): Int!
+		}`,
+		&plan.DataSourceMetadata{
+			RootNodes: []plan.TypeField{
+				{TypeName: "Query", FieldNames: []string{"user"}},
+				{TypeName: "User", FieldNames: []string{"id", "lastTransaction"}, ExternalFieldNames: []string{"isoCode"}},
+				{TypeName: "Transaction", FieldNames: []string{"id", "amount", "amountInUserCurrency"}},
 			},
 			FederationMetaData: plan.FederationMetaData{
 				Keys: plan.FederationFieldConfigurations{
@@ -221,24 +304,66 @@ func federationContextAccounts(t *testing.T, responses map[string]sendResponse) 
 					{ContextName: "userContext", Provider: plan.ConcreteContextProvider{TypeName: "User"}},
 				},
 				ContextArguments: []plan.ContextArgument{
-					{
-						ContextName:      "userContext",
-						TypeName:         "Transaction",
-						FieldName:        "amountInUserCurrency",
-						ArgumentName:     "isoCode",
-						ContextSelection: "{ isoCode }",
-					},
+					federationContextArgument("amountInUserCurrency", "isoCode"),
 				},
 			},
 		},
+		accountsResponses,
+	)
+
+	users := federationContextDataSource(t, "users", `
+		type User @key(fields: "id") {
+			id: ID!
+			isoCode: String
+		}`,
+		&plan.DataSourceMetadata{
+			RootNodes: []plan.TypeField{
+				{TypeName: "User", FieldNames: []string{"id", "isoCode"}},
+			},
+			FederationMetaData: plan.FederationMetaData{
+				Keys: plan.FederationFieldConfigurations{
+					{TypeName: "User", SelectionSet: "id"},
+				},
+			},
+		},
+		usersResponses,
+	)
+
+	return []plan.DataSource{accounts, users}
+}
+
+// federationContextArgument fills Transaction.<field>(<argument>:) with the field of the same
+// name on the nearest enclosing object that sets userContext.
+func federationContextArgument(field, argument string) plan.ContextArgument {
+	return plan.ContextArgument{
+		ContextName:      "userContext",
+		TypeName:         "Transaction",
+		FieldName:        field,
+		ArgumentName:     argument,
+		ContextSelection: "{ " + argument + " }",
+	}
+}
+
+// federationContextDataSource builds a subgraph named name, served at https://<name>/.
+// Building it validates the context configuration, even when the test using it is skipped.
+func federationContextDataSource(t *testing.T, name, sdl string, metadata *plan.DataSourceMetadata, responses map[string]sendResponse) plan.DataSource {
+	t.Helper()
+
+	return mustGraphqlDataSourceConfigurationWithName(t, name, name,
+		mustFactory(t, testConditionalNetHttpClient(t, conditionalTestCase{
+			expectedHost: name,
+			expectedPath: "/",
+			responses:    responses,
+		})),
+		metadata,
 		mustConfiguration(t, graphql_datasource.ConfigurationInput{
 			Fetch: &graphql_datasource.FetchConfiguration{
-				URL:    "https://accounts/",
+				URL:    "https://" + name + "/",
 				Method: "POST",
 			},
 			SchemaConfiguration: mustSchemaConfig(t,
-				&graphql_datasource.FederationConfiguration{Enabled: true, ServiceSDL: federationContextSDL},
-				federationContextSDL,
+				&graphql_datasource.FederationConfiguration{Enabled: true, ServiceSDL: sdl},
+				sdl,
 			),
 		}),
 	)
