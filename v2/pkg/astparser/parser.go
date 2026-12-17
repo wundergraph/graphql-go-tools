@@ -58,6 +58,8 @@ func ParseGraphqlDocumentBytes(input []byte) (ast.Document, operationreport.Repo
 	return *doc, report
 }
 
+const maxNestingDepth = 200
+
 // Parser takes a raw input and turns it into an AST
 // use NewParser() to create a parser
 // Don't create new parsers in the hot path, re-use them.
@@ -67,6 +69,7 @@ type Parser struct {
 	tokenizer            *Tokenizer
 	shouldIndex          bool
 	reportInternalErrors bool
+	nestingDepth         int
 }
 
 // NewParser returns a new parser with all values properly initialized
@@ -459,7 +462,31 @@ Loop:
 	return
 }
 
+func (p *Parser) descend() bool {
+	if p.report.HasErrors() {
+		return false
+	}
+
+	if p.nestingDepth >= maxNestingDepth {
+		nextTokenPosition := p.tokenizer.Peek().TextPosition
+		err := operationreport.ErrNestingDepthLimitExceeded(maxNestingDepth, nextTokenPosition)
+		p.report.AddExternalError(err)
+		return false
+	}
+
+	p.nestingDepth++
+	return true
+}
+
+func (p *Parser) ascend() {
+	p.nestingDepth--
+}
+
 func (p *Parser) ParseValue() (value ast.Value) {
+	if !p.descend() {
+		return
+	}
+	defer p.ascend()
 
 	next, literal := p.peekLiteral()
 
@@ -892,6 +919,10 @@ func (p *Parser) parseNamedType() (ref int) {
 }
 
 func (p *Parser) ParseType() (ref int) {
+	if !p.descend() {
+		return
+	}
+	defer p.ascend()
 
 	first := p.peek()
 
@@ -1329,6 +1360,10 @@ func (p *Parser) parseDirectiveLocations(locations *ast.DirectiveLocations) {
 // A selection set is stored once its closing brace is read, so nested sets
 // get lower refs than the set that contains them.
 func (p *Parser) parseSelectionSet() (int, bool) {
+	// Do not descend after an error.
+	if p.report.HasErrors() {
+		return ast.InvalidRef, false
+	}
 
 	var set ast.SelectionSet
 
