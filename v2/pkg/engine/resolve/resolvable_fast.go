@@ -68,7 +68,8 @@ type fieldHint struct {
 type fieldHints struct {
 	layout   *rowLayout
 	fields   []fieldHint
-	typeName int // Index of the __typename path, or -1 when absent.
+	typeName int  // Index of the __typename path, or -1 when absent.
+	concrete bool // Only the object's own type is possible and none are inaccessible.
 }
 
 func (obj *Object) prepareFieldHints(buf []fieldHint) fieldHints {
@@ -91,7 +92,11 @@ func (obj *Object) prepareFieldHints(buf []fieldHint) fieldHints {
 		}
 		buf[i] = fieldHint{key: path[0], position: i}
 	}
-	return fieldHints{fields: buf[:len(obj.Fields)], typeName: typeName}
+	return fieldHints{
+		fields:   buf[:len(obj.Fields)],
+		typeName: typeName,
+		concrete: len(obj.PossibleTypes) == 1 && len(obj.InaccessibleTypes) == 0 && !obj.isAbstract(),
+	}
 }
 
 // A hint can match a later duplicate. Accept a row only when every
@@ -118,7 +123,8 @@ func (r *Resolvable) appendFastObject(dst []byte, obj *Object, value *astjson.Va
 		return nil
 	}
 	var typeValue *astjson.Value
-	if hints != nil && hints.lookup(row) {
+	matched := hints != nil && hints.lookup(row)
+	if matched {
 		// Layouts exclude type conditions and __typename. A full key
 		// match proves there is no extra __typename to check.
 		if hints.layout != nil {
@@ -141,17 +147,22 @@ func (r *Resolvable) appendFastObject(dst []byte, obj *Object, value *astjson.Va
 			typeValue = hints.fields[hints.typeName].value
 		}
 	} else {
-		hints = nil
 		typeValue = row.Get("__typename")
 	}
 	var typeName []byte
 	if typeValue != nil {
 		typeName = typeValue.GetStringBytes()
 	}
-	if typeName == nil && obj.isAbstract() {
-		return nil
-	}
-	if typeName != nil && len(obj.PossibleTypes) != 0 {
+	// The type constraint applies even when this row misses the field hints.
+	if hints != nil && hints.concrete {
+		if typeName != nil && string(typeName) != obj.TypeName {
+			return nil
+		}
+	} else if typeName == nil {
+		if obj.isAbstract() {
+			return nil
+		}
+	} else if len(obj.PossibleTypes) != 0 {
 		if _, ok := obj.PossibleTypes[string(typeName)]; !ok {
 			return nil
 		}
@@ -171,7 +182,7 @@ func (r *Resolvable) appendFastObject(dst []byte, obj *Object, value *astjson.Va
 		dst = append(dst, field.Name...)
 		dst = append(dst, '"', ':')
 		_, static := field.Value.(*StaticString)
-		if hints != nil {
+		if matched {
 			dst = r.appendFastValue(dst, field.Value, hints.fields[i].value)
 		} else if path := field.Value.NodePath(); len(path) == 1 && !static {
 			v := typeValue

@@ -103,11 +103,14 @@ func TestSinglePassHintedTypeNames(t *testing.T) {
 	kind := &Field{Name: []byte("kind"), Value: &String{Path: []string{"__typename"}, IsTypeName: true, Nullable: true}}
 	obj := &Object{TypeName: "Node", PossibleTypes: map[string]struct{}{"User": {}}, Fields: []*Field{kind, id}}
 	root := hintedList(obj)
+	var buf [2]fieldHint
+	require.False(t, obj.prepareFieldHints(buf[:]).concrete)
 	const input = `{"items":[{"id":1,"__typename":"User"},{"__typename":"User","id":2}]}`
 	require.Equal(t, `{"data":{"rows":[{"kind":"User","id":1},{"kind":"User","id":2}]}}`, compareSinglePass(t, root, input, nil, true))
 	const missing = `{"items":[{"id":1,"__typename":"User"},{"id":2}]}`
 	compareSinglePass(t, root, missing, nil, false)
 	obj.TypeName = "User"
+	require.True(t, obj.prepareFieldHints(buf[:]).concrete)
 	require.Equal(t, `{"data":{"rows":[{"kind":"User","id":1},{"kind":null,"id":2}]}}`, compareSinglePass(t, root, missing, nil, true))
 	compareSinglePass(t, root, `{"items":[{"id":1,"__typename":"User"},{"id":2,"__typename":"Office"}]}`, nil, false)
 	t.Run("typename position follows the source path", func(t *testing.T) {
@@ -131,10 +134,32 @@ func TestSinglePassHintedTypeNames(t *testing.T) {
 		item.TypeName = "Node"
 		compareSinglePass(t, users, rows, nil, false)
 	})
+	obj.InaccessibleTypes = map[string]struct{}{"Hidden": {}}
+	require.False(t, obj.prepareFieldHints(buf[:]).concrete)
+	obj.InaccessibleTypes = nil
 	obj.PossibleTypes = nil
 	id.OnTypeNames = [][]byte{[]byte("User")}
 	const mixed = `{"items":[{"id":1,"__typename":"User"},{"id":2,"__typename":"Office"},{"id":3}]}`
 	require.Equal(t, `{"data":{"rows":[{"kind":"User","id":1},{"kind":"Office"},{"kind":null}]}}`, compareSinglePass(t, root, mixed, nil, true))
+}
+
+func TestSinglePassConcreteTypeHint(t *testing.T) {
+	item := &Object{
+		TypeName:      "User",
+		PossibleTypes: map[string]struct{}{"User": {}},
+		Fields:        []*Field{{Name: []byte("id"), Value: &Integer{Path: []string{"id"}}}},
+	}
+	var buf [1]fieldHint
+	hints := item.prepareFieldHints(buf[:])
+
+	// Replace the map after preparing the hints so a second membership
+	// lookup would reject User and accept Office.
+	item.PossibleTypes = map[string]struct{}{"Office": {}}
+	r := NewResolvable(nil, ResolvableOptions{})
+	for _, row := range []string{`{"id":1}`, `{"id":1,"__typename":"User"}`} {
+		require.Equal(t, `{"id":1}`, string(r.appendFastObject(nil, item, astjson.MustParse(row), &hints)), row)
+	}
+	require.Nil(t, r.appendFastObject(nil, item, astjson.MustParse(`{"id":1,"__typename":"Office"}`), &hints))
 }
 
 func TestSinglePassRepresentationFields(t *testing.T) {
