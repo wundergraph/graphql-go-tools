@@ -125,7 +125,7 @@ func validateContextArgumentTypeLimits(argumentType int, schema *ast.Document) e
 	return nil
 }
 
-// parseContextSelection parses a braced selection set, such as "{ isoCode }".
+// parseContextSelection parses a braced selection set.
 func parseContextSelection(selection string) (*ast.Document, error) {
 	if !strings.HasPrefix(strings.TrimSpace(selection), "{") {
 		return nil, fmt.Errorf("selection %q must be a selection set in braces", selection)
