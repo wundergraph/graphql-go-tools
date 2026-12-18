@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.37.1](https://github.com/wundergraph/graphql-go-tools/compare/v2.37.0...v2.37.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **ast:** print nested values through a single print writer ([#1888](https://github.com/wundergraph/graphql-go-tools/issues/1888)) ([e47b3eb](https://github.com/wundergraph/graphql-go-tools/commit/e47b3ebaf3b323ed28ce963b3067874cd2745b7f))
+* **tokenizer:** reset field count outside selection sets only ([#1889](https://github.com/wundergraph/graphql-go-tools/issues/1889)) ([e377d59](https://github.com/wundergraph/graphql-go-tools/commit/e377d59a29891ba74a5628666a870ad5ec8c0b1b))
+
+## [2.37.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.4...v2.37.0) (2026-12-16)
+
+
+### Features
+
+* **plan:** add context provider and context argument metadata ([#1860](https://github.com/wundergraph/graphql-go-tools/issues/1860)) ([9412c6d](https://github.com/wundergraph/graphql-go-tools/commit/9412c6dfd0debaa9797c96d04f29492c28c8e1d5))
+
 ## [2.36.4](https://github.com/wundergraph/graphql-go-tools/compare/v2.36.3...v2.36.4) (2026-12-15)
 
 

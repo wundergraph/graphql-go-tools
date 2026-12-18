@@ -2,6 +2,7 @@ package ast
 
 import (
 	"bytes"
+	"io"
 	"strconv"
 	"testing"
 
@@ -414,4 +415,22 @@ func TestDocument_PrintValue(t *testing.T) {
 			Ref:  0,
 		}
 	}, "\"\"\"foo\nbar\tbaz\"qux\"\"\""))
+
+	t.Run("does not allocate for a value nested 50 objects deep", func(t *testing.T) {
+		doc := NewDocument()
+		doc.Values = append(doc.Values, Value{Kind: ValueKindInteger, Ref: doc.ImportIntValue([]byte("1"), false)})
+		value := Value{Kind: ValueKindList, Ref: doc.ImportListValue([]int{0})}
+		// Wrap [1] in 50 objects: {a: {a: ... [1] ... }}.
+		for range 50 {
+			field := doc.ImportObjectField([]byte("a"), value)
+			value = Value{Kind: ValueKindObject, Ref: doc.ImportObjectValue([]int{field})}
+		}
+
+		// A writer allocated per nested value makes every byte pass through one
+		// writer per level, so printing costs size times depth.
+		allocs := testing.AllocsPerRun(10, func() {
+			_ = doc.PrintValue(value, io.Discard)
+		})
+		assert.Zero(t, allocs)
+	})
 }
