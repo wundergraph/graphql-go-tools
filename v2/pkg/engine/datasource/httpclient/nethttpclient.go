@@ -343,12 +343,14 @@ func DoMultipartForm(
 		"operations": bytes.NewReader(body),
 	}
 
-	var tempFiles []*os.File
+	var opened []*os.File
 
+	// The caller owns these paths. A federated request can send the same
+	// upload to more than one subgraph, and the caller removes the files
+	// after the whole operation.
 	defer func() {
-		for _, file := range tempFiles {
+		for _, file := range opened {
 			_ = file.Close()
-			_ = os.Remove(file.Name())
 		}
 	}()
 
@@ -367,7 +369,7 @@ func DoMultipartForm(
 		if err != nil {
 			return nil, err
 		}
-		tempFiles = append(tempFiles, temporaryFile)
+		opened = append(opened, temporaryFile)
 		formValues[key] = bufio.NewReader(temporaryFile)
 	}
 	fileMap.WriteString("}")
