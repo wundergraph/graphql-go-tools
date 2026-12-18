@@ -147,6 +147,9 @@ func (v *variablesExtractionVisitor) EnterDocument(operation, definition *ast.Do
 	v.operation, v.definition = operation, definition
 	v.extractedVariables = v.extractedVariables[:0]
 	v.extractedVariableTypeRefs = v.extractedVariableTypeRefs[:0]
+	// Allocate a new slice rather than truncating it: callers keep the returned
+	// mappings (e.g. in a cache), so the backing array must not be reused.
+	v.uploadsPath = nil
 }
 
 func (v *variablesExtractionVisitor) variableExists(variableValue []byte, inputValueDefinition int) (exists bool, name []byte, definition int) {

@@ -71,6 +71,14 @@ func ErrNormalizationLimitExceeded(name string, limit int) ExternalError {
 	}
 }
 
+func ErrNestingDepthLimitExceeded(limit int, pos position.Position) ExternalError {
+	return ExternalError{
+		Message:    fmt.Sprintf("allowed nesting depth of '%d' for list types and input values exceeded", limit),
+		Locations:  LocationsFromPosition(pos),
+		StatusCode: 400,
+	}
+}
+
 func ErrFieldUndefinedOnType(fieldName, typeName ast.ByteSlice) (err ExternalError) {
 	err.Message = fmt.Sprintf(`Cannot query field "%s" on type "%s".`, fieldName, typeName)
 	return err
