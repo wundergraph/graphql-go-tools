@@ -517,6 +517,7 @@ func TestExecutorEngine_TerminateAllConnections(t *testing.T) {
 }
 
 func assignableToContextWithCancel(ctx context.Context) gomock.Matcher {
-	ctxWithCancel, _ := context.WithCancel(ctx) //nolint:govet
+	ctxWithCancel, cancel := context.WithCancel(ctx)
+	cancel()
 	return gomock.AssignableToTypeOf(ctxWithCancel)
 }

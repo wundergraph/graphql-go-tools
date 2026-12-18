@@ -1295,6 +1295,52 @@ func TestVariablesNormalizer(t *testing.T) {
 			{VariableName: "a", OriginalUploadPath: "variables.varTwo.one.value", NewUploadPath: "variables.a.two.one.value"},
 		}, uploadsMapping)
 	})
+
+	t.Run("file uploads mappings do not leak between operations", func(t *testing.T) {
+		definitionDocument := unsafeparser.ParseGraphqlDocumentStringWithBaseSchema(`
+			scalar Upload
+			input Nested { file: Upload }
+			input Input { nested: Nested }
+			type Mutation {
+				singleUpload(file: Upload): String
+				singleUploadWithInput(arg: Input!): String
+			}
+		`)
+
+		normalizer := NewVariablesNormalizer()
+
+		first := unsafeparser.ParseGraphqlDocumentString(`mutation Foo($file: Upload) { singleUploadWithInput(arg: {nested: {file: $file}}) }`)
+		first.Input.Variables = []byte(`{"file":null}`)
+		report := operationreport.Report{}
+		firstMapping := normalizer.NormalizeOperation(&first, &definitionDocument, &report)
+		require.False(t, report.HasErrors(), report.Error())
+
+		out := unsafeprinter.Print(&first)
+		assert.Equal(t, `mutation Foo($a: Input!){singleUploadWithInput(arg: $a)}`, out)
+		require.Equal(t, `{"a":{"nested":{"file":null}}}`, string(first.Input.Variables))
+
+		expectedFirst := []uploads.UploadPathMapping{
+			{VariableName: "a", OriginalUploadPath: "variables.file", NewUploadPath: "variables.a.nested.file"},
+		}
+		assert.Equal(t, expectedFirst, firstMapping)
+
+		second := unsafeparser.ParseGraphqlDocumentString(`mutation Bar($file: Upload) { singleUpload(file: $file) }`)
+		second.Input.Variables = []byte(`{"file":null}`)
+		report = operationreport.Report{}
+		secondMapping := normalizer.NormalizeOperation(&second, &definitionDocument, &report)
+		require.False(t, report.HasErrors(), report.Error())
+
+		out = unsafeprinter.Print(&second)
+		assert.Equal(t, `mutation Bar($file: Upload){singleUpload(file: $file)}`, out)
+		require.Equal(t, `{"file":null}`, string(second.Input.Variables))
+
+		assert.Equal(t, []uploads.UploadPathMapping{
+			{VariableName: "file", OriginalUploadPath: "variables.file"},
+		}, secondMapping)
+
+		// the mappings returned for the first operation must not be modified by later normalizations
+		assert.Equal(t, expectedFirst, firstMapping)
+	})
 }
 
 func BenchmarkAstNormalization(b *testing.B) {
