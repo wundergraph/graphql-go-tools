@@ -220,6 +220,30 @@ func TestLegacyDefer_Format(t *testing.T) {
 		)
 	})
 
+	// The label is written as a JSON string, so a control character is escaped as \u0001.
+	t.Run("defer with a control character in the label", func(t *testing.T) {
+		t.Parallel()
+		r := newResolver(t.Context())
+		response := itemsDeferResponse(`{"items":[{"id":"1","name":"A"}]}`, simpleGroup(1, `{}`), true, true)
+		response.DeferDescriptors[1] = DeferDescriptor{ID: 1, Label: "a\u0001b", Path: []string{"items"}}
+
+		w := &testDeferWriter{}
+		_, err := r.ResolveGraphQLDeferResponse(newLegacyDeferContext(), response, w)
+		require.NoError(t, err)
+		legacyAssertFrames(t, w,
+			`{
+				"data": {"items": [{"id": "1"}]},
+				"hasNext": true
+			}`,
+			`{
+				"incremental": [
+					{"data": {"name": "A"}, "path": ["items", 0], "label": "a\u0001b"}
+				],
+				"hasNext": false
+			}`,
+		)
+	})
+
 	// The second frame has no item.
 	// This differs from graphql-js, which sends one plain response here, with no hasNext.
 	t.Run("defer in an empty list", func(t *testing.T) {

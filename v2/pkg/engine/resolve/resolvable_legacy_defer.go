@@ -1,6 +1,7 @@
 package resolve
 
 import (
+	"encoding/json"
 	"strconv"
 
 	"github.com/wundergraph/astjson"
@@ -221,8 +222,12 @@ func (r *Resolvable) printLegacyDeferItem(it *legacyDeferItem) {
 	if label := r.currentDefer.Label; label != "" {
 		r.printBytes(comma)
 		r.printKey(literalLabel)
-		r.marshalBuf = strconv.AppendQuote(r.marshalBuf[:0], label)
-		r.printBytes(r.marshalBuf)
+		encoded, err := json.Marshal(label)
+		if err != nil {
+			r.printErr = err
+			return
+		}
+		r.printBytes(encoded)
 	}
 	if it.errs != nil {
 		r.printBytes(comma)
