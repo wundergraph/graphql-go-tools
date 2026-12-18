@@ -43,6 +43,56 @@ func TestGenerator_Generate(t *testing.T) {
 	}
 }
 
+func TestGenerator_QueryWithoutUserFieldsHasEmptyFieldList(t *testing.T) {
+	const schema = `
+		type Mutation {
+			doSomething: Boolean
+		}
+	`
+
+	definition, report := astparser.ParseGraphqlDocumentString(schema)
+	require.False(t, report.HasErrors())
+	require.NoError(t, asttransform.MergeDefinitionWithBaseSchema(&definition))
+
+	gen := NewGenerator()
+	var data Data
+	gen.Generate(&definition, &report, &data)
+	require.False(t, report.HasErrors())
+
+	raw, err := json.Marshal(data.Schema)
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+
+	var query, stringType, mutation map[string]any
+	for _, item := range decoded["types"].([]any) {
+		typ := item.(map[string]any)
+		switch typ["name"] {
+		case "Query":
+			query = typ
+		case "String":
+			stringType = typ
+		case "Mutation":
+			mutation = typ
+		}
+	}
+
+	require.NotNil(t, query)
+	fields, ok := query["fields"].([]any)
+	require.True(t, ok, "Query.fields = %#v", query["fields"])
+	require.Empty(t, fields)
+
+	require.NotNil(t, mutation)
+	mutationFields, ok := mutation["fields"].([]any)
+	require.True(t, ok)
+	require.Len(t, mutationFields, 1)
+
+	require.NotNil(t, stringType)
+	_, hasFields := stringType["fields"]
+	require.False(t, hasFields)
+}
+
 func TestGenerator_Generate_Interfaces_Implementing_Interfaces(t *testing.T) {
 	interfacesSchemaBytes, err := os.ReadFile("./testdata/interfaces_implementing_interfaces.graphql")
 	if err != nil {

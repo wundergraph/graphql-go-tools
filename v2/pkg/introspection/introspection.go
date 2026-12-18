@@ -57,8 +57,9 @@ type FullType struct {
 	Kind        __TypeKind `json:"kind"`
 	Name        string     `json:"name"`
 	Description string     `json:"description"`
-	// not empty for __TypeKind OBJECT and INTERFACE only
-	Fields []Field `json:"fields,omitempty"`
+	// Fields is present for object and interface types, including an empty
+	// list when every field is a meta-field. Other kinds leave it nil.
+	Fields []Field `json:"fields,omitzero"`
 	// not empty for __TypeKind INPUT_OBJECT only
 	InputFields []InputValue `json:"inputFields"`
 	// not empty for __TypeKind OBJECT only
@@ -74,7 +75,6 @@ type FullType struct {
 
 func NewFullType() *FullType {
 	return &FullType{
-		Fields:        make([]Field, 0),
 		InputFields:   make([]InputValue, 0),
 		Interfaces:    make([]TypeRef, 0),
 		EnumValues:    make([]EnumValue, 0),
