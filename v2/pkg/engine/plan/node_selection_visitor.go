@@ -34,6 +34,8 @@ type nodeSelectionVisitor struct {
 	pendingFieldRequirements map[int]pendingFieldRequirements // pendingFieldRequirements is a map[selectionSetRef]fieldRequirements
 
 	visitedFieldsRequiresChecks map[fieldIndexKey]struct{}                       // visitedFieldsRequiresChecks is a map[fieldIndexKey] of already processed fields which we check for presence of @requires directive
+	visitedFieldsContextChecks  map[fieldIndexKey]struct{}                       // visitedFieldsContextChecks is a map[fieldIndexKey] of already processed fields which we check for context arguments
+	contextArgumentProviders    map[fieldIndexKey][]contextArgumentProvider      // contextArgumentProviders is a map[fieldIndexKey] of the nearest provider of each context argument of a field
 	visitedFieldsKeyChecks      map[fieldIndexKey]struct{}                       // visitedFieldsKeyChecks is a map[fieldIndexKey] of already processed fields which we check for @key requirements
 	visitedFieldsAbstractChecks map[int]struct{}                                 // visitedFieldsAbstractChecks is a map[fieldRef] of already processed fields which we check for abstract type, e.g. union or interface
 	fieldDependsOn              map[fieldIndexKey][]int                          // fieldDependsOn is a map[fieldIndexKey][]fieldRef - holds list of field refs which are required by a field ref, e.g. field should be planned only after required fields were planned
@@ -90,9 +92,18 @@ type fieldDependencyKey struct {
 	field, dependsOn int
 }
 
+// fieldIndexKey identifies a field of the operation planned on a data source.
+// A field can be planned on several data sources, so the field ref alone is not enough.
 type fieldIndexKey struct {
-	fieldRef int
-	dsHash   DSHash
+	fieldRef int    // fieldRef is the ref of the field in the operation
+	dsHash   DSHash // dsHash is the hash of the data source the field is planned on
+}
+
+// contextArgumentProvider is the nearest provider found for a context argument of a field.
+type contextArgumentProvider struct {
+	argument ContextArgument // argument is the context argument the provider sets the value for
+	typeName string          // typeName is the type of the provider object, which sets the argument's context
+	path     string          // path is the dot delimited path of the provider object in the operation, e.g. "query.user"
 }
 
 // selectionSetPendingRequirements - is a wrapper to been able to have predictable order of keyRequirements but at the same time deduplicate keyRequirements
@@ -183,6 +194,8 @@ func (c *nodeSelectionVisitor) EnterDocument(operation, definition *ast.Document
 	c.persistedRewrittenFieldRefs = make(map[int]struct{})
 	c.visitedFieldsAbstractChecks = make(map[int]struct{})
 	c.visitedFieldsRequiresChecks = make(map[fieldIndexKey]struct{})
+	c.visitedFieldsContextChecks = make(map[fieldIndexKey]struct{})
+	c.contextArgumentProviders = make(map[fieldIndexKey][]contextArgumentProvider)
 	c.visitedFieldsKeyChecks = make(map[fieldIndexKey]struct{})
 	c.pendingKeyRequirements = make(map[int]pendingKeyRequirements)
 	c.pendingFieldRequirements = make(map[int]pendingFieldRequirements)
@@ -208,18 +221,19 @@ func (c *nodeSelectionVisitor) EnterSelectionSet(ref int) {
 	c.debugPrint("EnterSelectionSet ref:", ref)
 	c.selectionSetRefs = append(c.selectionSetRefs, ref)
 
-	c.handleRequiresInSelectionSet(ref)
+	c.handleFieldRequirementsInSelectionSet(ref)
 }
 
-// handleRequiresInSelectionSet adds required fields for fields having @requires directive
-// before walker actually walks into field selections
-// this is needed for the case when requires configuration has deeply nested fields
-// which will modify current field sublings
-func (c *nodeSelectionVisitor) handleRequiresInSelectionSet(selectionSetRef int) {
+// handleFieldRequirementsInSelectionSet processes the fields of the selection set before the walker
+// walks into them: it adds the fields required by @requires directives, and finds the nearest
+// provider of each context argument.
+// This is needed for the case when requires configuration has deeply nested fields
+// which will modify the current field's siblings.
+func (c *nodeSelectionVisitor) handleFieldRequirementsInSelectionSet(selectionSetRef int) {
 	fieldSelectionsRefs := c.operation.SelectionSetFieldSelections(selectionSetRef)
 	for _, fieldSelectionRef := range fieldSelectionsRefs {
 		fieldRef := c.operation.Selections[fieldSelectionRef].Ref
-		// process the field but handle only requires configurations
+		// process the field but handle only @requires and context arguments
 		c.handleEnterField(fieldRef, true)
 	}
 
@@ -239,6 +253,8 @@ func (c *nodeSelectionVisitor) EnterField(fieldRef int) {
 	c.handleEnterField(fieldRef, false)
 }
 
+// fieldRequirementsContext describes a field of the operation and the data source suggested for it,
+// as seen by the walker at the time the field is processed.
 type fieldRequirementsContext struct {
 	fieldRef           int
 	parentPath         string
@@ -250,7 +266,11 @@ type fieldRequirementsContext struct {
 	parentFieldDeferID int
 }
 
-func (c *nodeSelectionVisitor) handleEnterField(fieldRef int, handleRequires bool) {
+// handleEnterField processes the field once for each data source suggested for it.
+// With handleFieldRequirements, it handles only @requires and context arguments, which must be known
+// before the walker enters the fields of the selection set. Otherwise, it handles @key
+// requirements and rewrites abstract selections.
+func (c *nodeSelectionVisitor) handleEnterField(fieldRef int, handleFieldRequirements bool) {
 	root := c.walker.Ancestors[0]
 	if root.Kind != ast.NodeKindOperationDefinition {
 		return
@@ -260,7 +280,7 @@ func (c *nodeSelectionVisitor) handleEnterField(fieldRef int, handleRequires boo
 	fieldAliasOrName := c.operation.FieldAliasOrNameString(fieldRef)
 	typeName := c.walker.EnclosingTypeDefinition.NameString(c.definition)
 
-	c.debugPrint("EnterField ref:", fieldRef, "fieldName:", fieldName, "typeName:", typeName, "requires:", handleRequires)
+	c.debugPrint("EnterField ref:", fieldRef, "fieldName:", fieldName, "typeName:", typeName, "fieldRequirements:", handleFieldRequirements)
 
 	parentPath := c.walker.Path.DotDelimitedString()
 	currentPath := parentPath + "." + fieldAliasOrName
@@ -287,10 +307,12 @@ func (c *nodeSelectionVisitor) handleEnterField(fieldRef int, handleRequires boo
 			parentFieldDeferID: c.wrappingFieldDeferID(),
 		}
 
-		if handleRequires {
+		if handleFieldRequirements {
 			// check if the field has @requires directive
 			c.handleFieldRequiredByRequires(fieldCtx)
-			// skip to the next suggestion as we only handle requires here
+			// find the nearest provider of each context argument of the field
+			c.handleFieldContextArguments(fieldCtx)
+			// skip to the next suggestion as we only handle requires and context arguments here
 			continue
 		}
 
@@ -332,7 +354,7 @@ func (c *nodeSelectionVisitor) LeaveField(ref int) {
 	// added by astnormalization.directiveIncludeSkip or astnormalization.deferEnsureTypename normalization rule
 	if bytes.Equal(c.operation.FieldAliasOrNameBytes(ref), literal.INTERNAL_TYPENAME) {
 		// we should skip such typename as it was added as a placeholder to keep query valid
-		// when normalizaion removed all other selections from the selection set
+		// when normalisation removed all other selections from the selection set
 		c.addSkipFieldRefs(ref)
 	}
 }
@@ -395,6 +417,57 @@ func (c *nodeSelectionVisitor) handleFieldRequiredByRequires(fieldCtx fieldRequi
 	// and the current field ref will be added to the fieldDependsOn map
 	c.addPendingFieldRequirements(fieldCtx, requiresConfiguration, false)
 	c.handleKeyRequirementsForBackJumpOnSameDataSource(fieldCtx)
+}
+
+// handleFieldContextArguments records the nearest provider of each context argument of the field.
+// Providers are looked up in the operation, not in the schema, so the same field selected
+// in two places of one operation can have two different providers.
+// When no type on the path sets the context, planning stops with an error.
+func (c *nodeSelectionVisitor) handleFieldContextArguments(fieldCtx fieldRequirementsContext) {
+	fieldKey := fieldIndexKey{fieldCtx.fieldRef, fieldCtx.dsConfig.Hash()}
+	_, visited := c.visitedFieldsContextChecks[fieldKey]
+	if visited {
+		return
+	}
+	c.visitedFieldsContextChecks[fieldKey] = struct{}{}
+
+	// ContextArgumentsForField returns nil for a field without context arguments,
+	// so operations without consumers are not affected.
+	arguments := fieldCtx.dsConfig.ContextArgumentsForField(fieldCtx.typeName, fieldCtx.fieldName)
+	for _, argument := range arguments {
+		provider, found := c.nearestContextProvider(fieldCtx.dsConfig, argument.ContextName)
+		if !found {
+			c.walker.StopWithInternalErr(fmt.Errorf("context argument %s.%s(%s:): no type on the path sets context %q", argument.TypeName, argument.FieldName, argument.ArgumentName, argument.ContextName))
+			return
+		}
+		provider.argument = argument
+		c.contextArgumentProviders[fieldKey] = append(c.contextArgumentProviders[fieldKey], provider)
+	}
+}
+
+// nearestContextProvider walks up the operation from the current selection set and returns the
+// first enclosing object whose type sets the named context in the data source. A context is local
+// to its subgraph, so a type that sets the context only in another data source does not count.
+// The object that owns the field is skipped: a field reads a context set by one of its ancestors.
+func (c *nodeSelectionVisitor) nearestContextProvider(dsConfig DataSource, contextName string) (provider contextArgumentProvider, found bool) {
+	// The walker's Path and TypeDefinitions have one level for each operation root, field and
+	// inline fragment with a type condition. The owning object spans the top levels: its inline
+	// fragments, then the field that returned it. Find that field, so the walk can start above it.
+	owningFieldLevel := len(c.walker.TypeDefinitions) - 1
+	for owningFieldLevel >= 0 && c.walker.Path[owningFieldLevel].Kind == ast.InlineFragmentName {
+		owningFieldLevel--
+	}
+
+	// Walk the levels above the owning object, nearest first. On one object, an inline
+	// fragment's type condition comes before the type of the field that returned the object.
+	for level := owningFieldLevel - 1; level >= 0; level-- {
+		typeName := c.walker.TypeDefinitions[level].NameString(c.definition)
+		if _, exists := dsConfig.ContextProviderForType(typeName, contextName); exists {
+			return contextArgumentProvider{typeName: typeName, path: c.walker.Path[:level+1].DotDelimitedString()}, true
+		}
+	}
+
+	return contextArgumentProvider{}, false
 }
 
 func (c *nodeSelectionVisitor) handleFieldsRequiredByKey(fieldCtx fieldRequirementsContext, sc SourceConnection) {
