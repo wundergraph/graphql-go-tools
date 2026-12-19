@@ -9,5 +9,8 @@ type ErrFailedSubscriptionConnection struct {
 }
 
 func (e ErrFailedSubscriptionConnection) Error() string {
+	if e.URL == "" {
+		return fmt.Sprintf("failed to establish subscription connection, status code: %d", e.StatusCode)
+	}
 	return fmt.Sprintf("failed to establish subscription connection to %s, status code: %d", e.URL, e.StatusCode)
 }

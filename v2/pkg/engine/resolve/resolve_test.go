@@ -24,6 +24,7 @@ import (
 	"github.com/wundergraph/astjson"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/graphql_datasource/subscriptionclient/transport"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/testing/flags"
 )
@@ -7119,7 +7120,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 		messages := recorder.Messages()
 		require.Greater(t, len(messages), 0)
 		assert.Contains(t, messages[0], "errors")
-		assert.Contains(t, messages[0], "failed to prepare subscription trigger")
+		assert.JSONEq(t, `{"errors":[{"message":"create hook failed"}]}`, messages[0])
 	})
 
 	t.Run("should reject subscription when delivery guarantee validation fails", func(t *testing.T) {
@@ -7266,26 +7267,52 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 		assert.Equal(t, string(rewrittenInput), string(startInput), "Start should receive the rewritten input")
 	})
 
-	t.Run("should propagate errors from SubscriptionOnCreate hook (syncronous resolve)", func(t *testing.T) {
-		c := t.Context()
+	t.Run("SubscriptionOnCreate error response (syncronous resolve)", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			hookErr error
+			want    string
+		}{
+			{
+				name:    "propagates the hook error message",
+				hookErr: errors.New("create hook failed"),
+				want:    `{"errors":[{"message":"create hook failed"}]}`,
+			},
+			{
+				name:    "includes the status code when provided",
+				hookErr: fmt.Errorf("wrapped: %w", transport.ErrFailedSubscriptionConnection{URL: "ws://example", StatusCode: 401}),
+				want:    `{"errors":[{"message":"wrapped: failed to establish subscription connection to ws://example, status code: 401","extensions":{"statusCode":401}}]}`,
+			},
+			{
+				name:    "omits the empty URL from the message",
+				hookErr: transport.ErrFailedSubscriptionConnection{StatusCode: 401},
+				want:    `{"errors":[{"message":"failed to establish subscription connection, status code: 401","extensions":{"statusCode":401}}]}`,
+			},
+			{
+				name:    "falls back to the generic message when the error message is empty",
+				hookErr: errors.New(""),
+				want:    `{"errors":[{"message":"failed to prepare subscription trigger"}]}`,
+			},
+		}
 
-		fakeStream := createFakePubsubStream(func(counter int) (message string, done bool) {
-			return fmt.Sprintf(`{"data":{"counter":%d}}`, counter), true
-		}, 1*time.Millisecond, nil, func(ctx context.Context, input []byte) (newInput []byte, err error) {
-			return nil, errors.New("create hook failed")
-		})
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				fakeStream := createFakePubsubStream(func(counter int) (message string, done bool) {
+					return fmt.Sprintf(`{"data":{"counter":%d}}`, counter), true
+				}, 1*time.Millisecond, nil, func(ctx context.Context, input []byte) (newInput []byte, err error) {
+					return nil, tt.hookErr
+				})
 
-		resolver, plan, recorder, _ := setup(c, fakeStream)
+				resolver, plan, recorder, _ := setup(t.Context(), fakeStream)
 
-		ctx := NewContext(context.Background())
+				err := resolver.ResolveGraphQLSubscription(NewContext(context.Background()), plan, recorder, nil)
+				assert.NoError(t, err)
 
-		err := resolver.ResolveGraphQLSubscription(ctx, plan, recorder, nil)
-		assert.NoError(t, err)
-
-		messages := recorder.Messages()
-		require.Greater(t, len(messages), 0)
-		assert.Contains(t, messages[0], "errors")
-		assert.Contains(t, messages[0], "failed to prepare subscription trigger")
+				messages := recorder.Messages()
+				require.Len(t, messages, 1)
+				assert.JSONEq(t, tt.want, messages[0])
+			})
+		}
 	})
 
 	t.Run("it is possible to have two subscriptions to the same trigger with SubscriptionOnCreate", func(t *testing.T) {
@@ -7433,7 +7460,7 @@ func TestResolver_ResolveGraphQLSubscription(t *testing.T) {
 		messages2 := recorder2.Messages()
 		require.Len(t, messages2, 1)
 		assert.Contains(t, messages2[0], "errors")
-		assert.Contains(t, messages2[0], "failed to prepare subscription trigger")
+		assert.JSONEq(t, `{"errors":[{"message":"create hook failed for sub B"}]}`, messages2[0])
 
 		// Sub A should continue and complete normally, unaffected by sub B's failure.
 		recorder1.AwaitComplete(t, defaultTimeout)
