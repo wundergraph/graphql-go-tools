@@ -1891,6 +1891,148 @@ func TestVariablesValidation(t *testing.T) {
 	})
 }
 
+func TestNullableEnumListVariableCoercion(t *testing.T) {
+	const schema = `
+		enum UserType { ADMIN USER }
+		input Filter { userType: [UserType] username: [String] status: [UserType!] }
+		input Nested { filter: Filter }
+		type Query {
+			getUsers(userType: [UserType], username: [String], status: [UserType!], groups: [[UserType]], filter: Filter, nested: Nested): String
+		}
+	`
+
+	cases := []struct {
+		name      string
+		operation string
+		variables string
+		wantErr   string
+		wantVars  string
+	}{
+		{
+			name:      "omitted enum list",
+			operation: `query ($userType: [UserType]) { getUsers(userType: $userType) }`,
+			variables: `{}`,
+			wantVars:  `{}`,
+		},
+		{
+			name:      "explicit null enum list",
+			operation: `query ($userType: [UserType], $username: [String]) { getUsers(userType: $userType, username: $username) }`,
+			variables: `{"userType":null,"username":null}`,
+			wantVars:  `{"userType":null,"username":null}`,
+		},
+		{
+			name:      "empty enum list",
+			operation: `query ($userType: [UserType]) { getUsers(userType: $userType) }`,
+			variables: `{"userType":[]}`,
+			wantVars:  `{"userType":[]}`,
+		},
+		{
+			name:      "single enum value coerced to list",
+			operation: `query ($userType: [UserType]) { getUsers(userType: $userType) }`,
+			variables: `{"userType":"ADMIN"}`,
+			wantVars:  `{"userType":["ADMIN"]}`,
+		},
+		{
+			name:      "multiple enum values",
+			operation: `query ($userType: [UserType]) { getUsers(userType: $userType) }`,
+			variables: `{"userType":["ADMIN","USER"]}`,
+			wantVars:  `{"userType":["ADMIN","USER"]}`,
+		},
+		{
+			name:      "nullable list item null",
+			operation: `query ($userType: [UserType]) { getUsers(userType: $userType) }`,
+			variables: `{"userType":[null,"ADMIN"]}`,
+			wantVars:  `{"userType":[null,"ADMIN"]}`,
+		},
+		{
+			name:      "nested enum list single value",
+			operation: `query ($groups: [[UserType]]) { getUsers(groups: $groups) }`,
+			variables: `{"groups":"ADMIN"}`,
+			wantVars:  `{"groups":[["ADMIN"]]}`,
+		},
+		{
+			name:      "nested enum list null",
+			operation: `query ($groups: [[UserType]]) { getUsers(groups: $groups) }`,
+			variables: `{"groups":null}`,
+			wantVars:  `{"groups":null}`,
+		},
+		{
+			name:      "non-null list null rejected",
+			operation: `query ($userType: [UserType]!) { getUsers(userType: $userType) }`,
+			variables: `{"userType":null}`,
+			wantErr:   `Expected non-nullable type "[UserType]!" not to be null`,
+		},
+		{
+			name:      "non-null list item null rejected",
+			operation: `query ($status: [UserType!]) { getUsers(status: $status) }`,
+			variables: `{"status":[null]}`,
+			wantErr:   `Expected non-nullable type "UserType!" not to be null`,
+		},
+		{
+			name:      "nested input object null enum list",
+			operation: `query ($filter: Filter) { getUsers(filter: $filter) }`,
+			variables: `{"filter":{"userType":null,"username":null}}`,
+			wantVars:  `{"filter":{"userType":null,"username":null}}`,
+		},
+		{
+			name:      "nested input coerces a single enum into a list",
+			operation: `query ($filter: Filter) { getUsers(filter: $filter) }`,
+			variables: `{"filter":{"userType":"ADMIN"}}`,
+			wantVars:  `{"filter":{"userType":["ADMIN"]}}`,
+		},
+		{
+			name:      "default variable value used when omitted",
+			operation: `query ($userType: [UserType] = [ADMIN]) { getUsers(userType: $userType) }`,
+			variables: `{}`,
+			wantVars:  `{"userType":["ADMIN"]}`,
+		},
+		{
+			name:      "explicit null does not apply variable default",
+			operation: `query ($userType: [UserType] = [ADMIN]) { getUsers(userType: $userType) }`,
+			variables: `{"userType":null}`,
+			wantVars:  `{"userType":null}`,
+		},
+		{
+			name:      "invalid enum value",
+			operation: `query ($userType: [UserType]) { getUsers(userType: $userType) }`,
+			variables: `{"userType":["NOPE"]}`,
+			wantErr:   `does not exist in "UserType" enum`,
+		},
+		{
+			name:      "invalid enum value inside nested input",
+			operation: `query ($nested: Nested) { getUsers(nested: $nested) }`,
+			variables: `{"nested":{"filter":{"userType":["NOPE"]}}}`,
+			wantErr:   `does not exist in "UserType" enum`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runTest(t, testCase{
+				schema:            schema,
+				operation:         tc.operation,
+				variables:         tc.variables,
+				withNormalization: true,
+			})
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			def := unsafeparser.ParseGraphqlDocumentString(schema)
+			op := unsafeparser.ParseGraphqlDocumentString(tc.operation)
+			op.Input.Variables = []byte(tc.variables)
+			require.NoError(t, asttransform.MergeDefinitionWithBaseSchema(&def))
+			report := &operationreport.Report{}
+			astnormalization.NewNormalizer(true, true).NormalizeOperation(&op, &def, report)
+			require.False(t, report.HasErrors(), report.Error)
+			assert.JSONEq(t, tc.wantVars, string(op.Input.Variables))
+		})
+	}
+}
+
 type testCase struct {
 	schema, operation, variables string
 	withNormalization            bool
