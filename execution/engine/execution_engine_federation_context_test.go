@@ -35,7 +35,6 @@ import (
 // Reasons a context argument test is skipped. When the engine gains one of these
 // capabilities, delete its constant: the compiler then lists the tests to unskip.
 const (
-	skipNoContextPlanning = "the planner does not resolve context arguments yet"
 	skipNoContextValues   = "the engine does not send context values to subgraphs yet"
 	skipNoContextGrouping = "the loader does not split requests by context value yet"
 )
@@ -327,16 +326,15 @@ func TestExecutionEngine_FederationContextValues(t *testing.T) {
 	}))
 
 	t.Run("no provider on the path", runWithAndCompareError(ExecutionEngineTestCase{
-		skipReason: skipNoContextPlanning,
-		schema:     federationContextSchema(t, federationContextClientSDL),
-		operation:  federationContextOperation(`{ transaction { amountInUserCurrency } }`),
+		schema:    federationContextSchema(t, federationContextClientSDL),
+		operation: federationContextOperation(`{ transaction { amountInUserCurrency } }`),
 		dataSources: []plan.DataSource{
 			// Planning fails before any request is sent, so this response is never used.
 			federationContextAccounts(t, map[string]sendResponse{
 				`{"query":"{transaction {amountInUserCurrency}}"}`: {statusCode: 200, body: `{}`},
 			}),
 		},
-	}, `context argument Transaction.amountInUserCurrency(isoCode:): no type on the path sets context "userContext"`))
+	}, `internal: context argument Transaction.amountInUserCurrency(isoCode:): no type on the path sets context "userContext"`))
 }
 
 // TestExecutionEngine_FederationContextRequests checks what is sent to the subgraph for context
