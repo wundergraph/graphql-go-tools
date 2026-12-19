@@ -3,6 +3,7 @@ package ast
 import (
 	"bytes"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 )
 
@@ -32,8 +33,19 @@ func (d *Document) StringValueContentBytes(ref int) ByteSlice {
 	return d.Input.ByteSlice(d.StringValues[ref].Content)
 }
 
+// StringValueContentString preserves escapes in regular strings and decodes block strings.
+// Use [Document.StringValueAsString] to decode either form.
 func (d *Document) StringValueContentString(ref int) string {
 	return unsafebytes.BytesToString(d.StringValueContentBytes(ref))
+}
+
+// StringValueAsString returns the GraphQL value of a regular or block string.
+func (d *Document) StringValueAsString(ref int) string {
+	value := d.StringValues[ref]
+	if value.BlockString {
+		return d.BlockStringValueContentString(ref)
+	}
+	return escape.UnescapeGraphQLString(d.Input.ByteSliceString(value.Content))
 }
 
 func (d *Document) StringValueIsBlockString(ref int) bool {
@@ -95,8 +107,16 @@ func (d *Document) BlockStringValueContentString(ref int) string {
 }
 
 func (d *Document) StringValuesAreEquals(left, right int) bool {
-	return d.StringValueIsBlockString(left) == d.StringValueIsBlockString(right) &&
-		bytes.Equal(d.StringValueContentBytes(left), d.StringValueContentBytes(right))
+	leftValue, rightValue := d.StringValues[left], d.StringValues[right]
+	if leftValue.BlockString != rightValue.BlockString {
+		return false
+	}
+	if leftValue.BlockString {
+		return bytes.Equal(d.BlockStringValueContentBytes(left), d.BlockStringValueContentBytes(right))
+	}
+	leftRaw := d.Input.ByteSliceString(leftValue.Content)
+	rightRaw := d.Input.ByteSliceString(rightValue.Content)
+	return leftRaw == rightRaw || escape.UnescapeGraphQLString(leftRaw) == escape.UnescapeGraphQLString(rightRaw)
 }
 
 func (d *Document) AddStringValue(value StringValue) (ref int) {

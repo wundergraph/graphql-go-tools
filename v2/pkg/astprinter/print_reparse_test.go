@@ -5,9 +5,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	gqlast "github.com/vektah/gqlparser/v2/ast"
+	"github.com/vektah/gqlparser/v2/parser"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astparser"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafeparser"
 )
 
 func stringContents(doc *ast.Document) []string {
@@ -94,4 +97,32 @@ func FuzzPrintedDocumentParsesAsTheSameDocument(f *testing.F) {
 		require.NoError(t, err)
 		require.Equal(t, printed, printedAgain, "%q", input)
 	})
+}
+
+func TestAddedStringArgumentRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	values := []string{
+		"plain",
+		`a "quoted" word`,
+		`a \ backslash`,
+		`trailing \`,
+		"two\nlines\r\n",
+		"controls\b\f\x00\x1f",
+		`literal \n`,
+	}
+
+	for _, value := range values {
+		doc := unsafeparser.ParseGraphqlDocumentString(`{ a }`)
+		doc.AddArgumentToField(0, doc.AddStringArgument("b", value))
+		printed, err := PrintString(&doc)
+		require.NoError(t, err)
+		reparsed, err := parser.ParseQuery(&gqlast.Source{Input: printed})
+		require.NoError(t, err, "%q", printed)
+		field := reparsed.Operations[0].SelectionSet[0].(*gqlast.Field)
+		arg := field.Arguments.ForName("b")
+		require.NotNil(t, arg)
+		require.Equal(t, gqlast.StringValue, arg.Value.Kind)
+		require.Equal(t, value, arg.Value.Raw)
+	}
 }
