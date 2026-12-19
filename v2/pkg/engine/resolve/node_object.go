@@ -183,6 +183,8 @@ type FieldInfo struct {
 	// For a field on an object type, this will be the name of that object type.
 	// For a field on an interface type, this will be the name of that interface type and all of its possible implementations.
 	ParentTypeNames []string
+	// ExactParentIsInterface: runtime parent type can differ from ExactParentTypeName
+	ExactParentIsInterface bool
 	// NamedType is the underlying node type of the field.
 	// E.g. for a field of type Hobby! this will be Hobby.
 	// For a field of type [Hobby] this will be Hobby.
