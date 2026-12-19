@@ -12,6 +12,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -20,7 +21,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
-	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 )
 
 const (
@@ -161,9 +162,59 @@ func buffer(ctx context.Context) *bytes.Buffer {
 	return bytes.NewBuffer(make([]byte, 0, 64))
 }
 
-func makeHTTPRequest(client *http.Client, ctx context.Context, baseHeaders http.Header, url, method, headers, queryParams []byte, body io.Reader, enableTrace bool, contentType string, contentLength int) ([]byte, error) {
+// eachJSONArrayValue preserves the first error from visit because ArrayEach
+// cannot stop iterating in response to a callback error.
+func eachJSONArrayValue(array []byte, visit func([]byte, jsonparser.ValueType) error) error {
+	var visitErr error
+	_, err := jsonparser.ArrayEach(array, func(value []byte, valueType jsonparser.ValueType, _ int, _ error) {
+		if visitErr == nil {
+			visitErr = visit(value, valueType)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return visitErr
+}
 
-	request, err := http.NewRequestWithContext(ctx, string(method), string(url), body)
+func addQueryParam(query url.Values, input []byte) error {
+	var name, value []byte
+	var nameType, valueType jsonparser.ValueType
+	jsonparser.EachKey(input, func(i int, data []byte, dataType jsonparser.ValueType, err error) {
+		if err != nil {
+			return
+		}
+		switch i {
+		case 0:
+			name, nameType = data, dataType
+		case 1:
+			value, valueType = data, dataType
+		}
+	}, queryParamsKeys...)
+	if len(name) == 0 || len(value) == 0 {
+		return nil
+	}
+	parameterName, err := escape.JSONValueString(name, nameType)
+	if err != nil {
+		return err
+	}
+	addValue := func(value []byte, valueType jsonparser.ValueType) error {
+		decoded, err := escape.JSONValueString(value, valueType)
+		if err != nil {
+			return err
+		}
+		query.Add(parameterName, decoded)
+		return nil
+	}
+	if valueType == jsonparser.Array {
+		return eachJSONArrayValue(value, addValue)
+	}
+	return addValue(value, valueType)
+}
+
+func makeHTTPRequest(client *http.Client, ctx context.Context, baseHeaders http.Header, url, method string, headers, queryParams []byte, body io.Reader, enableTrace bool, contentType string, contentLength int) ([]byte, error) {
+
+	request, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
 		return nil, err
 	}
@@ -173,17 +224,18 @@ func makeHTTPRequest(client *http.Client, ctx context.Context, baseHeaders http.
 	}
 
 	if headers != nil {
-		err = jsonparser.ObjectEach(headers, func(key []byte, value []byte, dataType jsonparser.ValueType, offset int) error {
-			_, err := jsonparser.ArrayEach(value, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
-				if err != nil {
-					return
-				}
+		err = jsonparser.ObjectEach(headers, func(key, values []byte, _ jsonparser.ValueType, _ int) error {
+			return eachJSONArrayValue(values, func(value []byte, valueType jsonparser.ValueType) error {
 				if len(value) == 0 {
-					return
+					return nil
 				}
-				request.Header.Add(string(key), string(value))
+				headerValue, err := escape.JSONValueString(value, valueType)
+				if err != nil {
+					return err
+				}
+				request.Header.Add(string(key), headerValue)
+				return nil
 			})
-			return err
 		})
 		if err != nil {
 			return nil, err
@@ -192,27 +244,8 @@ func makeHTTPRequest(client *http.Client, ctx context.Context, baseHeaders http.
 
 	if queryParams != nil {
 		query := request.URL.Query()
-		_, err = jsonparser.ArrayEach(queryParams, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
-			var (
-				parameterName, parameterValue []byte
-			)
-			jsonparser.EachKey(value, func(i int, bytes []byte, valueType jsonparser.ValueType, err error) {
-				switch i {
-				case 0:
-					parameterName = bytes
-				case 1:
-					parameterValue = bytes
-				}
-			}, queryParamsKeys...)
-			if len(parameterName) != 0 && len(parameterValue) != 0 {
-				if bytes.Equal(parameterValue[:1], literal.LBRACK) {
-					_, _ = jsonparser.ArrayEach(parameterValue, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
-						query.Add(string(parameterName), string(value))
-					})
-				} else {
-					query.Add(string(parameterName), string(parameterValue))
-				}
-			}
+		err = eachJSONArrayValue(queryParams, func(value []byte, _ jsonparser.ValueType) error {
+			return addQueryParam(query, value)
 		})
 		if err != nil {
 			return nil, err
@@ -287,7 +320,10 @@ func makeHTTPRequest(client *http.Client, ctx context.Context, baseHeaders http.
 }
 
 func Do(client *http.Client, ctx context.Context, baseHeaders http.Header, requestInput []byte) (data []byte, err error) {
-	url, method, body, headers, queryParams, enableTrace := requestInputParams(requestInput)
+	url, method, body, headers, queryParams, enableTrace, err := requestInputParams(requestInput)
+	if err != nil {
+		return nil, err
+	}
 	return makeHTTPRequest(client, ctx, baseHeaders, url, method, headers, queryParams, bytes.NewReader(body), enableTrace, ContentTypeJSON, len(body))
 }
 
@@ -298,7 +334,10 @@ func DoMultipartForm(
 		return nil, errors.New("no files provided")
 	}
 
-	url, method, body, headers, queryParams, enableTrace := requestInputParams(requestInput)
+	url, method, body, headers, queryParams, enableTrace, err := requestInputParams(requestInput)
+	if err != nil {
+		return nil, err
+	}
 
 	formValues := map[string]io.Reader{
 		"operations": bytes.NewReader(body),

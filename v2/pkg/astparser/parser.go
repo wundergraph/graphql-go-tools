@@ -58,6 +58,9 @@ func ParseGraphqlDocumentBytes(input []byte) (ast.Document, operationreport.Repo
 	return *doc, report
 }
 
+// max level of nesting. 200 is not expected to be reached by realistic queries.
+const maxNestingDepth = 200
+
 // Parser takes a raw input and turns it into an AST
 // use NewParser() to create a parser
 // Don't create new parsers in the hot path, re-use them.
@@ -67,6 +70,7 @@ type Parser struct {
 	tokenizer            *Tokenizer
 	shouldIndex          bool
 	reportInternalErrors bool
+	nestingDepth         int
 }
 
 // NewParser returns a new parser with all values properly initialized
@@ -459,7 +463,31 @@ Loop:
 	return
 }
 
+func (p *Parser) descend() bool {
+	if p.report.HasErrors() {
+		return false
+	}
+
+	if p.nestingDepth >= maxNestingDepth {
+		nextTokenPosition := p.tokenizer.Peek().TextPosition
+		err := operationreport.ErrNestingDepthLimitExceeded(maxNestingDepth, nextTokenPosition)
+		p.report.AddExternalError(err)
+		return false
+	}
+
+	p.nestingDepth++
+	return true
+}
+
+func (p *Parser) ascend() {
+	p.nestingDepth--
+}
+
 func (p *Parser) ParseValue() (value ast.Value) {
+	if !p.descend() {
+		return
+	}
+	defer p.ascend()
 
 	next, literal := p.peekLiteral()
 
@@ -892,6 +920,10 @@ func (p *Parser) parseNamedType() (ref int) {
 }
 
 func (p *Parser) ParseType() (ref int) {
+	if !p.descend() {
+		return
+	}
+	defer p.ascend()
 
 	first := p.peek()
 
@@ -925,6 +957,9 @@ func (p *Parser) ParseType() (ref int) {
 
 func (p *Parser) parseDescription() ast.Description {
 	tok := p.read()
+	if tok.Keyword == keyword.BLOCKSTRING {
+		tok.Literal = p.document.BlockStringDescriptionContent(tok.Literal)
+	}
 	return ast.Description{
 		IsDefined:     true,
 		Content:       tok.Literal,
@@ -979,10 +1014,7 @@ func (p *Parser) parseInputValueDefinition() int {
 	inputValueDefinition.Colon = p.mustRead(keyword.COLON).TextPosition
 	inputValueDefinition.Type = p.ParseType()
 	if p.peekEquals(keyword.EQUALS) {
-		equals := p.read()
-		inputValueDefinition.DefaultValue.IsDefined = true
-		inputValueDefinition.DefaultValue.Equals = equals.TextPosition
-		inputValueDefinition.DefaultValue.Value = p.ParseValue()
+		inputValueDefinition.DefaultValue = p.parseDefaultValue()
 	}
 	if p.peekEquals(keyword.AT) {
 		inputValueDefinition.Directives = p.parseDirectiveList()
@@ -1246,6 +1278,10 @@ func (p *Parser) parseDirectiveDefinition(description *ast.Description) {
 	}
 
 	directiveDefinition.On = p.mustReadIdentKey(identkeyword.ON).TextPosition
+	if p.report.HasErrors() {
+		// The tokens that follow a failed definition are not its locations.
+		return
+	}
 	p.parseDirectiveLocations(&directiveDefinition.DirectiveLocations)
 	p.document.DirectiveDefinitions = append(p.document.DirectiveDefinitions, directiveDefinition)
 	ref := len(p.document.DirectiveDefinitions) - 1
@@ -1317,7 +1353,18 @@ func (p *Parser) parseDirectiveLocations(locations *ast.DirectiveLocations) {
 	}
 }
 
+// parseSelectionSet parses a selection set, including its braces, and returns its ref.
+// The opening brace is required: callers for which the selection set is optional,
+// such as fields, must check for it before calling.
+// If the brace is missing, the set is empty, or a selection fails to parse,
+// an error is reported and the result is (ast.InvalidRef, false).
+// A selection set is stored once its closing brace is read, so nested sets
+// get lower refs than the set that contains them.
 func (p *Parser) parseSelectionSet() (int, bool) {
+	// Do not descend after an error.
+	if p.report.HasErrors() {
+		return ast.InvalidRef, false
+	}
 
 	var set ast.SelectionSet
 
@@ -1465,9 +1512,7 @@ func (p *Parser) parseInlineFragment(spread position.Position) int {
 		fragment.Directives = p.parseDirectiveList()
 		fragment.HasDirectives = len(fragment.Directives.Refs) > 0
 	}
-	if p.peekEquals(keyword.LBRACE) {
-		fragment.SelectionSet, fragment.HasSelections = p.parseSelectionSet()
-	}
+	fragment.SelectionSet, fragment.HasSelections = p.parseSelectionSet()
 	p.document.InlineFragments = append(p.document.InlineFragments, fragment)
 	return len(p.document.InlineFragments) - 1
 }
@@ -1608,7 +1653,12 @@ func (p *Parser) parseVariableDefinition(description *ast.Description) int {
 
 func (p *Parser) parseDefaultValue() ast.DefaultValue {
 	equals := p.mustRead(keyword.EQUALS).TextPosition
+	// ParseValue appends variable references in source order, including nested ones.
+	numVariables := len(p.document.VariableValues)
 	value := p.ParseValue()
+	if len(p.document.VariableValues) > numVariables && !p.report.HasErrors() {
+		p.report.AddExternalError(operationreport.ErrDefaultValueMustBeConstant(p.document.VariableValues[numVariables].Dollar))
+	}
 	return ast.DefaultValue{
 		IsDefined: true,
 		Equals:    equals,
