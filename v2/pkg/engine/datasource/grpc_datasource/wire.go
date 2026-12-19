@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 	protoref "google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	"github.com/wundergraph/astjson"
 )
@@ -37,6 +38,19 @@ type wireMessage struct {
 	runtime     *runtimeMessage
 	oneOfType   OneOfType
 	oneOfFields map[string][]wireField
+}
+
+// inputFieldMask reads the original JSON keys, including explicit nulls but
+// excluding defaults added by the encoder. Each nested input has its own mask.
+func (w *wireMessage) inputFieldMask(data *astjson.Value) *fieldmaskpb.FieldMask {
+	mask := &fieldmaskpb.FieldMask{Paths: make([]string, 0, len(w.fields))}
+	for i := range w.fields {
+		field := &w.fields[i]
+		if data.Exists(field.jsonPath) {
+			mask.Paths = append(mask.Paths, field.runtime.name)
+		}
+	}
+	return mask
 }
 
 type wireField struct {
