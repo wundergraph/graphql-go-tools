@@ -124,3 +124,11 @@ func TestJSONEscapeIndexFindsEveryByteAtEveryPosition(t *testing.T) {
 		assert.Equal(t, 9, jsonEscapeIndex("abcdefghi\\\"\x00"))
 	})
 }
+
+func TestNeedsJSONEscape(t *testing.T) {
+	for in, want := range map[string]bool{"": false, "abc_123": false, "a\"b": true, `a\b`: true, "a\nb": true, "\x01": true, "é": false} {
+		if got := NeedsJSONEscape(in); got != want {
+			t.Errorf("NeedsJSONEscape(%q) = %v, want %v", in, got, want)
+		}
+	}
+}

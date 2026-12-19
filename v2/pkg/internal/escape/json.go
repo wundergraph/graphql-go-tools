@@ -72,6 +72,11 @@ func JSONString(dst []byte, s string) []byte {
 	}
 }
 
+// NeedsJSONEscape reports whether JSONString would change s.
+func NeedsJSONEscape(s string) bool {
+	return jsonEscapeIndex(s) != len(s)
+}
+
 // WriteJSONString writes what JSONString appends to w. It does not allocate,
 // and a value with nothing to escape is passed to w in one piece.
 func WriteJSONString(w io.StringWriter, s string) error {
