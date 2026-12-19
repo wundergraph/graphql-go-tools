@@ -1,0 +1,38 @@
+name: Setup Go tools
+description: Install Go tools with mise and cache Go modules and builds
+inputs:
+  tools:
+    description: Space-separated mise tools to install in addition to Go
+    default: ''
+runs:
+  using: composite
+  steps:
+    # Locked installs verify cached archives. Restored installed tools are not verified.
+    - name: Cache mise downloads
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/mise-cache/downloads-cas
+        key: mise-downloads-${{ runner.os }}-${{ runner.arch }}-go-${{ inputs.tools }}-${{ hashFiles('mise.lock') }}
+        restore-keys: mise-downloads-${{ runner.os }}-${{ runner.arch }}-go-${{ inputs.tools }}-
+    - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+      env:
+        MISE_CACHE_DIR: ${{ runner.temp }}/mise-cache
+      with:
+        version: '2026.11.12'
+        cache: false
+        install_args: --locked go ${{ inputs.tools }}
+        monorepo: false
+    - name: Find Go cache directories
+      id: go-env
+      shell: bash
+      run: |
+        echo "modcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+        echo "cache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+        echo "version=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+        echo "::add-matcher::$GITHUB_ACTION_PATH/problem-matcher.json"
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ${{ steps.go-env.outputs.modcache }}
+          ${{ steps.go-env.outputs.cache }}
+        key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.version }}-${{ hashFiles('**/go.sum', 'go.work.sum', 'mise.lock') }}

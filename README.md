@@ -810,6 +810,36 @@ Following, here's a list of all the important packages in this library and what 
 Feel free to file an issue in case of bugs.
 We're open to your ideas to enhance the repository.
 
+### v2 development
+
+[mise](https://mise.jdx.dev/getting-started.html) provides the Go toolchain,
+gotestsum, and golangci-lint versions used by v2 and execution CI. The root
+configuration makes those tools available in every module. With Make installed,
+run these commands from the repository root:
+
+```sh
+mise trust
+mise install
+mise run make -C v2 test
+mise run make -C execution test
+mise run make -C v2 generate
+```
+
+`mise run make` forwards Make flags, targets, and variable assignments from
+the current directory. For example, `mise run make -C v2 -n test FORMAT=short`
+prints the test command without running it.
+
+`mise install` also installs gopls and Delve for editors and debugging. CI
+installs only the tools each job needs and caches tool downloads, not installed
+executables.
+
+With mise activated in your shell, you can run `make` directly. Code generators
+and benchmark comparison still use `go tool`. The Go version in `mise.toml`
+does not change the minimum version in `v2/go.mod`.
+
+To update a mise-managed tool, edit `mise.toml`, run `mise lock` from the
+repository root, and commit the updated `mise.lock`.
+
 You are open to contribute via PR's.
 Please open an issue to discuss your idea before implementing it so we can have a discussion.
 Make sure to comply with the linting rules.

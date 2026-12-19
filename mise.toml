@@ -1,0 +1,19 @@
+min_version = "2026.11.12"
+
+[env]
+GOTOOLCHAIN = "local"
+
+[tools]
+go = "1.26.11"
+gotestsum = "1.13.0"
+golangci-lint = "2.13.2"
+
+# Editor and debugger tools. CI installs only the tools each job needs.
+"go:golang.org/x/tools/gopls" = "0.23.0"
+"aqua:go-delve/delve" = "1.27.2"
+
+[tasks.make]
+description = "Run make with the project's tools and pass arguments through unchanged"
+dir = "{{ cwd }}"
+raw_args = true
+run = "make"
