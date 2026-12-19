@@ -55,10 +55,12 @@ func (a *deferTestAuthorizer) RenderResponseExtension(_ *Context, _ io.Writer) e
 // walk (F05). Any other field is written through unchanged.
 type deferTestFieldRenderer struct {
 	errOnField string
+	// errOnValue limits the error to this JSON value, when set.
+	errOnValue string
 }
 
 func (r *deferTestFieldRenderer) RenderFieldValue(_ *Context, value FieldValue, out io.Writer) error {
-	if value.Name == r.errOnField {
+	if value.Name == r.errOnField && (r.errOnValue == "" || string(value.Data) == r.errOnValue) {
 		return errors.New("field renderer error on " + value.Name)
 	}
 	_, err := out.Write(value.Data)

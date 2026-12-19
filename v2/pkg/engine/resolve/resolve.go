@@ -728,7 +728,8 @@ func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *Def
 	groupLoader := NewLoader(r.options, r.allowedErrorExtensionFields, r.allowedErrorFields, r.subgraphRequestSingleFlight, dc.arena, dc.db, nil)
 	groupLoader.Init(ctx, dc.info) // fresh taintedObjs; errors=nil
 
-	if fetchErr := groupLoader.ResolveFetchNode(group.Fetches); fetchErr != nil {
+	fetchErr := groupLoader.ResolveFetchNode(group.Fetches)
+	if fetchErr != nil && ctx.ExecutionOptions.DeferResponseFormat != DeferResponseFormatLegacy {
 		// A hard fetch-phase error (e.g. pre-fetch authorizer/rate-limiter error) is
 		// scoped to this defer's completed entry: the announced pending is completed
 		// with the error and the stream terminates.
@@ -763,6 +764,9 @@ func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *Def
 
 	descriptor := dc.resolvable.deferDescriptors[group.DeferID]
 	dc.resolvable.currentDefer = &descriptor
+	// Legacy format: after a failed fetch each item gets a copy of the error,
+	// and the nested defers are cancelled.
+	dc.resolvable.legacyFrame.hardErr = fetchErr
 	liveChildren, err := dc.resolvable.ResolveDeferBatch(dc.response.Response.Data, dc.writer, outstanding)
 	if err != nil {
 		return nil, err
