@@ -234,5 +234,8 @@ func (t *connectTransport) Invoke(ctx context.Context, methodFullName string, in
 	// repeated-field values across invocations.
 	proto.Reset(outDyn)
 	proto.Merge(outDyn, resp.Msg)
+	if m := callMetadataFrom(ctx); m != nil {
+		m.recordConnect(resp.Header(), resp.Trailer())
+	}
 	return nil
 }

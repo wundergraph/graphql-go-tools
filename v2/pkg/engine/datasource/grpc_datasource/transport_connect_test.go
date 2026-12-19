@@ -403,3 +403,32 @@ func TestConnectTransport_Interceptors(t *testing.T) {
 	require.Equal(t, int32(1), interceptorCalls.Load())
 	require.Equal(t, "applied", <-receivedHeader)
 }
+
+func TestConnectTransport_Invoke_RecordsCacheMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/proto")
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Vary", "x-tenant")
+		w.Header().Set("Cache-Tag", "a, b")
+		// Connect unary sends trailers as prefixed headers.
+		w.Header().Set("Trailer-Cache-Tag", "c")
+		w.Header().Set("Trailer-Cache-Entity-Tags", `[["e:1"]]`)
+		w.Header().Set("Trailer-Vary", "x-late")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	transport := NewConnectTransport(ConnectTransportConfig{BaseURL: server.URL, Encoding: ConnectEncodingProtobuf})
+	compiler := newTestCompiler(t)
+	inputMsg := dynamicpb.NewMessage(findMessageDesc(t, compiler, "productv1.QueryCategoryRequest"))
+	outputMsg := dynamicpb.NewMessage(findMessageDesc(t, compiler, "productv1.QueryCategoryResponse"))
+
+	ctx, m := withCallMetadata(context.Background())
+	require.NoError(t, transport.Invoke(ctx, "/productv1.ProductService/QueryCategory", inputMsg, outputMsg))
+	require.Equal(t, "max-age=60", m.header.Get("Cache-Control"))
+	require.Equal(t, []string{"x-tenant", "x-late"}, m.header.Values("Vary"), "trailers are read as headers are")
+	require.Empty(t, m.header.Get("Content-Type"))
+	require.Equal(t, []string{"a", "b", "c"}, m.tags, "tags come from headers and trailers")
+	require.True(t, m.entityTagsSet)
+	require.Equal(t, [][]string{{"e:1"}}, m.entityTags)
+}
