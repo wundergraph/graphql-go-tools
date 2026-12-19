@@ -232,6 +232,23 @@ func TestDirectiveIncludeVisitor(t *testing.T) {
 					}
 				}`, `{"yes":true,"no":false}`)
 	})
+	t.Run("skip include with an additional directive", func(t *testing.T) {
+		runWithVariables(t, directiveIncludeSkip, testDefinition, `
+				query($yes: Boolean!) {
+					dog {
+						name
+						nickname @include(if: $yes) @skip(if: $yes) @custom
+						... @include(if: $yes) @skip(if: $yes) @custom {
+							includeName: name
+						}
+					}
+				}`, `
+				query($yes: Boolean!) {
+					dog {
+						name
+					}
+				}`, `{"yes":true}`)
+	})
 	t.Run("skip should respect default values for variables", func(t *testing.T) {
 		runWithVariables(t, directiveIncludeSkip, testDefinition, `
 				query($yes: Boolean = true, $no: Boolean = false) {
