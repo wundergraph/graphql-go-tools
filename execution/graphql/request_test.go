@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/middleware/operation_complexity"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/starwars"
@@ -294,20 +295,15 @@ func TestRequest_OperationType(t *testing.T) {
 
 func TestRequest_ValidateForSchema_IntrospectionIsOneOf(t *testing.T) {
 	schema, err := NewSchemaFromString(`
-        type Query { search(by: SearchBy!): String }
-        input SearchBy @oneOf { id: ID name: String }
-    `)
-	if err != nil {
-		t.Fatalf("schema: %v", err)
-	}
-	r := Request{Query: `{ __type(name: "SearchBy") { name isOneOf } }`}
-	result, err := r.ValidateForSchema(schema)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !result.Valid {
-		t.Errorf("query selecting __Type.isOneOf was rejected: %v", result.Errors)
-	}
+		type Query { search(by: SearchBy!): String }
+		input SearchBy @oneOf { id: ID name: String }
+	`)
+	require.NoError(t, err)
+
+	request := Request{Query: `{ __type(name: "SearchBy") { name isOneOf } }`}
+	result, err := request.ValidateForSchema(schema)
+	require.NoError(t, err)
+	assert.True(t, result.Valid, "query selecting __Type.isOneOf was rejected: %v", result.Errors)
 }
 
 const namedIntrospectionQuery = `{"operationName":"IntrospectionQuery","variables":{},"query":"query IntrospectionQuery {\n  __schema {\n    queryType {\n      name\n    }\n    mutationType {\n      name\n    }\n    subscriptionType {\n      name\n    }\n    types {\n      ...FullType\n    }\n    directives {\n      name\n      description\n      locations\n      args {\n        ...InputValue\n      }\n    }\n  }\n}\n\nfragment FullType on __Type {\n  kind\n  name\n  description\n  fields(includeDeprecated: true) {\n    name\n    description\n    args {\n      ...InputValue\n    }\n    type {\n      ...TypeRef\n    }\n    isDeprecated\n    deprecationReason\n  }\n  inputFields {\n    ...InputValue\n  }\n  interfaces {\n    ...TypeRef\n  }\n  enumValues(includeDeprecated: true) {\n    name\n    description\n    isDeprecated\n    deprecationReason\n  }\n  possibleTypes {\n    ...TypeRef\n  }\n}\n\nfragment InputValue on __InputValue {\n  name\n  description\n  type {\n    ...TypeRef\n  }\n  defaultValue\n}\n\nfragment TypeRef on __Type {\n  kind\n  name\n  ofType {\n    kind\n    name\n    ofType {\n      kind\n      name\n      ofType {\n        kind\n        name\n        ofType {\n          kind\n          name\n          ofType {\n            kind\n            name\n            ofType {\n              kind\n              name\n              ofType {\n                kind\n                name\n              }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n"}`

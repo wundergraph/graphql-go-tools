@@ -13,7 +13,6 @@ const (
 	DeprecatedDirectiveName  = "deprecated"
 	DeprecationReasonArgName = "reason"
 	SpecifiedByDirectiveName = "specifiedBy"
-	OneOfDirectiveName       = "oneOf"
 )
 
 type Generator struct {
@@ -317,7 +316,7 @@ func (i *introspectionVisitor) EnterInputObjectTypeDefinition(ref int) {
 	i.currentType.Name = i.definition.InputObjectTypeDefinitionNameString(ref)
 	i.currentType.Description = i.definition.InputObjectTypeDefinitionDescriptionString(ref)
 
-	isOneOf := i.definition.InputObjectTypeDefinitions[ref].Directives.HasDirectiveByName(i.definition, OneOfDirectiveName)
+	isOneOf := i.definition.InputObjectTypeDefinitions[ref].Directives.HasDirectiveByName(i.definition, "oneOf")
 	i.currentType.IsOneOf = &isOneOf
 }
 
