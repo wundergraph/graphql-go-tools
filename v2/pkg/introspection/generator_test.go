@@ -83,6 +83,7 @@ func TestGenerator_Generate_IsOneOf(t *testing.T) {
 		type Query { search(by: SearchBy!, filter: Filter): String }
 		input SearchBy @oneOf { id: ID name: String }
 		input Filter { limit: Int }
+		directive @searchable(by: [SearchBy!], filter: Filter, limit: Int) on FIELD_DEFINITION
 	`)
 	require.False(t, report.HasErrors(), report.Error())
 	require.NoError(t, asttransform.MergeDefinitionWithBaseSchema(&definition))
@@ -102,4 +103,31 @@ func TestGenerator_Generate_IsOneOf(t *testing.T) {
 	require.False(t, *isOneOfByName["Filter"])
 	require.Contains(t, isOneOfByName, "Query")
 	require.Nil(t, isOneOfByName["Query"])
+
+	t.Run("type references", func(t *testing.T) {
+		var args []InputValue
+		for _, directive := range data.Schema.Directives {
+			if directive.Name == "searchable" {
+				args = directive.Args
+			}
+		}
+		require.Len(t, args, 3)
+
+		// [SearchBy!]: the wrappers are null, the named input object is true
+		list := args[0].Type
+		require.Equal(t, LIST, list.Kind)
+		require.Nil(t, list.IsOneOf)
+		nonNull := list.OfType
+		require.Equal(t, NONNULL, nonNull.Kind)
+		require.Nil(t, nonNull.IsOneOf)
+		require.NotNil(t, nonNull.OfType.IsOneOf)
+		require.True(t, *nonNull.OfType.IsOneOf)
+
+		// Filter: an input object without @oneOf is false
+		require.NotNil(t, args[1].Type.IsOneOf)
+		require.False(t, *args[1].Type.IsOneOf)
+
+		// Int: not an input object
+		require.Nil(t, args[2].Type.IsOneOf)
+	})
 }

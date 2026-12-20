@@ -125,6 +125,8 @@ type TypeRef struct {
 	Name     *string    `json:"name"`
 	OfType   *TypeRef   `json:"ofType"`
 	TypeName string     `json:"__typename"`
+	// must be non-null for INPUT_OBJECT, otherwise null.
+	IsOneOf *bool `json:"isOneOf,omitempty"`
 }
 
 type Field struct {

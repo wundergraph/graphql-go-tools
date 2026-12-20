@@ -743,6 +743,53 @@ func TestExecutionEngine_Execute(t *testing.T) {
 			},
 		))
 
+		t.Run("execute type introspection query with isOneOf on nested type references", runWithoutError(
+			ExecutionEngineTestCase{
+				schema: oneOfInputSchema(t),
+				operation: func(t *testing.T) graphql.Request {
+					return graphql.Request{
+						OperationName: "myIntrospection",
+						Query: `
+							query myIntrospection {
+								arguments: __type(name: "Query") {
+									fields {
+										type {
+											name
+											isOneOf
+										}
+										args {
+											name
+											type {
+												kind
+												name
+												isOneOf
+												ofType {
+													kind
+													name
+													isOneOf
+												}
+											}
+										}
+									}
+								}
+								inputFields: __type(name: "Filter") {
+									inputFields {
+										name
+										type {
+											kind
+											name
+											isOneOf
+										}
+									}
+								}
+							}
+						`,
+					}
+				},
+				expectedResponse: `{"data":{"arguments":{"fields":[{"type":{"name":"String","isOneOf":null},"args":[{"name":"by","type":{"kind":"NON_NULL","name":null,"isOneOf":null,"ofType":{"kind":"INPUT_OBJECT","name":"SearchBy","isOneOf":true}}},{"name":"filter","type":{"kind":"INPUT_OBJECT","name":"Filter","isOneOf":false,"ofType":null}}]}]},"inputFields":{"inputFields":[{"name":"limit","type":{"kind":"SCALAR","name":"Int","isOneOf":null}},{"name":"by","type":{"kind":"INPUT_OBJECT","name":"SearchBy","isOneOf":true}}]}}}`,
+			},
+		))
+
 		t.Run("execute type introspection query for input - include deprecated inputFields", runWithoutError(
 			ExecutionEngineTestCase{
 				schema: schema,

@@ -232,6 +232,7 @@ func oneOfInputSchema(t *testing.T) *graphql.Schema {
 
 		input Filter {
 			limit: Int
+			by: SearchBy
 		}`
 
 	schema, err := graphql.NewSchemaFromString(schemaString)
