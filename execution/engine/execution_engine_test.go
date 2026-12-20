@@ -729,11 +729,17 @@ func TestExecutionEngine_Execute(t *testing.T) {
 									kind
 									isOneOf
 								}
+								__schema {
+									types {
+										name
+										isOneOf
+									}
+								}
 							}
 						`,
 					}
 				},
-				expectedResponse: `{"data":{"oneOf":{"name":"SearchBy","kind":"INPUT_OBJECT","isOneOf":true},"plain":{"name":"Filter","kind":"INPUT_OBJECT","isOneOf":false},"object":{"name":"Query","kind":"OBJECT","isOneOf":null}}}`,
+				expectedResponse: `{"data":{"oneOf":{"name":"SearchBy","kind":"INPUT_OBJECT","isOneOf":true},"plain":{"name":"Filter","kind":"INPUT_OBJECT","isOneOf":false},"object":{"name":"Query","kind":"OBJECT","isOneOf":null},"__schema":{"types":[{"name":"Query","isOneOf":null},{"name":"SearchBy","isOneOf":true},{"name":"Filter","isOneOf":false},{"name":"Int","isOneOf":null},{"name":"Float","isOneOf":null},{"name":"String","isOneOf":null},{"name":"Boolean","isOneOf":null},{"name":"ID","isOneOf":null}]}}}`,
 			},
 		))
 

@@ -76,3 +76,30 @@ func TestGenerator_Generate_Interfaces_Implementing_Interfaces(t *testing.T) {
 		diffview.NewGoland().DiffViewBytes("interfaces_implements_interfaces", fixture, outputPretty)
 	}
 }
+
+func TestGenerator_Generate_IsOneOf(t *testing.T) {
+	definition, report := astparser.ParseGraphqlDocumentString(`
+		schema { query: Query }
+		type Query { search(by: SearchBy!, filter: Filter): String }
+		input SearchBy @oneOf { id: ID name: String }
+		input Filter { limit: Int }
+	`)
+	require.False(t, report.HasErrors(), report.Error())
+	require.NoError(t, asttransform.MergeDefinitionWithBaseSchema(&definition))
+
+	var data Data
+	NewGenerator().Generate(&definition, &report, &data)
+	require.False(t, report.HasErrors(), report.Error())
+
+	isOneOfByName := make(map[string]*bool, len(data.Schema.Types))
+	for _, fullType := range data.Schema.Types {
+		isOneOfByName[fullType.Name] = fullType.IsOneOf
+	}
+
+	require.NotNil(t, isOneOfByName["SearchBy"])
+	require.True(t, *isOneOfByName["SearchBy"])
+	require.NotNil(t, isOneOfByName["Filter"])
+	require.False(t, *isOneOfByName["Filter"])
+	require.Contains(t, isOneOfByName, "Query")
+	require.Nil(t, isOneOfByName["Query"])
+}
