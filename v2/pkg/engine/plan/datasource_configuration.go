@@ -3,6 +3,7 @@ package plan
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/jensneuse/abstractlogger"
@@ -85,8 +86,13 @@ type fieldsIndex struct {
 	externalFields map[string]struct{}
 }
 
+// Init builds the lookup indexes for nodes, context providers and arguments, and keys.
+// It must run before the metadata is used for planning.
 func (d *DataSourceMetadata) Init() error {
 	d.InitNodesIndex()
+	if err := d.FederationMetaData.initContextIndexes(); err != nil {
+		return err
+	}
 	return d.InitKeys()
 }
 
@@ -269,6 +275,13 @@ func NewDataSourceConfigurationWithName[T any](id string, name string, factory P
 		factory:            factory,
 		custom:             customConfig,
 		hash:               DSHash(xxhash.Sum64([]byte(id))),
+	}
+	if metadata != nil && (len(metadata.ContextProviders) > 0 || len(metadata.ContextArguments) > 0) {
+		// Validated here rather than in Init, which has neither the upstream schema nor the data source name.
+		schema, _ := dsc.UpstreamSchema()
+		if err := validateContextConfiguration(&metadata.FederationMetaData, schema); err != nil {
+			return nil, fmt.Errorf("data source %q: %w", name, err)
+		}
 	}
 	if metadata != nil && metadata.CostConfig != nil && len(metadata.CostConfig.ListSizes) > 0 {
 		if schema, ok := dsc.UpstreamSchema(); ok && schema != nil {

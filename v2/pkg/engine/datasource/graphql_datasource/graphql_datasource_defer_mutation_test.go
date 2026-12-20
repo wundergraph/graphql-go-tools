@@ -561,7 +561,10 @@ func TestGraphQLDataSourceDeferMutation(t *testing.T) {
 				mutation CreateUser {
 					u: createUser {
 						id
-						... @defer(label: "outer") {
+						... @defer(label: """
+							outer "label"
+							on two lines
+						""") {
 							lastName
 							... @defer(label: "inner") {
 								title
@@ -573,7 +576,7 @@ func TestGraphQLDataSourceDeferMutation(t *testing.T) {
 			&plan.DeferResponsePlan{
 				Response: &resolve.GraphQLDeferResponse{
 					DeferDescriptors: map[int]resolve.DeferDescriptor{
-						1: {ID: 1, ParentID: 0, Label: "outer", Path: []string{"u"}},
+						1: {ID: 1, ParentID: 0, Label: "outer \"label\"\non two lines", Path: []string{"u"}},
 						2: {ID: 2, ParentID: 1, Label: "inner", Path: []string{"u"}},
 					},
 					Response: &resolve.GraphQLResponse{
