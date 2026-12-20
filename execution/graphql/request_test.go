@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/middleware/operation_complexity"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/starwars"
@@ -298,11 +297,11 @@ func TestRequest_ValidateForSchema_IntrospectionIsOneOf(t *testing.T) {
 		type Query { search(by: SearchBy!): String }
 		input SearchBy @oneOf { id: ID name: String }
 	`)
-	require.NoError(t, err)
+	assert.NoError(t, err)
 
 	request := Request{Query: `{ __type(name: "SearchBy") { name isOneOf } }`}
 	result, err := request.ValidateForSchema(schema)
-	require.NoError(t, err)
+	assert.NoError(t, err)
 	assert.True(t, result.Valid, "query selecting __Type.isOneOf was rejected: %v", result.Errors)
 }
 
