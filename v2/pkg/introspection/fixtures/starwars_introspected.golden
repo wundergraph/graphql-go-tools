@@ -1588,7 +1588,8 @@
         ],
         "interfaces": [],
         "possibleTypes": [],
-        "__typename": "__Type"
+        "__typename": "__Type",
+        "isOneOf": false
       },
       {
         "kind": "INPUT_OBJECT",
@@ -1655,7 +1656,8 @@
         ],
         "interfaces": [],
         "possibleTypes": [],
-        "__typename": "__Type"
+        "__typename": "__Type",
+        "isOneOf": false
       },
       {
         "kind": "OBJECT",

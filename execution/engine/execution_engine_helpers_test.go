@@ -219,6 +219,26 @@ func heroWithArgumentSchema(t *testing.T) *graphql.Schema {
 	return schema
 }
 
+func oneOfInputSchema(t *testing.T) *graphql.Schema {
+	schemaString := `
+		type Query {
+			search(by: SearchBy!, filter: Filter): String
+		}
+
+		input SearchBy @oneOf {
+			id: ID
+			name: String
+		}
+
+		input Filter {
+			limit: Int
+		}`
+
+	schema, err := graphql.NewSchemaFromString(schemaString)
+	require.NoError(t, err)
+	return schema
+}
+
 func moviesSchema(t *testing.T) *graphql.Schema {
 	schemaString := `
 type Movie {

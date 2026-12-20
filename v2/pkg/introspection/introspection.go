@@ -70,6 +70,8 @@ type FullType struct {
 	TypeName      string    `json:"__typename"`
 	// may be non-null for custom SCALAR, otherwise null.
 	SpecifiedByURL *string `json:"specifiedByURL,omitempty"`
+	// must be non-null for INPUT_OBJECT, otherwise null.
+	IsOneOf *bool `json:"isOneOf,omitempty"`
 }
 
 func NewFullType() *FullType {

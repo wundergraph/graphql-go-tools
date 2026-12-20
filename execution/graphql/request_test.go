@@ -292,7 +292,7 @@ func TestRequest_OperationType(t *testing.T) {
 	})
 }
 
-func TestRepro_IsOneOf_MissingFromIntrospection(t *testing.T) {
+func TestRequest_ValidateForSchema_IntrospectionIsOneOf(t *testing.T) {
 	schema, err := NewSchemaFromString(`
         type Query { search(by: SearchBy!): String }
         input SearchBy @oneOf { id: ID name: String }

@@ -706,6 +706,37 @@ func TestExecutionEngine_Execute(t *testing.T) {
 			},
 		))
 
+		t.Run("execute type introspection query with isOneOf", runWithoutError(
+			ExecutionEngineTestCase{
+				schema: oneOfInputSchema(t),
+				operation: func(t *testing.T) graphql.Request {
+					return graphql.Request{
+						OperationName: "myIntrospection",
+						Query: `
+							query myIntrospection {
+								oneOf: __type(name: "SearchBy") {
+									name
+									kind
+									isOneOf
+								}
+								plain: __type(name: "Filter") {
+									name
+									kind
+									isOneOf
+								}
+								object: __type(name: "Query") {
+									name
+									kind
+									isOneOf
+								}
+							}
+						`,
+					}
+				},
+				expectedResponse: `{"data":{"oneOf":{"name":"SearchBy","kind":"INPUT_OBJECT","isOneOf":true},"plain":{"name":"Filter","kind":"INPUT_OBJECT","isOneOf":false},"object":{"name":"Query","kind":"OBJECT","isOneOf":null}}}`,
+			},
+		))
+
 		t.Run("execute type introspection query for input - include deprecated inputFields", runWithoutError(
 			ExecutionEngineTestCase{
 				schema: schema,
