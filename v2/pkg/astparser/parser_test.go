@@ -2892,6 +2892,30 @@ func TestErrorReport(t *testing.T) {
 			t.Fatalf("want:\n%s\ngot:\n%s\n", want, report.Error())
 		}
 	})
+	t.Run("alias with JSON escape sequence", func(t *testing.T) {
+		_, report := ParseGraphqlDocumentString(`{ a: employee(id: 1) { \u0023x: rootFieldThrowsError tag } b: employee(id: 1) { \u000atag: startDate } }`)
+
+		if !report.HasErrors() {
+			t.Fatalf("want err, got nil")
+		}
+
+		want := "external: unexpected token - got: UNDEFINED want one of: [RBRACE IDENT SPREAD], locations: [{Line:1 Column:24}], path: []"
+		if report.Error() != want {
+			t.Fatalf("want:\n%s\ngot:\n%s\n", want, report.Error())
+		}
+	})
+	t.Run("name with dash", func(t *testing.T) {
+		_, report := ParseGraphqlDocumentString(`query foo-bar { a }`)
+
+		if !report.HasErrors() {
+			t.Fatalf("want err, got nil")
+		}
+
+		want := "external: unexpected token - got: SUB want one of: [LBRACE], locations: [{Line:1 Column:10}], path: []"
+		if report.Error() != want {
+			t.Fatalf("want:\n%s\ngot:\n%s\n", want, report.Error())
+		}
+	})
 }
 
 func TestParseStarwars(t *testing.T) {
