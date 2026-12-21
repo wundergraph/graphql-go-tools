@@ -78,15 +78,16 @@ type FrozenObjectMeta struct {
 
 // FrozenEnumMeta holds enum-only metadata (1 entry per Enum node).
 type FrozenEnumMeta struct {
-	EnumROMID          uint32  // 1-based SchemaROM EnumSet ID (0 = inline fallback)
+	EnumROMID          uint32 // 1-based SchemaROM EnumSet ID (0 = inline fallback)
 	_                  uint32
 	Values             ListRef // fallback sorted StrRef slice when ROM == nil
 	InaccessibleValues ListRef // fallback sorted StrRef slice when ROM == nil
 }
 
-// FrozenFieldInfo stores only the execution-relevant subset of resolve.FieldInfo.
-// Allocated only for fields with HasAuthorizationRule == true (or all fields when
-// FreezeOptions.KeepAllFieldInfo is set for custom field-value renderers).
+// FrozenFieldInfo stores the execution-relevant subset of resolve.FieldInfo.
+// Name, ExactParentTypeName, and NamedType are always preserved for custom
+// field-value renderers; DataSourceID and DataSourceName are retained for
+// fields with authorization rules.
 type FrozenFieldInfo struct {
 	Name                StrRef
 	ExactParentTypeName StrRef

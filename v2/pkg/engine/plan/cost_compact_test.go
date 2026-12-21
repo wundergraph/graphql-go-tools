@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/wundergraph/astjson"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
@@ -41,11 +42,11 @@ func buildRichCostCalculator() *CostCalculator {
 				hasVariable:   true,
 				varName:       "filter",
 				inputObjectFieldTypes: map[FieldCoordinate]inputObjectField{
-					{TypeName: "ProductFilter", FieldName: "limit"}: {unwrappedTypeName: "Int"},
-					{TypeName: "ProductFilter", FieldName: "tags"}:  {unwrappedTypeName: "TagInput", isList: true, isInputObject: true},
+					{TypeName: "ProductFilter", FieldName: "limit"}:  {unwrappedTypeName: "Int"},
+					{TypeName: "ProductFilter", FieldName: "tags"}:   {unwrappedTypeName: "TagInput", isList: true, isInputObject: true},
 					{TypeName: "ProductFilter", FieldName: "nested"}: {unwrappedTypeName: "NestedFilter", isInputObject: true},
-					{TypeName: "TagInput", FieldName: "code"}:       {unwrappedTypeName: "String"},
-					{TypeName: "NestedFilter", FieldName: "score"}:  {unwrappedTypeName: "Int"},
+					{TypeName: "TagInput", FieldName: "code"}:        {unwrappedTypeName: "String"},
+					{TypeName: "NestedFilter", FieldName: "score"}:   {unwrappedTypeName: "Int"},
 				},
 			},
 		},
@@ -120,7 +121,7 @@ func buildRichCostCalculator() *CostCalculator {
 					HasWeight:                true,
 					DirectiveArgumentWeights: map[string]int{"tag.name": 6},
 				},
-				{TypeName: "Book", FieldName: "pages"}:        {Weight: 2, HasWeight: true},
+				{TypeName: "Book", FieldName: "pages"}:         {Weight: 2, HasWeight: true},
 				{TypeName: "ProductFilter", FieldName: "tags"}: {Weight: 4, HasWeight: true},
 				{TypeName: "TagInput", FieldName: "code"}:      {Weight: 3, HasWeight: true},
 				{TypeName: "NestedFilter", FieldName: "score"}: {Weight: 5, HasWeight: true},
@@ -188,8 +189,8 @@ func TestCompactCostCalculatorMatchesNativeTreeOnEstimateActualAndSliceValidatio
 	}
 
 	typeStats := map[string]resolve.TypeNameStats{
-		"Query.products":       {Size: 1, TypeNames: map[string]int{"ProductConnection": 1}},
-		"Query.products.nodes": {Size: 4, TypeNames: map[string]int{"Book": 3, "Movie": 1}},
+		"Query.products":             {Size: 1, TypeNames: map[string]int{"ProductConnection": 1}},
+		"Query.products.nodes":       {Size: 4, TypeNames: map[string]int{"Book": 3, "Movie": 1}},
 		"Query.products.nodes.title": {Size: 4},
 		"Query.products.nodes.pages": {Size: 3},
 		"Query.products.nodes.cast":  {Size: 5, TypeNames: map[string]int{"Actor": 5}},
@@ -197,6 +198,7 @@ func TestCompactCostCalculatorMatchesNativeTreeOnEstimateActualAndSliceValidatio
 
 	for _, tc := range varCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			vars := makeVariablesView(t, tc.json)
 
 			assert.Equal(t, native.EstimateCost(vars), compact.EstimateCost(vars), "EstimateCost mismatch")

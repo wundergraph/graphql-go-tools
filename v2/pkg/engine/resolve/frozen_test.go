@@ -562,11 +562,11 @@ func TestFrozenResponseDeferBatchAndVariableRendererParity(t *testing.T) {
 func TestSchemaROMConcurrentLockFreeReadsAndWrites(t *testing.T) {
 	rom := NewSchemaROM()
 	var wg sync.WaitGroup
-	for g := 0; g < 8; g++ {
+	for g := range 8 {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			for i := 0; i < 50; i++ {
+			for i := range 50 {
 				id := rom.InternTypeSetMap(map[string]struct{}{
 					fmt.Sprintf("Type_%d_%d", worker, i): {},
 					"Shared":                             {},

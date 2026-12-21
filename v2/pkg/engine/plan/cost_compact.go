@@ -144,7 +144,18 @@ func (c *CostCalculator) Compact(sharedConfigs map[DSHash]*DataSourceCostConfig,
 	if c.tree == nil {
 		return
 	}
+	ct := compileCompactCostTree(c.tree)
+	if ct == nil {
+		return
+	}
+	c.compact = ct
+	c.tree = nil
+}
 
+func compileCompactCostTree(root *CostTreeNode) *compactCostTree {
+	if root == nil {
+		return nil
+	}
 	var nodeCount, dsCount, implCount, argCount, inFieldCount int
 	var count func(n *CostTreeNode)
 	count = func(n *CostTreeNode) {
@@ -162,11 +173,11 @@ func (c *CostCalculator) Compact(sharedConfigs map[DSHash]*DataSourceCostConfig,
 			count(ch)
 		}
 	}
-	count(c.tree)
+	count(root)
 	if uint64(nodeCount) > math.MaxInt32 || uint64(dsCount) > math.MaxUint32 ||
 		uint64(implCount) > math.MaxUint32 || uint64(argCount) > math.MaxUint32 ||
 		uint64(inFieldCount) > math.MaxUint32 {
-		return
+		return nil
 	}
 
 	ct := &compactCostTree{
@@ -205,7 +216,7 @@ func (c *CostCalculator) Compact(sharedConfigs map[DSHash]*DataSourceCostConfig,
 	}
 	ct.nodes = append(ct.nodes, compactCostNode{})
 	queue := make([]queueItem, 0, nodeCount)
-	queue = append(queue, queueItem{src: c.tree, parentIdx: -1, dstIdx: 0})
+	queue = append(queue, queueItem{src: root, parentIdx: -1, dstIdx: 0})
 
 	for head := 0; head < len(queue); head++ {
 		item := queue[head]
@@ -314,7 +325,7 @@ func (c *CostCalculator) Compact(sharedConfigs map[DSHash]*DataSourceCostConfig,
 
 	if overflow {
 		// Retain the native tree cleanly if byte storage exceeds uint32 bounds.
-		return
+		return nil
 	}
 
 	ct.nodes = shrinkCostSlice(ct.nodes)
@@ -324,8 +335,7 @@ func (c *CostCalculator) Compact(sharedConfigs map[DSHash]*DataSourceCostConfig,
 	ct.inputFields = shrinkCostSlice(ct.inputFields)
 	ct.bytes = shrinkCostSlice(ct.bytes)
 
-	c.compact = ct
-	c.tree = nil
+	return ct
 }
 
 // EstimatedSizeBytes estimates the Go heap bytes retained by this CostCalculator

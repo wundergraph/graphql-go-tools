@@ -281,10 +281,13 @@ func (c *CostCalculator) ensureCompact() *compactCostTree {
 	if c == nil {
 		return nil
 	}
-	if c.compact == nil && c.tree != nil {
-		c.Compact(nil, nil)
+	if c.compact != nil {
+		return c.compact
 	}
-	return c.compact
+	if c.tree != nil {
+		return compileCompactCostTree(c.tree)
+	}
+	return nil
 }
 
 // EstimateCost returns the calculated total static cost.

@@ -41,7 +41,7 @@ type ROMEnumSet struct {
 // NewSchemaROM creates an empty SchemaROM ready for concurrent interning and
 // lock-free hot-path lookups.
 func NewSchemaROM() *SchemaROM {
-	typeSets := make([][]string, 1, 32)  // slot 0 reserved
+	typeSets := make([][]string, 1, 32)   // slot 0 reserved
 	enumSets := make([]ROMEnumSet, 1, 32) // slot 0 reserved
 	rom := &SchemaROM{
 		typeSets:   typeSets,
@@ -62,8 +62,8 @@ func NewSchemaROM() *SchemaROM {
 func (r *SchemaROM) publishSnapshot() {
 	// Freeze slice caps so future appends on r.typeSets/r.enumSets allocate
 	// a new backing array instead of racing with concurrent lock-free readers.
-	ts := r.typeSets[:len(r.typeSets):len(r.typeSets)]
-	es := r.enumSets[:len(r.enumSets):len(r.enumSets)]
+	ts := slices.Clip(r.typeSets)
+	es := slices.Clip(r.enumSets)
 	r.snap.Store(&schemaROMSnapshot{
 		typeSets: ts,
 		enumSets: es,
@@ -230,12 +230,7 @@ func (r *SchemaROM) EnumIsAccessible(id uint32, val string) bool {
 
 func sortedContains(sorted []string, target string) bool {
 	if len(sorted) <= 8 {
-		for i := range sorted {
-			if sorted[i] == target {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(sorted, target)
 	}
 	_, found := slices.BinarySearch(sorted, target)
 	return found

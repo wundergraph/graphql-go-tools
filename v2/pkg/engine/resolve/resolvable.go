@@ -391,7 +391,6 @@ func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstand
 	return r.ResolveFrozenDeferBatch(frozen, out, outstanding)
 }
 
-
 // renderCompleted writes `"completed":[{"id":"<n>"[,"errors":[...]]}]` for the
 // current defer. When withErrors is true the accumulated r.errors are attached
 // to the completed entry (used when the fragment had no deliverable incremental
@@ -1144,7 +1143,6 @@ func (r *Resolvable) isDeferAncestor(fieldDeferID, parentID int) bool {
 	}
 }
 
-
 type walkFieldsFilter struct {
 	renderFields      map[int]struct{}
 	passThroughFields map[int]struct{}
@@ -1169,7 +1167,6 @@ func (r *Resolvable) walkNull() bool {
 	return false
 }
 
-
 func (r *Resolvable) walkEmptyObject(_ *EmptyObject) bool {
 	if r.render() {
 		r.printBytes(lBrace)
@@ -1193,7 +1190,6 @@ func (r *Resolvable) writeArrayElementToBuffer(buf *bytes.Buffer, typeName strin
 	_, _ = buf.WriteString(strconv.Itoa(r.path[len(r.path)-1].Idx))
 	_, _ = buf.WriteString(".")
 }
-
 
 func (r *Resolvable) addNonNullableFieldError(fieldPath []string, parent *astjson.Value) {
 	if r.skipAddingNullErrors {
