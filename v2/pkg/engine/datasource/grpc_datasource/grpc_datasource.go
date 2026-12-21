@@ -52,6 +52,7 @@ type DataSource struct {
 	definition        *ast.Document
 	disabled          bool
 	useProtoReflect   bool
+	hasInputMasks     bool
 
 	pool    *arena.Pool
 	program *program
@@ -109,6 +110,7 @@ func NewDataSource(transport RPCTransport, config DataSourceConfig) (*DataSource
 		federationConfigs: config.FederationConfigs,
 		disabled:          config.Disabled,
 		useProtoReflect:   config.UseProtoReflect,
+		hasInputMasks:     config.Compiler.runtime.hasInputMasks,
 		pool:              arena.NewArenaPool(),
 		program:           program,
 	}, nil
@@ -188,11 +190,19 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 		return nil, err
 	}
 
+	body := value
 	if value.Exists("body") {
-		value = value.Get("body")
+		body = value.Get("body")
 	}
 
-	astJsonVariables := value.Get("variables")
+	astJsonVariables := body.Get("variables")
+	if d.hasInputMasks {
+		// Input templates render missing variables as null and record their names
+		// separately. Restore absence before collecting the supplied arguments.
+		for _, name := range value.GetArray(httpclient.UNDEFINED_VARIABLES) {
+			astJsonVariables.Del(string(name.GetStringBytes()))
+		}
+	}
 	builder := newJSONBuilder(item.Arena, d.mapping)
 
 	root := astjson.ObjectValue(nil)

@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	protoref "google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
@@ -32,6 +33,52 @@ func assertProtoMessageEqual(t *testing.T, expected, got protoref.Message) {
 	t.Helper()
 	assert.True(t, proto.Equal(expected.Interface(), got.Interface()),
 		"messages not equal\nexpected: %v\ngot:      %v", expected, got)
+}
+
+func TestInputFieldMask(t *testing.T) {
+	t.Run("Each list item has its own mask including explicit nulls and excluding omitted fields with defaults", func(t *testing.T) {
+		compiler, err := NewProtoCompiler(`
+			syntax = "proto3";
+			package test;
+			import "google/protobuf/field_mask.proto";
+			import "google/protobuf/wrappers.proto";
+			message Request {
+				repeated Patch patches = 1;
+				google.protobuf.FieldMask input_field_mask = 2;
+			}
+			message Patch {
+				google.protobuf.StringValue display_name = 1;
+				optional int32 count = 2;
+				google.protobuf.FieldMask input_field_mask = 3;
+			}`, nil)
+		require.NoError(t, err)
+		runtime := compiler.runtime
+		patch := &RPCMessage{Name: "Patch", Fields: RPCFields{
+			{Name: "display_name", JSONPath: "displayName", ProtoTypeName: DataTypeString, Optional: true},
+			{Name: "count", JSONPath: "count", ProtoTypeName: DataTypeInt32, Optional: true, DefaultValue: "3"},
+		}}
+		request := &RPCMessage{Name: "Request", Fields: RPCFields{
+			{Name: "patches", JSONPath: "updates", ProtoTypeName: DataTypeMessage, Repeated: true, Message: patch},
+		}}
+		rt := runtime.getMessageByName(request.Name)
+		wm := compileTestWireMessage(t, runtime, compileTestProgramMessage(t, runtime, request, rt))
+		data := astjson.MustParse(`{"updates":[{"displayName":null},{"count":0},{}]}`)
+		message, err := wm.createProtoMessage(data)
+		require.NoError(t, err)
+		wire, err := wm.createProtoWire(data)
+		require.NoError(t, err)
+		decoded := rt.newEmptyMessage()
+		require.NoError(t, proto.Unmarshal(wire, decoded.Interface()))
+		for _, got := range []protoref.Message{message, decoded} {
+			value, err := protojson.Marshal(got.Interface())
+			require.NoError(t, err)
+			require.JSONEq(t, `{"inputFieldMask":"patches","patches":[
+				{"inputFieldMask":"displayName","count":3},
+				{"inputFieldMask":"count","count":0},
+				{"inputFieldMask":"","count":3}
+			]}`, string(value))
+		}
+	})
 }
 
 func TestCreateProtoMessage(t *testing.T) {

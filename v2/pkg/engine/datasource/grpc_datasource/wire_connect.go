@@ -90,6 +90,14 @@ func (w *wireMessage) appendProtoWire(buf *bytes.Buffer, data *astjson.Value) er
 			return err
 		}
 	}
+	if fd := w.runtime.inputFieldMask; fd != nil {
+		mask, err := proto.Marshal(w.inputFieldMask(data))
+		if err != nil {
+			return err
+		}
+		buf.Write(protowire.AppendTag(buf.AvailableBuffer(), fd.Number(), protowire.BytesType))
+		buf.Write(protowire.AppendBytes(buf.AvailableBuffer(), mask))
+	}
 	return nil
 }
 
