@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.38.1](https://github.com/wundergraph/graphql-go-tools/compare/v2.38.0...v2.38.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **astnormalization:** keep list item positions when injecting input defaults ([#1818](https://github.com/wundergraph/graphql-go-tools/issues/1818)) ([4556ec7](https://github.com/wundergraph/graphql-go-tools/commit/4556ec740461b4133a89de8e76f3d2161b69d100))
+* **astprinter:** keep the query keyword for anonymous queries with directives ([#1886](https://github.com/wundergraph/graphql-go-tools/issues/1886)) ([561ecf9](https://github.com/wundergraph/graphql-go-tools/commit/561ecf935d24ad0a46a045914fe32b0bbc6e720e))
+
 ## [2.38.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.37.1...v2.38.0) (2026-12-18)
 
 
