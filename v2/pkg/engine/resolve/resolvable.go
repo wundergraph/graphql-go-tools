@@ -144,6 +144,12 @@ type Resolvable struct {
 	// passed to a custom field-value renderer.
 	currentFieldInfo *FieldInfo
 
+	// frozen holds the active FrozenResponse during frozen-plan walks.
+	frozen                 *FrozenResponse
+	currentFrozenFieldInfo *FrozenFieldInfo
+	reachedFrozenFields    map[uint32]struct{}
+	pathScratch            []string
+
 	// typeNameStats maps the field path to its accumulated array/object stats in the final response.
 	// Used to compute the actual cost of the operation.
 	// Only populated when ResolvableOptions.EnableCostControl is true.
@@ -241,6 +247,7 @@ func (r *Resolvable) SetFieldAuthorization(authorization *FieldAuthorization) {
 func (r *Resolvable) Reset() {
 	r.parsers = r.parsers[:0]
 	r.typeNames = r.typeNames[:0]
+	clear(r.enclosingTypeNames[:cap(r.enclosingTypeNames)])
 	r.enclosingTypeNames = r.enclosingTypeNames[:0]
 	r.wroteErrors = false
 	r.wroteData = false
@@ -252,6 +259,7 @@ func (r *Resolvable) Reset() {
 	r.enableRender = false
 	r.out = nil
 	r.printErr = nil
+	clear(r.path[:cap(r.path)])
 	r.path = r.path[:0]
 	r.operationType = ast.OperationTypeUnknown
 	r.renameTypeNames = r.renameTypeNames[:0]
@@ -264,6 +272,12 @@ func (r *Resolvable) Reset() {
 	clear(r.subgraphExtensions)
 	clear(r.typeNameStats)
 	clear(r.reachedFields)
+	clear(r.reachedFrozenFields)
+	r.frozen = nil
+	r.currentFieldInfo = nil
+	r.currentFrozenFieldInfo = nil
+	clear(r.pathScratch[:cap(r.pathScratch)])
+	r.pathScratch = r.pathScratch[:0]
 
 	r.deferMode = false
 	r.currentDefer = nil
@@ -374,6 +388,15 @@ func (r *Resolvable) ResolveNode(node Node, data *astjson.Value, out io.Writer) 
 		return fmt.Errorf("error resolving node: %w", r.printErr)
 	}
 	return nil
+}
+
+// ResolveResponse dispatches to ResolveFrozen when response.Data has been dropped
+// in favor of a pointer-free FrozenResponse, otherwise falls back to Resolve.
+func (r *Resolvable) ResolveResponse(ctx context.Context, response *GraphQLResponse, out io.Writer) error {
+	if response != nil && response.Data == nil && response.frozen != nil {
+		return r.ResolveFrozen(ctx, response.frozen, response.Fetches, out)
+	}
+	return r.Resolve(ctx, response.Data, response.Fetches, out)
 }
 
 func (r *Resolvable) Resolve(ctx context.Context, rootData *Object, fetchTree *FetchTreeNode, out io.Writer) error {
@@ -1253,10 +1276,20 @@ func (r *Resolvable) renderFieldValue(value *astjson.Value, valueBytes []byte, n
 	// if we render a variable that's actually a node, we don't have a context
 	// as such, we skip here because this is not rendering the client response
 	if r.ctx != nil && r.ctx.fieldRenderer != nil {
+		var name, fieldType, parentType string
+		if r.currentFieldInfo != nil {
+			name = r.currentFieldInfo.Name
+			fieldType = r.currentFieldInfo.NamedType
+			parentType = r.currentFieldInfo.ExactParentTypeName
+		} else if r.currentFrozenFieldInfo != nil && r.frozen != nil {
+			name = r.frozen.Str(r.currentFrozenFieldInfo.Name)
+			fieldType = r.frozen.Str(r.currentFrozenFieldInfo.NamedType)
+			parentType = r.frozen.Str(r.currentFrozenFieldInfo.ExactParentTypeName)
+		}
 		fieldValue := FieldValue{
-			Name:       r.currentFieldInfo.Name,
-			Type:       r.currentFieldInfo.NamedType,
-			ParentType: r.currentFieldInfo.ExactParentTypeName,
+			Name:       name,
+			Type:       fieldType,
+			ParentType: parentType,
 			IsNullable: nullable,
 			IsEnum:     isEnum,
 			Path:       r.renderFieldPath(),
@@ -1666,6 +1699,11 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 			r.printBytes(quote)
 			r.printBytes(colon)
 			r.recordFieldReached(value, obj.Fields[i])
+			if r.fieldHasDenyDecision(value, obj.Fields[i]) {
+				r.printBytes(null)
+				addComma = true
+				continue
+			}
 		}
 		r.currentFieldInfo = obj.Fields[i].Info
 		err := r.walkNode(obj.Fields[i].Value, value)
@@ -1720,7 +1758,7 @@ func (r *Resolvable) authorizeField(value *astjson.Value, field *Field) (skipFie
 		return false
 	}
 	dataSourceID := field.Info.Source.IDs[0]
-	dataSourceName := field.Info.Source.Names[0]
+	dataSourceName := firstString(field.Info.Source.Names)
 	gc := r.fieldAuthorizationCoordinate(value, field)
 	result, authErr := r.authorization.decide(value, dataSourceID, gc)
 	if authErr != nil {
@@ -1964,11 +2002,14 @@ func (r *Resolvable) walkArray(arr *Array, value *astjson.Value) bool {
 		err := r.walkNode(arr.Item, arrayValue)
 		r.popArrayPathElement()
 		if err {
-			if arr.Item.NodeKind() == NodeKindObject && arr.Item.NodeNullable() {
+			if (arr.Item.NodeKind() == NodeKindObject || arr.Item.NodeKind() == NodeKindArray) && arr.Item.NodeNullable() {
 				value.SetArrayItem(r.astjsonArena, i, astjson.NullValue)
 				continue
 			}
 			if arr.Nullable {
+				if len(arr.Path) == 0 {
+					return true
+				}
 				astjson.SetNull(r.astjsonArena, parent, arr.Path...)
 				return false
 			}

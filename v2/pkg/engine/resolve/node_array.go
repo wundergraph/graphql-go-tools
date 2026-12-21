@@ -12,6 +12,18 @@ type Array struct {
 	Item     Node
 
 	SkipItem SkipArrayItem
+	// skipDeprecated and skipDeprecatedVarName capture the declarative form of
+	// introspection's includeDeprecated SkipItem filter so FrozenResponse can
+	// execute it without retaining a Go closure.
+	skipDeprecated        bool
+	skipDeprecatedVarName string
+}
+
+// SetSkipDeprecated records the declarative introspection includeDeprecated filter
+// so FrozenResponse can execute it without retaining a Go closure.
+func (a *Array) SetSkipDeprecated(varName string) {
+	a.skipDeprecated = true
+	a.skipDeprecatedVarName = varName
 }
 
 type SkipArrayItem func(ctx *Context, arrayItem *astjson.Value) bool

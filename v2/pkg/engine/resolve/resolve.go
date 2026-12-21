@@ -405,7 +405,7 @@ func (r *Resolver) ResolveGraphQLResponse(ctx *Context, response *GraphQLRespons
 	}
 
 	responseResolveStart := time.Now()
-	err = resolvable.Resolve(ctx.ctx, response.Data, response.Fetches, writer)
+	err = resolvable.ResolveResponse(ctx.ctx, response, writer)
 	resp.ResponseResolveStartTime = responseResolveStart
 	resp.ResponseResolveDuration = time.Since(responseResolveStart)
 	if err != nil {
@@ -527,7 +527,7 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	buf := arena.NewArenaBuffer(responseArena.Arena)
 
 	responseResolveStart := time.Now()
-	err = resolvable.Resolve(ctx.ctx, response.Data, response.Fetches, buf)
+	err = resolvable.ResolveResponse(ctx.ctx, response, buf)
 	resp.ResponseResolveStartTime = responseResolveStart
 	resp.ResponseResolveDuration = time.Since(responseResolveStart)
 	if err != nil {
@@ -639,7 +639,7 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 		resolvable.deferDescriptors = response.DeferDescriptors
 
 		// render initial response
-		err = resolvable.Resolve(ctx.ctx, response.Response.Data, response.Response.Fetches, writer)
+		err = resolvable.ResolveResponse(ctx.ctx, response.Response, writer)
 		if err != nil {
 			// Nothing has been committed to the wire yet (the writer only buffers
 			// until Flush), so return the error for the router to format as a
@@ -763,7 +763,13 @@ func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *Def
 
 	descriptor := dc.resolvable.deferDescriptors[group.DeferID]
 	dc.resolvable.currentDefer = &descriptor
-	liveChildren, err := dc.resolvable.ResolveDeferBatch(dc.response.Response.Data, dc.writer, outstanding)
+	var liveChildren map[int]DeferDescriptor
+	var err error
+	if dc.response.Response.Data == nil && dc.response.Response.frozen != nil {
+		liveChildren, err = dc.resolvable.ResolveFrozenDeferBatch(dc.response.Response.frozen, dc.writer, outstanding)
+	} else {
+		liveChildren, err = dc.resolvable.ResolveDeferBatch(dc.response.Response.Data, dc.writer, outstanding)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -841,16 +847,33 @@ func (r *Resolver) authorizeSubscriptionPreFetch(ctx *Context, response *GraphQL
 	if ctx.preFetchFieldAuthorizer == nil {
 		return nil, false, nil
 	}
-	if response == nil || response.Data == nil || len(response.Data.Fields) == 0 {
+	if response == nil {
 		return nil, false, nil
 	}
-	rootField := response.Data.Fields[0]
-	if rootField.Info == nil || !rootField.Info.HasAuthorizationRule || len(rootField.Info.Source.IDs) == 0 {
+	var coordinate GraphCoordinate
+	if response.Data != nil {
+		if len(response.Data.Fields) == 0 {
+			return nil, false, nil
+		}
+		rootField := response.Data.Fields[0]
+		if rootField.Info == nil || !rootField.Info.HasAuthorizationRule || len(rootField.Info.Source.IDs) == 0 {
+			return nil, false, nil
+		}
+		coordinate = GraphCoordinate{
+			TypeName:  rootField.Info.ExactParentTypeName,
+			FieldName: rootField.Info.Name,
+		}
+	} else if response.frozen != nil {
+		fi := response.frozen.RootFirstFieldInfo()
+		if fi == nil || fi.Flags&frozenFieldInfoHasAuthRule == 0 || fi.Flags&frozenFieldInfoHasSourceID == 0 {
+			return nil, false, nil
+		}
+		coordinate = GraphCoordinate{
+			TypeName:  response.frozen.Str(fi.ExactParentTypeName),
+			FieldName: response.frozen.Str(fi.Name),
+		}
+	} else {
 		return nil, false, nil
-	}
-	coordinate := GraphCoordinate{
-		TypeName:  rootField.Info.ExactParentTypeName,
-		FieldName: rootField.Info.Name,
 	}
 	decisions, err := ctx.preFetchFieldAuthorizer.AuthorizeFields(ctx, []GraphCoordinate{coordinate})
 	if err != nil {
@@ -1125,7 +1148,7 @@ func (r *Resolver) executeSubscriptionUpdate(resolveCtx *Context, sub *subscript
 	}
 	resolvable.skipValueCompletion = loader.skipValueCompletion
 
-	if err := resolvable.Resolve(resolveCtx.ctx, sub.resolve.Response.Data, sub.resolve.Response.Fetches, sub.writer); err != nil {
+	if err := resolvable.ResolveResponse(resolveCtx.ctx, sub.resolve.Response, sub.writer); err != nil {
 		r.resolveArenaPool.Release(resolveArena)
 		r.errorFormatter.WriteError(resolveCtx, err, sub.resolve.Response, sub.writer)
 		sub.writeMu.Unlock()
@@ -1849,7 +1872,7 @@ func (r *Resolver) ResolveGraphQLSubscription(ctx *Context, subscription *GraphQ
 		}
 
 		buf := &bytes.Buffer{}
-		err = resolvable.Resolve(ctx.ctx, subscription.Response.Data, subscription.Response.Fetches, buf)
+		err = resolvable.ResolveResponse(ctx.ctx, subscription.Response, buf)
 		if err != nil {
 			return err
 		}
@@ -1990,7 +2013,7 @@ func (r *Resolver) AsyncResolveGraphQLSubscription(ctx *Context, subscription *G
 		}
 
 		buf := &bytes.Buffer{}
-		err = resolvable.Resolve(ctx.ctx, subscription.Response.Data, subscription.Response.Fetches, buf)
+		err = resolvable.ResolveResponse(ctx.ctx, subscription.Response, buf)
 		if err != nil {
 			return err
 		}

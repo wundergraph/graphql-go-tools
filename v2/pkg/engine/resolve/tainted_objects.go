@@ -23,11 +23,21 @@ func getTaintedIndices(info *FetchInfo, rootName string, data *astjson.Value, er
 	if info == nil {
 		return nil
 	}
+	// Fast path: compacted FetchInfo with no nullable @requires coordinates.
+	if len(info.FetchReasons) == 0 && len(info.nullableRequiresCoords) == 0 {
+		return nil
+	}
 	// build a map to search with
 	requestedForRequires := map[GraphCoordinate]struct{}{}
-	for _, fr := range info.FetchReasons {
-		if fr.IsRequires && fr.Nullable {
-			coord := GraphCoordinate{TypeName: fr.TypeName, FieldName: fr.FieldName}
+	if len(info.FetchReasons) > 0 {
+		for _, fr := range info.FetchReasons {
+			if fr.IsRequires && fr.Nullable {
+				coord := GraphCoordinate{TypeName: fr.TypeName, FieldName: fr.FieldName}
+				requestedForRequires[coord] = struct{}{}
+			}
+		}
+	} else {
+		for _, coord := range info.nullableRequiresCoords {
 			requestedForRequires[coord] = struct{}{}
 		}
 	}

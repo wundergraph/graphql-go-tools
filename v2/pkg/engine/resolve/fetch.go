@@ -429,6 +429,11 @@ type FetchInfo struct {
 	// with the request to the subgraph as part of the "fetch_reason" extension.
 	// Specifically, it is created only for fields stored in the DataSource.RequireFetchReasons().
 	PropagatedFetchReasons []FetchReason
+
+	// nullableRequiresCoords is the precomputed compact subset of FetchReasons
+	// (IsRequires && Nullable) used by getTaintedIndices after cache compaction
+	// drops FetchReasons.
+	nullableRequiresCoords []GraphCoordinate
 }
 
 type GraphCoordinate struct {

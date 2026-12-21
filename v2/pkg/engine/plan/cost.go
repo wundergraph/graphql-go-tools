@@ -544,6 +544,7 @@ func (node *CostTreeNode) childrenCost(input *costInput) (total float64) {
 			}
 		}
 		perTypeCost := make(map[string]float64, len(node.implementingTypeNames))
+		perTypeOrder := make([]string, 0, len(node.implementingTypeNames))
 		for _, child := range node.children {
 			// Fields used directly on the abstract type are counted anyway.
 			if child.fieldCoords.TypeName == node.fieldTypeName {
@@ -552,25 +553,28 @@ func (node *CostTreeNode) childrenCost(input *costInput) (total float64) {
 				}
 				total += child.cost(input) // shared cost among all the children
 			} else {
+				if _, exists := perTypeCost[child.fieldCoords.TypeName]; !exists {
+					perTypeOrder = append(perTypeOrder, child.fieldCoords.TypeName)
+				}
 				perTypeCost[child.fieldCoords.TypeName] += child.cost(input)
 			}
 		}
 		var typeCost float64
 		if input.isEstimation {
 			// max of
-			for _, c := range perTypeCost {
-				typeCost = max(typeCost, c)
+			for _, typeName := range perTypeOrder {
+				typeCost = max(typeCost, perTypeCost[typeName])
 			}
 		} else {
 			// Actual cost: only charge fragments whose concrete type was actually returned at runtime.
 			returnedTypeNames := input.returnedTypeNames(node.fieldPath)
-			for typeName, c := range perTypeCost {
+			for _, typeName := range perTypeOrder {
 				if returnedTypeNames != nil {
 					if _, returned := returnedTypeNames[typeName]; !returned {
 						continue // type was not returned at runtime
 					}
 				}
-				typeCost += c
+				typeCost += perTypeCost[typeName]
 			}
 		}
 		total += typeCost
@@ -917,8 +921,14 @@ type CostCalculator struct {
 	// Once this tree is built, it is immutable and can be shared between multiple requests.
 	tree *CostTreeNode
 
+	// compact holds the pointer-free (noscan) compacted cost tree once Compact() is called.
+	compact *compactCostTree
+
 	// costConfigs is a map of data source hashes to their cost configuration.
 	costConfigs map[DSHash]*DataSourceCostConfig
+
+	// sharedConfigs is true when costConfigs references a shared executor-level map.
+	sharedConfigs bool
 
 	// defaultListSize is used as a fallback for list sizes when no specific size is provided.
 	defaultListSize int
@@ -952,12 +962,18 @@ func NewCostCalculator(config Configuration) *CostCalculator {
 // config should be static per process or instance. vars could change between requests.
 func (c *CostCalculator) EstimateCost(vars resolve.VariablesView) int {
 	input := newCostInput(true, c, vars, nil)
+	if c.tree == nil && c.compact != nil {
+		return roundedCost(c.compact.evalCost(0, input))
+	}
 	return roundedCost(c.tree.cost(input))
 }
 
 // ActualCost returns the actual cost of the operation that is based on the actual sizes of lists.
 func (c *CostCalculator) ActualCost(vars resolve.VariablesView, typeStats map[string]resolve.TypeNameStats) int {
 	input := newCostInput(false, c, vars, typeStats)
+	if c.tree == nil && c.compact != nil {
+		return roundedCost(c.compact.evalCost(0, input))
+	}
 	return roundedCost(c.tree.cost(input))
 }
 
@@ -975,6 +991,10 @@ func roundedCost(cost float64) int {
 // requireOneSlicingArgument are valid against the arguments passed to those fields.
 // Violations are collected as external errors into the report.
 func (c *CostCalculator) ValidateSliceArguments(vars resolve.VariablesView, report *operationreport.Report) {
+	if c.tree == nil && c.compact != nil {
+		c.compact.validateSliceArguments(0, c.costConfigs, vars, report)
+		return
+	}
 	c.tree.validateSliceArguments(c.costConfigs, vars, report)
 }
 
@@ -1056,6 +1076,9 @@ func (node *CostTreeNode) buildASTPath() ast.Path {
 // DebugPrint prints the cost tree structure for debugging purposes.
 // It shows each node's field coordinate, costs, multipliers, and computed totals.
 func (c *CostCalculator) DebugPrint(vars resolve.VariablesView, typeStats map[string]resolve.TypeNameStats) string {
+	if c.tree == nil && c.compact != nil {
+		return c.compact.debugPrintRoot(c, vars, typeStats)
+	}
 	if c.tree == nil || len(c.tree.children) == 0 {
 		return "<empty cost tree>"
 	}
