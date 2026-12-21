@@ -282,7 +282,8 @@
                   "kind": "INPUT_OBJECT",
                   "name": "ReviewInput",
                   "ofType": null,
-                  "__typename": "__Type"
+                  "__typename": "__Type",
+                  "isOneOf": false
                 },
                 "__typename": "__Type"
               },
@@ -631,7 +632,8 @@
                     "kind": "INPUT_OBJECT",
                     "name": "ReviewInput",
                     "ofType": null,
-                    "__typename": "__Type"
+                    "__typename": "__Type",
+                    "isOneOf": false
                   },
                   "__typename": "__Type"
                 },
@@ -1578,7 +1580,8 @@
               "kind": "INPUT_OBJECT",
               "name": "ColorInput",
               "ofType": null,
-              "__typename": "__Type"
+              "__typename": "__Type",
+              "isOneOf": false
             },
             "defaultValue": null,
             "isDeprecated": false,
@@ -1588,7 +1591,8 @@
         ],
         "interfaces": [],
         "possibleTypes": [],
-        "__typename": "__Type"
+        "__typename": "__Type",
+        "isOneOf": false
       },
       {
         "kind": "INPUT_OBJECT",
@@ -1655,7 +1659,8 @@
         ],
         "interfaces": [],
         "possibleTypes": [],
-        "__typename": "__Type"
+        "__typename": "__Type",
+        "isOneOf": false
       },
       {
         "kind": "OBJECT",

@@ -315,6 +315,8 @@ func (i *introspectionVisitor) EnterInputObjectTypeDefinition(ref int) {
 	i.currentType.Kind = INPUTOBJECT
 	i.currentType.Name = i.definition.InputObjectTypeDefinitionNameString(ref)
 	i.currentType.Description = i.definition.InputObjectTypeDefinitionDescriptionString(ref)
+
+	i.currentType.IsOneOf = i.inputObjectIsOneOf(ref)
 }
 
 func (i *introspectionVisitor) LeaveInputObjectTypeDefinition(ref int) {
@@ -351,6 +353,13 @@ func (i *introspectionVisitor) EnterRootOperationTypeDefinition(ref int) {
 	}
 }
 
+// inputObjectIsOneOf reports whether the input object type definition has the @oneOf directive.
+// The result is never nil, because isOneOf must be non-null for INPUT_OBJECT.
+func (i *introspectionVisitor) inputObjectIsOneOf(ref int) *bool {
+	isOneOf := i.definition.InputObjectTypeDefinitions[ref].Directives.HasDirectiveByName(i.definition, "oneOf")
+	return &isOneOf
+}
+
 func (i *introspectionVisitor) TypeRef(typeRef int) TypeRef {
 	switch i.definition.Types[typeRef].TypeKind {
 	case ast.TypeKindNamed:
@@ -359,7 +368,10 @@ func (i *introspectionVisitor) TypeRef(typeRef int) TypeRef {
 		if !exists {
 			return TypeRef{TypeName: "__Type"}
 		}
-		var typeKind __TypeKind
+		var (
+			typeKind __TypeKind
+			isOneOf  *bool
+		)
 		switch node.Kind {
 		case ast.NodeKindScalarTypeDefinition:
 			typeKind = SCALAR
@@ -373,12 +385,14 @@ func (i *introspectionVisitor) TypeRef(typeRef int) TypeRef {
 			typeKind = UNION
 		case ast.NodeKindInputObjectTypeDefinition:
 			typeKind = INPUTOBJECT
+			isOneOf = i.inputObjectIsOneOf(node.Ref)
 		}
 		nameStr := unsafebytes.BytesToString(name)
 		return TypeRef{
 			Kind:     typeKind,
 			Name:     &nameStr,
 			TypeName: "__Type",
+			IsOneOf:  isOneOf,
 		}
 	case ast.TypeKindNonNull:
 		ofType := i.TypeRef(i.definition.Types[typeRef].OfType)

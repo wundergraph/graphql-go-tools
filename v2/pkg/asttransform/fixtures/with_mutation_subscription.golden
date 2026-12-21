@@ -231,6 +231,7 @@ type __Type {
     inputFields(includeDeprecated: Boolean = false): [__InputValue!]
     ofType: __Type
     specifiedByURL: String
+    isOneOf: Boolean
     __typename: String!
 }
 
