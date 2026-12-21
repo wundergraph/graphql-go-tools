@@ -66,10 +66,9 @@ func (d *createConcreteSingleFetchTypes) createEntityBatchFetch(fetch *resolve.S
 		}
 	}
 
-	return &resolve.BatchEntityFetch{
-		FetchDependencies: fetch.FetchDependencies,
-		Info:              fetch.Info,
-		Input: resolve.BatchInput{
+	var batchInput resolve.BatchInput
+	if representationsVariableIndex >= 0 {
+		batchInput = resolve.BatchInput{
 			Header: resolve.InputTemplate{
 				Segments:                              fetch.InputTemplate.Segments[:representationsVariableIndex],
 				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
@@ -95,9 +94,27 @@ func (d *createConcreteSingleFetchTypes) createEntityBatchFetch(fetch *resolve.S
 				Segments:                              fetch.InputTemplate.Segments[representationsVariableIndex+1:],
 				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
 			},
-		},
-		DataSource:     fetch.DataSource,
-		PostProcessing: fetch.PostProcessing,
+		}
+	} else if fetch.QueryTemplate != nil && fetch.QueryTemplate.RepresentationsVarIndex >= 0 {
+		repTpl := extractRepresentationsItemTemplate(fetch.QueryTemplate.Variables[fetch.QueryTemplate.RepresentationsVarIndex].ValueTemplate)
+		batchInput = resolve.BatchInput{
+			Items:                []resolve.InputTemplate{repTpl},
+			SkipNullItems:        true,
+			SkipEmptyObjectItems: true,
+			SkipErrItems:         true,
+			Separator: resolve.InputTemplate{
+				Segments: []resolve.TemplateSegment{{Data: []byte(`,`), SegmentType: resolve.StaticSegmentType}},
+			},
+		}
+	}
+
+	return &resolve.BatchEntityFetch{
+		FetchDependencies: fetch.FetchDependencies,
+		Info:              fetch.Info,
+		Input:             batchInput,
+		QueryTemplate:     fetch.QueryTemplate,
+		DataSource:        fetch.DataSource,
+		PostProcessing:    fetch.PostProcessing,
 	}
 }
 
@@ -111,10 +128,9 @@ func (d *createConcreteSingleFetchTypes) createEntityFetch(fetch *resolve.Single
 		}
 	}
 
-	return &resolve.EntityFetch{
-		FetchDependencies: fetch.FetchDependencies,
-		Info:              fetch.Info,
-		Input: resolve.EntityInput{
+	var entityInput resolve.EntityInput
+	if representationsVariableIndex >= 0 {
+		entityInput = resolve.EntityInput{
 			Header: resolve.InputTemplate{
 				Segments:                              fetch.InputTemplate.Segments[:representationsVariableIndex],
 				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
@@ -128,8 +144,36 @@ func (d *createConcreteSingleFetchTypes) createEntityFetch(fetch *resolve.Single
 				Segments:                              fetch.InputTemplate.Segments[representationsVariableIndex+1:],
 				SetTemplateOutputToNullOnVariableNull: fetch.InputTemplate.SetTemplateOutputToNullOnVariableNull,
 			},
-		},
-		DataSource:     fetch.DataSource,
-		PostProcessing: fetch.PostProcessing,
+		}
+	} else if fetch.QueryTemplate != nil && fetch.QueryTemplate.RepresentationsVarIndex >= 0 {
+		repTpl := extractRepresentationsItemTemplate(fetch.QueryTemplate.Variables[fetch.QueryTemplate.RepresentationsVarIndex].ValueTemplate)
+		entityInput = resolve.EntityInput{
+			Item:        repTpl,
+			SkipErrItem: true,
+		}
 	}
+
+	return &resolve.EntityFetch{
+		FetchDependencies: fetch.FetchDependencies,
+		Info:              fetch.Info,
+		Input:             entityInput,
+		QueryTemplate:     fetch.QueryTemplate,
+		DataSource:        fetch.DataSource,
+		PostProcessing:    fetch.PostProcessing,
+	}
+}
+
+// extractRepresentationsItemTemplate pulls out the ResolvableObjectVariable segment
+// from a representations variable ValueTemplate (`[$$N$$]`) so Tier 2 entity/batch
+// fetches render individual entity representations using the exact same pipeline.
+func extractRepresentationsItemTemplate(valTpl resolve.InputTemplate) resolve.InputTemplate {
+	for _, seg := range valTpl.Segments {
+		if seg.SegmentType == resolve.VariableSegmentType && seg.VariableKind == resolve.ResolvableObjectVariableKind {
+			return resolve.InputTemplate{
+				Segments:                              []resolve.TemplateSegment{seg},
+				SetTemplateOutputToNullOnVariableNull: true,
+			}
+		}
+	}
+	return valTpl
 }

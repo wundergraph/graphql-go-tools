@@ -103,7 +103,11 @@ func (i *InputTemplate) renderSegments(ctx *Context, dataArena arena.Arena, data
 					*undefinedVariables = append(*undefinedVariables, segment.VariableSourcePath[0])
 				}
 			case ResolvableObjectVariableKind:
-				err = renderResponseVariable(ctx.Context(), dataArena, data, segment.Renderer, preparedInput)
+				reqCtx := ctx.Context()
+				if ctx.ConditionsEvaluated {
+					reqCtx = WithConditionsContext(reqCtx, ctx.Conditions)
+				}
+				err = renderResponseVariable(reqCtx, dataArena, data, segment.Renderer, preparedInput)
 			case HeaderVariableKind:
 				err = i.renderHeaderVariable(ctx, segment.VariableSourcePath, preparedInput)
 			default:

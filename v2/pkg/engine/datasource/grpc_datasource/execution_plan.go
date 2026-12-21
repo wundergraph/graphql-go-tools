@@ -9,6 +9,7 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astvisitor"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/plan"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 )
 
@@ -113,6 +114,8 @@ type RPCCall struct {
 	// RequestedEntityType is the type of the entity that is being requested
 	// Empty if the call is not an entity lookup.
 	RequestedEntityType string
+	// ConditionID gates execution of this RPC call at runtime (0 = ConditionAlwaysTrue).
+	ConditionID resolve.ConditionID
 }
 
 // RPCMessage represents a gRPC message structure for requests and responses.
@@ -350,23 +353,35 @@ type PlanVisitor interface {
 // GraphQL operation. It is used by the engine to execute operations against
 // gRPC services.
 func NewPlanner(subgraphName string, mapping *GRPCMapping, federationConfigs plan.FederationFieldConfigurations) (PlanVisitor, error) {
+	return NewPlannerWithConditions(subgraphName, mapping, federationConfigs, nil, nil)
+}
+
+// NewPlannerWithConditions returns a PlanVisitor that attaches compiled symbolic
+// execution conditions onto every generated RPCCall.
+func NewPlannerWithConditions(
+	subgraphName string,
+	mapping *GRPCMapping,
+	federationConfigs plan.FederationFieldConfigurations,
+	fieldConditions map[int]resolve.SubgraphNodeCondition,
+	inlineFragmentConditions map[int]resolve.SubgraphNodeCondition,
+) (PlanVisitor, error) {
 	if mapping == nil {
 		return nil, fmt.Errorf("mapping is required")
 	}
 
-	if len(federationConfigs) > 0 {
-		return newRPCPlanVisitorFederation(rpcPlanVisitorConfig{
-			subgraphName:      subgraphName,
-			mapping:           mapping,
-			federationConfigs: federationConfigs,
-		}), nil
+	cfg := rpcPlanVisitorConfig{
+		subgraphName:             subgraphName,
+		mapping:                  mapping,
+		federationConfigs:        federationConfigs,
+		fieldConditions:          fieldConditions,
+		inlineFragmentConditions: inlineFragmentConditions,
 	}
 
-	return newRPCPlanVisitor(rpcPlanVisitorConfig{
-		subgraphName:      subgraphName,
-		mapping:           mapping,
-		federationConfigs: federationConfigs,
-	}), nil
+	if len(federationConfigs) > 0 {
+		return newRPCPlanVisitorFederation(cfg), nil
+	}
+
+	return newRPCPlanVisitor(cfg), nil
 }
 
 // formatRPCMessage formats an RPCMessage and adds it to the string builder with the specified indentation
@@ -946,6 +961,7 @@ type resolverField struct {
 	fragmentType       OneOfType
 	listNestingLevel   int
 	memberTypes        []string
+	conditionID        resolve.ConditionID
 }
 
 // nestedContextPath returns the context path for a field resolver inside of this resolver.
@@ -1581,6 +1597,7 @@ func (r *rpcPlanningContext) createResolverRPCCalls(subgraphName string, resolve
 		}
 
 		call.ServiceName = r.resolveServiceName(subgraphName)
+		call.ConditionID = resolvedField.conditionID
 
 		contextMessage.Fields = make(RPCFields, len(resolvedField.contextFields))
 		for i := range resolvedField.contextFields {

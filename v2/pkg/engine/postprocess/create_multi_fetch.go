@@ -18,7 +18,8 @@ import (
 // _entities fields. The SubgraphOperation artifacts are cleared by the
 // renderSubgraphInputs stage, which runs immediately after this one.
 type createMultiFetch struct {
-	disable bool
+	disable                   bool
+	enableConditionalPlanning bool
 }
 
 func (c *createMultiFetch) ProcessFetchTree(root *resolve.FetchTreeNode) {
@@ -133,6 +134,19 @@ func (c *createMultiFetch) mergeGroup(root, parent *resolve.FetchTreeNode, group
 	resolveInputTemplate(s1.Variables, headerSource, &header)
 	resolveInputTemplate(s1.Variables, footerSource, &footer)
 
+	useConditional := c.enableConditionalPlanning
+	if !useConditional {
+		for _, m := range members {
+			if m.ConditionID != resolve.ConditionAlwaysTrue || len(m.PathGuards) > 0 || (m.SubgraphOperation != nil && m.SubgraphOperation.IsConditional) {
+				useConditional = true
+				break
+			}
+		}
+	}
+
+	var sharedOpHeader []byte
+	opHeaderInit := false
+
 	ids := make([]int, len(members))
 	entries := make([]resolve.MultiEntityFetchEntry, len(members))
 	for i, m := range members {
@@ -160,7 +174,8 @@ func (c *createMultiFetch) mergeGroup(root, parent *resolve.FetchTreeNode, group
 		// Derive the key from the recorded fragment name (name-agnostic, like the
 		// document builder): a collision-renamed synthetic ("_representations")
 		// must keep the input key and the merged query's variable in agreement.
-		repPrefix := `"` + m.SubgraphOperation.Variables[repIndex].Name + "_f" + kStr + `":[`
+		repVarName := m.SubgraphOperation.Variables[repIndex].Name
+		repPrefix := `"` + repVarName + "_f" + kStr + `":[`
 		if i > 0 {
 			repPrefix = "," + repPrefix
 		}
@@ -179,11 +194,47 @@ func (c *createMultiFetch) mergeGroup(root, parent *resolve.FetchTreeNode, group
 			})
 		}
 
+		var entryTpl *resolve.SubgraphQueryTemplate
+		if useConditional {
+			if m.SubgraphOperation == nil || m.SubgraphOperation.Document == nil {
+				return
+			}
+			m.SubgraphOperation.FetchDeferScope = m.DeferID
+			compiled, tplErr := resolve.CompileSubgraphQueryTemplateForMultiEntry(
+				m.SubgraphOperation,
+				m.Variables,
+				"",
+				repVarName,
+				alias,
+				"_f"+kStr,
+			)
+			if tplErr != nil {
+				// Fall back gracefully by aborting the merge so each member renders independently.
+				return
+			}
+			// Do not merge operations with incompatible or variable-bearing operation-level
+			// custom directives; preserve identical variable-free operation directives cleanly.
+			if len(compiled.OperationVarRefs) > 0 {
+				return
+			}
+			if !opHeaderInit {
+				sharedOpHeader = compiled.OperationHeader
+				opHeaderInit = true
+			} else if !bytes.Equal(sharedOpHeader, compiled.OperationHeader) {
+				return
+			}
+			entryTpl = compiled
+		}
+
 		itemCopy := *group[i].Item
 		// The copied item must not retain the replaced member fetch: it would keep
 		// the merged-away SingleFetch (and its SubgraphOperation document) alive
 		// inside the cached plan, and a multi backpointer would make the plan cyclic.
 		itemCopy.Fetch = nil
+		var repVarFull string
+		if useConditional {
+			repVarFull = repVarName + "_f" + kStr
+		}
 		entries[i] = resolve.MultiEntityFetchEntry{
 			Alias: alias,
 			Item:  &itemCopy,
@@ -193,14 +244,36 @@ func (c *createMultiFetch) mergeGroup(root, parent *resolve.FetchTreeNode, group
 				SelectResponseErrorsPath: []string{"errors"},
 				MergePath:                m.PostProcessing.MergePath,
 			},
-			OriginKind:            originKind,
-			RepresentationsPrefix: []byte(repPrefix),
-			Representations:       reps,
-			IncludePrefix:         []byte(`],"includeF` + kStr + `":`),
-			Variables:             variables,
-			SkipNullItems:         true,
-			SkipEmptyObjectItems:  true,
-			SkipErrItems:          true,
+			OriginKind:             originKind,
+			RepresentationsPrefix:  []byte(repPrefix),
+			RepresentationsVarName: repVarFull,
+			Representations:        reps,
+			IncludePrefix:          []byte(`],"includeF` + kStr + `":`),
+			Variables:              variables,
+			SkipNullItems:          true,
+			SkipEmptyObjectItems:   true,
+			SkipErrItems:           true,
+			ConditionID:            m.ConditionID,
+			PathGuards:             m.PathGuards,
+			ProviderConsumers:      m.ProviderConsumers,
+			QueryTemplate:          entryTpl,
+		}
+	}
+
+	multiInput := resolve.MultiEntityInput{Header: header, Entries: entries, Footer: footer}
+	if useConditional {
+		multiInput.ConditionalMode = true
+		multiInput.OperationName = mergedOperationName(members)
+		multiInput.OperationHeader = sharedOpHeader
+		multiInput.Envelope = env
+		if bytes.Contains(env.Header, []byte("$$")) {
+			multiInput.EnvelopeHeaderTemplate = resolve.CompileVariableInputTemplate(s1.Variables, string(env.Header))
+		}
+		if bytes.Contains([]byte(env.URL), []byte("$$")) {
+			multiInput.EnvelopeURLTemplate = resolve.CompileVariableInputTemplate(s1.Variables, env.URL)
+		}
+		if bytes.Contains([]byte(env.Method), []byte("$$")) {
+			multiInput.EnvelopeMethodTemplate = resolve.CompileVariableInputTemplate(s1.Variables, env.Method)
 		}
 	}
 
@@ -210,7 +283,7 @@ func (c *createMultiFetch) mergeGroup(root, parent *resolve.FetchTreeNode, group
 			DependsOnFetchIDs: unionDependencies(members, ids),
 			DeferID:           members[0].DeferID,
 		},
-		Input:          resolve.MultiEntityInput{Header: header, Entries: entries, Footer: footer},
+		Input:          multiInput,
 		DataSource:     members[0].DataSource,
 		MergedFetchIDs: ids,
 		Info:           mergedFetchInfo(members, pretty),
@@ -303,16 +376,32 @@ func mergedFetchInfo(members []*resolve.SingleFetch, pretty string) *resolve.Fet
 		DataSourceName: members[0].Info.DataSourceName,
 		OperationType:  ast.OperationTypeQuery,
 	}
-	seen := make(map[resolve.GraphCoordinate]struct{})
+	hasAnyRootCond := false
+	for _, m := range members {
+		if len(m.Info.RootFieldConditions) > 0 {
+			hasAnyRootCond = true
+			break
+		}
+	}
+	type rfCondKey struct {
+		coord resolve.GraphCoordinate
+		cond  resolve.ConditionID
+	}
+	seen := make(map[rfCondKey]struct{})
 	allQueryPlans := true
 	var dependsOnFields []resolve.Representation
 	for _, m := range members {
-		for _, rf := range m.Info.RootFields {
-			if _, ok := seen[rf]; ok {
+		for idx, rf := range m.Info.RootFields {
+			cond := m.Info.RootFieldCondition(idx)
+			key := rfCondKey{coord: rf, cond: cond}
+			if _, ok := seen[key]; ok {
 				continue
 			}
-			seen[rf] = struct{}{}
+			seen[key] = struct{}{}
 			info.RootFields = append(info.RootFields, rf)
+			if hasAnyRootCond {
+				info.RootFieldConditions = append(info.RootFieldConditions, cond)
+			}
 		}
 		info.CoordinateDependencies = append(info.CoordinateDependencies, m.Info.CoordinateDependencies...)
 		info.FetchReasons = append(info.FetchReasons, m.Info.FetchReasons...)
@@ -369,6 +458,9 @@ func (c *createMultiFetch) isCandidate(node *resolve.FetchTreeNode) bool {
 		return false
 	}
 	if fetch.SubgraphOperation == nil || fetch.Info == nil {
+		return false
+	}
+	if fetch.SubgraphOperation.GRPCCompile != nil {
 		return false
 	}
 	return representationsFragmentIndex(fetch) != -1

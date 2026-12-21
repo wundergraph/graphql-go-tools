@@ -159,6 +159,11 @@ func ErrSubscriptionMustOnlyHaveOneRootSelection(subscriptionName ast.ByteSlice)
 	return err
 }
 
+func ErrSubscriptionRootSelectionCannotBeConditional(subscriptionName, directiveName ast.ByteSlice) (err ExternalError) {
+	err.Message = fmt.Sprintf("subscription: %s root selection cannot use @%s directive", subscriptionName, directiveName)
+	return err
+}
+
 func ErrFieldSelectionOnUnion(fieldName, unionName ast.ByteSlice) (err ExternalError) {
 
 	err.Message = fmt.Sprintf("cannot select field: %s on union: %s", fieldName, unionName)

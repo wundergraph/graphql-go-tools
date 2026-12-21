@@ -404,7 +404,7 @@ func (r *fieldSelectionRewriter) hasFieldOnDataSource(typeName string, fieldName
 		r.dsConfiguration.HasChildNode(typeName, fieldName)
 }
 
-func (r *fieldSelectionRewriter) createFragmentSelection(typeName string, fields []fieldSelection) (selectionRef int) {
+func (r *fieldSelectionRewriter) createFragmentSelection(typeName string, fields []fieldSelection, directiveRefs []int) (selectionRef int) {
 	selectionRefs := make([]int, 0, len(fields))
 	for _, sharedField := range fields {
 		newFieldSelectionRef := r.operation.CopySelection(sharedField.fieldSelectionRef)
@@ -424,6 +424,13 @@ func (r *fieldSelectionRewriter) createFragmentSelection(typeName string, fields
 	}
 
 	inlineFragmentRef := r.operation.AddInlineFragment(inlineFragment)
+	for _, dirRef := range directiveRefs {
+		copiedDir := r.operation.CopyDirective(dirRef)
+		r.operation.AddDirectiveToNode(copiedDir, ast.Node{
+			Kind: ast.NodeKindInlineFragment,
+			Ref:  inlineFragmentRef,
+		})
+	}
 
 	return r.operation.AddSelectionToDocument(ast.Selection{
 		Kind: ast.SelectionKindInlineFragment,
@@ -449,7 +456,7 @@ func (r *fieldSelectionRewriter) typeNameSelection(deferID int) (selectionRef in
 	}), field.Ref
 }
 
-func (r *fieldSelectionRewriter) preserveTypeNameSelection(selectionSetInfo selectionSetInfo, selectionRefs *[]int) {
+func (r *fieldSelectionRewriter) preserveTypeNameSelection(selectionSetInfo selectionSetInfo, directiveRefs []int, selectionRefs *[]int) {
 	// we should preserve __typename if it was in the original query as it is explicitly requested
 	if !selectionSetInfo.hasTypeNameSelection() {
 		return
@@ -457,8 +464,23 @@ func (r *fieldSelectionRewriter) preserveTypeNameSelection(selectionSetInfo sele
 
 	// copying the original selections preserves their aliases and directives (e.g. defer)
 	// and records provenance automatically via the OnCopyField hook
+	// Only router-owned @skip/@include directives are valid to propagate from an
+	// enclosing inline fragment onto a preserved __typename field (custom inline-
+	// fragment directives may not allow the FIELD location).
+	condDirs := r.filterConditionalDirectiveRefs(directiveRefs)
 	for _, typenameSelectionRef := range selectionSetInfo.typenameSelectionRefs {
-		*selectionRefs = append(*selectionRefs, r.operation.CopySelection(typenameSelectionRef))
+		copiedSelRef := r.operation.CopySelection(typenameSelectionRef)
+		if len(condDirs) > 0 && r.operation.Selections[copiedSelRef].Kind == ast.SelectionKindField {
+			copiedFieldRef := r.operation.Selections[copiedSelRef].Ref
+			for _, dirRef := range condDirs {
+				copiedDir := r.operation.CopyDirective(dirRef)
+				r.operation.AddDirectiveToNode(copiedDir, ast.Node{
+					Kind: ast.NodeKindField,
+					Ref:  copiedFieldRef,
+				})
+			}
+		}
+		*selectionRefs = append(*selectionRefs, copiedSelRef)
 	}
 }
 

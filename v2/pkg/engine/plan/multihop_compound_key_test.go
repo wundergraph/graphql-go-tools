@@ -279,8 +279,14 @@ const multiHopCompoundKeyExpectedPlan = `
            ],
            ParentOnTypeNames: [
            ],
+           ConditionID: 0,
+           SelectionGuards: [
+           ],
+           SourceOrder: 0,
            Info: nil,
           },
+         ],
+         FieldOrder: [
          ],
          Unresolvable: false,
          PossibleTypes: ["Product"],
@@ -298,6 +304,10 @@ const multiHopCompoundKeyExpectedPlan = `
         ],
         ParentOnTypeNames: [
         ],
+        ConditionID: 0,
+        SelectionGuards: [
+        ],
+        SourceOrder: 0,
         Info: nil,
        },
        {
@@ -327,8 +337,14 @@ const multiHopCompoundKeyExpectedPlan = `
            ],
            ParentOnTypeNames: [
            ],
+           ConditionID: 0,
+           SelectionGuards: [
+           ],
+           SourceOrder: 0,
            Info: nil,
           },
+         ],
+         FieldOrder: [
          ],
          Unresolvable: false,
          PossibleTypes: ["Product"],
@@ -346,8 +362,14 @@ const multiHopCompoundKeyExpectedPlan = `
         ],
         ParentOnTypeNames: [
         ],
+        ConditionID: 0,
+        SelectionGuards: [
+        ],
+        SourceOrder: 0,
         Info: nil,
        },
+      ],
+      FieldOrder: [
       ],
       Unresolvable: false,
       PossibleTypes: ["ProductList"],
@@ -365,8 +387,14 @@ const multiHopCompoundKeyExpectedPlan = `
      ],
      ParentOnTypeNames: [
      ],
+     ConditionID: 0,
+     SelectionGuards: [
+     ],
+     SourceOrder: 0,
      Info: nil,
     },
+   ],
+   FieldOrder: [
    ],
    Unresolvable: false,
    PossibleTypes: [],
@@ -403,12 +431,18 @@ const multiHopCompoundKeyExpectedPlan = `
       DependsOnFetchIDs: [
       ],
       DeferID: 0,
+      ConditionID: 0,
+      PathGuards: [
+      ],
+      ProviderConsumers: [
+      ],
      },
      InputTemplate: {
       Segments: [
       ],
       SetTemplateOutputToNullOnVariableNull: false,
      },
+     QueryTemplate: nil,
      DataSourceIdentifier: "plan.FakeDataSource",
      Trace: nil,
      Info: nil,
@@ -448,12 +482,18 @@ const multiHopCompoundKeyExpectedPlan = `
        0,
       ],
       DeferID: 0,
+      ConditionID: 0,
+      PathGuards: [
+      ],
+      ProviderConsumers: [
+      ],
      },
      InputTemplate: {
       Segments: [
       ],
       SetTemplateOutputToNullOnVariableNull: false,
      },
+     QueryTemplate: nil,
      DataSourceIdentifier: "plan.FakeDataSource",
      Trace: nil,
      Info: nil,
@@ -512,12 +552,18 @@ const multiHopCompoundKeyExpectedPlan = `
        1,
       ],
       DeferID: 0,
+      ConditionID: 0,
+      PathGuards: [
+      ],
+      ProviderConsumers: [
+      ],
      },
      InputTemplate: {
       Segments: [
       ],
       SetTemplateOutputToNullOnVariableNull: false,
      },
+     QueryTemplate: nil,
      DataSourceIdentifier: "plan.FakeDataSource",
      Trace: nil,
      Info: nil,
@@ -539,6 +585,7 @@ const multiHopCompoundKeyExpectedPlan = `
    },
   ],
   Fetches: nil,
+  ConditionTable: nil,
   Info: nil,
   DataSources: [
   ],

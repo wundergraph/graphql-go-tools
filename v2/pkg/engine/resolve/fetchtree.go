@@ -183,14 +183,16 @@ type FetchTreeQueryPlan struct {
 	DependsOnFetchIDs []int             `json:"dependsOnFetchIds,omitempty"`
 	Representations   []Representation  `json:"representations,omitempty"`
 	Query             string            `json:"query,omitempty"`
+	Condition         string            `json:"condition,omitempty"`
 	Dependencies      []FetchDependency `json:"dependencies,omitempty"`
 	MergedFetchIDs    []int             `json:"mergedFetchIds,omitempty"`
 	Entries           []QueryPlanEntry  `json:"entries,omitempty"`
 }
 
 type QueryPlanEntry struct {
-	Alias string `json:"alias"`
-	Path  string `json:"path,omitempty"`
+	Alias     string `json:"alias"`
+	Path      string `json:"path,omitempty"`
+	Condition string `json:"condition,omitempty"`
 	// Representations are the representations of this entry alone. The enclosing
 	// FetchTreeQueryPlan.Representations holds the merged representations of all entries.
 	Representations []Representation `json:"representations,omitempty"`
@@ -244,6 +246,7 @@ func (n *FetchTreeNode) queryPlan() *FetchTreeQueryPlanNode {
 
 			if f.Info.QueryPlan != nil {
 				queryPlan.Fetch.Query = f.Info.QueryPlan.Query
+				queryPlan.Fetch.Condition = f.Info.QueryPlan.Condition
 				queryPlan.Fetch.Representations = f.Info.QueryPlan.DependsOnFields
 			}
 		case *EntityFetch:
@@ -259,6 +262,7 @@ func (n *FetchTreeNode) queryPlan() *FetchTreeQueryPlanNode {
 
 			if f.Info.QueryPlan != nil {
 				queryPlan.Fetch.Query = f.Info.QueryPlan.Query
+				queryPlan.Fetch.Condition = f.Info.QueryPlan.Condition
 				queryPlan.Fetch.Representations = f.Info.QueryPlan.DependsOnFields
 			}
 		case *BatchEntityFetch:
@@ -274,6 +278,7 @@ func (n *FetchTreeNode) queryPlan() *FetchTreeQueryPlanNode {
 
 			if f.Info.QueryPlan != nil {
 				queryPlan.Fetch.Query = f.Info.QueryPlan.Query
+				queryPlan.Fetch.Condition = f.Info.QueryPlan.Condition
 				queryPlan.Fetch.Representations = f.Info.QueryPlan.DependsOnFields
 			}
 		case *MultiEntityFetch:
@@ -282,6 +287,7 @@ func (n *FetchTreeNode) queryPlan() *FetchTreeQueryPlanNode {
 				entries[i] = QueryPlanEntry{Alias: e.Alias, Path: e.Item.ResponsePath}
 				if e.Info != nil && e.Info.QueryPlan != nil {
 					entries[i].Representations = e.Info.QueryPlan.DependsOnFields
+					entries[i].Condition = e.Info.QueryPlan.Condition
 				}
 			}
 			queryPlan.Fetch = &FetchTreeQueryPlan{
@@ -298,6 +304,7 @@ func (n *FetchTreeNode) queryPlan() *FetchTreeQueryPlanNode {
 
 			if f.Info.QueryPlan != nil {
 				queryPlan.Fetch.Query = f.Info.QueryPlan.Query
+				queryPlan.Fetch.Condition = f.Info.QueryPlan.Condition
 				queryPlan.Fetch.Representations = f.Info.QueryPlan.DependsOnFields
 			}
 		default:

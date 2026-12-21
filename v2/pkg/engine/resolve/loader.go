@@ -216,6 +216,11 @@ type result struct {
 	// multi is set on per-entry result views during MultiEntityFetch merging.
 	multi *multiEntryMergeConfig
 
+	// activeUploadVars / filterUploads filter and rewrite multipart file uploads
+	// to active outgoing variable names (preserving nested object/list paths).
+	activeUploadVars []ActiveUploadVariable
+	filterUploads    bool
+
 	parsed *astjson.Value
 }
 
@@ -454,6 +459,23 @@ func (l *Loader) resolveSerial(ctx context.Context, nodes []*FetchTreeNode) erro
 	return nil
 }
 
+func (l *Loader) activeConditionMask() ConditionMask {
+	if l.ctx != nil && l.ctx.ConditionsEvaluated {
+		return l.ctx.Conditions
+	}
+	return ConstantOnlyConditionMask()
+}
+
+// conditionalDataSource is implemented by datasources (such as gRPC/ConnectRPC)
+// whose execution varies by evaluated ConditionIDs from context and therefore
+// must include a deterministic RenderedGRPCRequestIdentity in ResponseCache and
+// SubgraphRequestSingleFlight keys.
+type conditionalDataSource interface {
+	IsConditional() bool
+	RelevantConditionIDs() []ConditionID
+	RequestIdentity(mask ConditionMask) (uint64, error)
+}
+
 func (l *Loader) preparePhase(item *FetchItem) (*preparedFetch, error) {
 	l.dataBuffer.Lock()
 	defer l.dataBuffer.Unlock()
@@ -462,7 +484,35 @@ func (l *Loader) preparePhase(item *FetchItem) (*preparedFetch, error) {
 		return nil, nil
 	}
 
-	items := l.selectItemsForPath(item.FetchPath)
+	mask := l.activeConditionMask()
+	var deps *FetchDependencies
+	if item != nil && item.Fetch != nil {
+		deps = item.Fetch.Dependencies()
+	}
+	// Skip condition-inactive fetches cleanly without invoking OnLoad/OnFinished
+	// and without recording into erroredFetchIDs (preserving diamond branches).
+	if deps != nil && deps.ConditionID != ConditionAlwaysTrue && !mask.IsTrue(deps.ConditionID) {
+		if l.ctx != nil && l.ctx.TracingOptions.Enable {
+			switch f := item.Fetch.(type) {
+			case *SingleFetch:
+				f.Trace = &DataSourceLoadTrace{LoadSkipped: true, Path: item.ResponsePath}
+			case *EntityFetch:
+				f.Trace = &DataSourceLoadTrace{LoadSkipped: true, Path: item.ResponsePath}
+			case *BatchEntityFetch:
+				f.Trace = &DataSourceLoadTrace{LoadSkipped: true, Path: item.ResponsePath}
+			case *MultiEntityFetch:
+				f.Trace = &DataSourceLoadTrace{LoadSkipped: true, Path: item.ResponsePath}
+			}
+		}
+		return nil, nil
+	}
+
+	var items []*astjson.Value
+	if deps != nil && len(deps.PathGuards) > 0 {
+		items = l.selectItemsForPathWithGuards(item.FetchPath, deps.PathGuards, mask)
+	} else {
+		items = l.selectItemsForPath(item.FetchPath)
+	}
 	res := &result{}
 	prepared := &preparedFetch{
 		item:  item,
@@ -702,6 +752,78 @@ func (l *Loader) selectItemsForPath(path []FetchItemPathElement) []*astjson.Valu
 		items = selectItems(l.jsonArena, items, path[i])
 	}
 	return l.taintedObjs.filterOutTainted(items)
+}
+
+// selectItemsForPathWithGuards walks path while recording each candidate's full
+// runtime __typename chain so correlated multi-depth PathGuard alternatives
+// (e.g. (ParentA && ChildX && $a) || (ParentB && ChildY && $b)) are evaluated
+// without cross-pollination across depths.
+func (l *Loader) selectItemsForPathWithGuards(path []FetchItemPathElement, guards []PathGuard, mask ConditionMask) []*astjson.Value {
+	type guardedItem struct {
+		val   *astjson.Value
+		types []string
+	}
+	current := []guardedItem{{val: l.dataBuffer.Get()}}
+	for stepIdx := range path {
+		if len(current) == 0 {
+			break
+		}
+		elem := path[stepIdx]
+		if len(elem.Path) == 0 {
+			continue
+		}
+		next := make([]guardedItem, 0, len(current))
+		for _, cand := range current {
+			if !isItemAllowedByTypename(cand.val, elem.TypeNames) {
+				continue
+			}
+			field := cand.val.Get(elem.Path...)
+			if field == nil {
+				continue
+			}
+			if field.Type() == astjson.TypeArray {
+				for _, arrItem := range field.GetArray() {
+					tn := ""
+					if arrItem != nil && arrItem.Type() == astjson.TypeObject {
+						if b := arrItem.GetStringBytes("__typename"); b != nil {
+							tn = string(b)
+						}
+					}
+					nextTypes := append(slices.Clone(cand.types), tn)
+					next = append(next, guardedItem{val: arrItem, types: nextTypes})
+				}
+			} else {
+				tn := ""
+				if field.Type() == astjson.TypeObject {
+					if b := field.GetStringBytes("__typename"); b != nil {
+						tn = string(b)
+					}
+				}
+				nextTypes := append(slices.Clone(cand.types), tn)
+				next = append(next, guardedItem{val: field, types: nextTypes})
+			}
+		}
+		current = next
+	}
+
+	out := arena.AllocateSlice[*astjson.Value](l.jsonArena, 0, len(current))
+	for _, cand := range current {
+		matched := false
+		for i := range guards {
+			g := &guards[i]
+			if g.ConditionID != ConditionAlwaysTrue && !mask.IsTrue(g.ConditionID) {
+				continue
+			}
+			if g.MatchesPathTypes(cand.types) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			out = arena.SliceAppend(l.jsonArena, out, cand.val)
+		}
+	}
+	return l.taintedObjs.filterOutTainted(out)
 }
 
 func isItemAllowedByTypename(obj *astjson.Value, typeNames []string) bool {
@@ -1085,6 +1207,14 @@ func (l *Loader) mergeErrors(res *result, fetchItem *FetchItem, value *astjson.V
 		rewriteErrorPaths(l.jsonArena, fetchItem, values, res.errorPathRoot())
 	} else if res.multi != nil {
 		hideAliasInErrorPaths(l.jsonArena, res.multi.alias, values)
+	}
+	// Consumer-aware provider error provenance: rewrite internal alias or hidden
+	// provider error paths to the active visible consumer path so internal aliases
+	// never leak while preserving error observability.
+	if res.multi != nil && len(res.multi.providerConsumers) > 0 {
+		l.attributeHiddenProviderErrorsFromList(res.multi.providerConsumers, values)
+	} else if fetchItem != nil && fetchItem.Fetch != nil {
+		l.attributeHiddenProviderErrors(fetchItem.Fetch.Dependencies(), values)
 	}
 	l.optionallyEnsureExtensionErrorCode(values)
 
@@ -1647,9 +1777,16 @@ func (l *Loader) isFetchAuthorized(input []byte, info *FetchInfo, res *result) (
 		return true, nil
 	}
 	authorized = true
+	mask := l.activeConditionMask()
 	for i := range info.RootFields {
 		if !info.RootFields[i].HasAuthorizationRule {
 			continue
+		}
+		if cond := info.RootFieldCondition(i); cond != ConditionAlwaysTrue {
+			// Fail closed at authorization boundaries: enforce if eval fails!
+			if active, evalErr := mask.EvalChecked(cond); evalErr == nil && !active {
+				continue
+			}
 		}
 		reject, err := l.ctx.authorizer.AuthorizePreFetch(l.ctx, info.DataSourceID, input, info.RootFields[i])
 		if err != nil {
@@ -1679,8 +1816,16 @@ func (l *Loader) isFetchAuthorizedFromCache(info *FetchInfo, operationType ast.O
 	if l.authorization == nil || info == nil || len(info.RootFields) == 0 {
 		return true
 	}
+	mask := l.activeConditionMask()
+	activeRootFields := 0
 	deniedRootFields := 0
 	for i := range info.RootFields {
+		if cond := info.RootFieldCondition(i); cond != ConditionAlwaysTrue {
+			if active, evalErr := mask.EvalChecked(cond); evalErr == nil && !active {
+				continue
+			}
+		}
+		activeRootFields++
 		if !info.RootFields[i].HasAuthorizationRule {
 			continue
 		}
@@ -1699,7 +1844,7 @@ func (l *Loader) isFetchAuthorizedFromCache(info *FetchInfo, operationType ast.O
 			return false
 		}
 	}
-	if operationType == ast.OperationTypeQuery && deniedRootFields == len(info.RootFields) {
+	if operationType == ast.OperationTypeQuery && activeRootFields > 0 && deniedRootFields == activeRootFields {
 		res.fetchSkipped = true
 		return false
 	}
@@ -1762,13 +1907,34 @@ func (l *Loader) prepareSingleFetch(fetchItem *FetchItem, fetch *SingleFetch, it
 		return nil
 	}
 
-	err := fetch.InputTemplate.RenderWithArena(l.ctx, l.jsonArena, inputData, buf)
-	if err != nil {
-		res.out = l.renderErrorsInvalidInput(fetchItem)
-		prepared.skipLoad = true
-		return nil //nolint:nilerr // The render error is represented in the GraphQL response.
+	var fetchInput []byte
+	if fetch.QueryTemplate != nil {
+		rendered, renderErr := fetch.QueryTemplate.Render(l.ctx, inputData, nil)
+		if renderErr != nil {
+			res.out = l.renderErrorsInvalidInput(fetchItem)
+			prepared.skipLoad = true
+			return nil //nolint:nilerr // The render error is represented in the GraphQL response.
+		}
+		if rendered.Skipped {
+			res.fetchSkipped = true
+			prepared.skipLoad = true
+			if l.ctx.TracingOptions.Enable {
+				fetch.Trace.LoadSkipped = true
+			}
+			return nil
+		}
+		fetchInput = rendered.Input
+		res.filterUploads = true
+		res.activeUploadVars = rendered.ActiveUploadVars
+	} else {
+		err := fetch.InputTemplate.RenderWithArena(l.ctx, l.jsonArena, inputData, buf)
+		if err != nil {
+			res.out = l.renderErrorsInvalidInput(fetchItem)
+			prepared.skipLoad = true
+			return nil //nolint:nilerr // The render error is represented in the GraphQL response.
+		}
+		fetchInput = buf.Bytes()
 	}
-	fetchInput := buf.Bytes()
 	allowed, err := l.validatePreFetch(fetchInput, fetch.Info, res)
 	if err != nil {
 		return err
@@ -1778,7 +1944,15 @@ func (l *Loader) prepareSingleFetch(fetchItem *FetchItem, fetch *SingleFetch, it
 		return nil
 	}
 	if l.responseCacheEnabledFor(res.ds.Name) && rootFetchCacheable(fetchItem, fetch) {
-		l.responseCacheSetKeys(prepared, caching.DigestString(fetch.Info.DataSourceID), []caching.Digest{caching.DigestBytes(fetchInput)})
+		keyDigest := caching.DigestBytes(fetchInput)
+		if cds, ok := fetch.DataSource.(conditionalDataSource); ok && cds.IsConditional() {
+			idHash, idErr := cds.RequestIdentity(l.activeConditionMask())
+			if idErr != nil {
+				return errors.WithStack(idErr)
+			}
+			keyDigest = caching.DigestString(fmt.Sprintf("%x:%x", keyDigest, idHash))
+		}
+		l.responseCacheSetKeys(prepared, caching.DigestString(fetch.Info.DataSourceID), []caching.Digest{keyDigest})
 		prepared.isRootFetchCache = true
 	}
 
@@ -1796,6 +1970,68 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 		if !l.ctx.TracingOptions.ExcludeRawInputData && input != nil {
 			fetch.Trace.RawInputData, _ = l.compactJSON(input.MarshalTo(nil))
 		}
+	}
+
+	if fetch.QueryTemplate != nil {
+		itemBuf := bytes.NewBuffer(nil)
+		err := fetch.Input.Item.RenderWithArena(l.ctx, l.jsonArena, input, itemBuf)
+		if err != nil {
+			if fetch.Input.SkipErrItem {
+				if l.ctx.TracingOptions.Enable {
+					fetch.Trace.LoadSkipped = true
+				}
+				res.fetchSkipped = true
+				prepared.skipLoad = true
+				return nil
+			}
+			return errors.WithStack(err)
+		}
+		renderedItem := itemBuf.Bytes()
+		if bytes.Equal(renderedItem, null) || bytes.Equal(renderedItem, emptyObject) {
+			res.fetchSkipped = true
+			prepared.skipLoad = true
+			if l.ctx.TracingOptions.Enable {
+				fetch.Trace.LoadSkipped = true
+			}
+			return nil
+		}
+		repsJSON := make([]byte, 0, len(renderedItem)+2)
+		repsJSON = append(repsJSON, '[')
+		repsJSON = append(repsJSON, renderedItem...)
+		repsJSON = append(repsJSON, ']')
+		rendered, renderErr := fetch.QueryTemplate.Render(l.ctx, input, repsJSON)
+		if renderErr != nil {
+			return errors.WithStack(renderErr)
+		}
+		if rendered.Skipped {
+			res.fetchSkipped = true
+			prepared.skipLoad = true
+			if l.ctx.TracingOptions.Enable {
+				fetch.Trace.LoadSkipped = true
+			}
+			return nil
+		}
+		if l.responseCacheEnabledFor(res.ds.Name) {
+			// Hash pruned query + active non-representation variables + rendered
+			// envelope (method, URL, headers) so per-entity cache reuse works
+			// without colliding across tenant headers or defaults!
+			selection := caching.DigestParts(rendered.Query, rendered.NonRepVariablesJSON, rendered.EnvelopeKeyBytes)
+			l.responseCacheSetKeys(prepared, selection, []caching.Digest{caching.DigestBytes(renderedItem)})
+		}
+		allowed, err := l.validatePreFetch(rendered.Input, fetch.Info, res)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			prepared.skipLoad = true
+			return nil
+		}
+		prepared.source = fetch.DataSource
+		prepared.input = rendered.Input
+		prepared.trace = fetch.Trace
+		res.filterUploads = true
+		res.activeUploadVars = rendered.ActiveUploadVars
+		return nil
 	}
 
 	preparedInput := bytes.NewBuffer(nil)
@@ -1858,6 +2094,13 @@ func (l *Loader) prepareEntityFetch(fetchItem *FetchItem, fetch *EntityFetch, it
 	if l.responseCacheEnabledFor(res.ds.Name) {
 		rendered := preparedInput.Bytes()
 		selection := responseCacheSelection(rendered[:responseCacheHeaderEnd], rendered[responseCacheFooterStart:], undefinedVariables)
+		if cds, ok := fetch.DataSource.(conditionalDataSource); ok && cds.IsConditional() {
+			idHash, idErr := cds.RequestIdentity(l.activeConditionMask())
+			if idErr != nil {
+				return errors.WithStack(idErr)
+			}
+			selection = caching.DigestString(fmt.Sprintf("%x:%x", selection, idHash))
+		}
 		l.responseCacheSetKeys(prepared, selection, []caching.Digest{caching.DigestBytes(renderedItem)})
 	}
 
@@ -1967,6 +2210,111 @@ func (l *Loader) prepareBatchEntityFetch(fetchItem *FetchItem, fetch *BatchEntit
 		batchStats = nil
 	}()
 
+	if fetch.QueryTemplate != nil {
+		repsBuf := arena.NewArenaBuffer(res.tools.a)
+		repsBuf.WriteByte('[')
+		var responseCacheItems []caching.Digest
+		batchItemIndex := 0
+		addSeparator := false
+
+	WithNextTemplateItem:
+		for i, item := range items {
+			for j := range fetch.Input.Items {
+				itemInput.Reset()
+				err := fetch.Input.Items[j].RenderWithArena(l.ctx, l.jsonArena, item, itemInput)
+				if err != nil {
+					if fetch.Input.SkipErrItems {
+						continue
+					}
+					if l.ctx.TracingOptions.Enable {
+						fetch.Trace.LoadSkipped = true
+					}
+					return errors.WithStack(err)
+				}
+				if fetch.Input.SkipNullItems && itemInput.Len() == 4 && bytes.Equal(itemInput.Bytes(), null) {
+					continue
+				}
+				if fetch.Input.SkipEmptyObjectItems && itemInput.Len() == 2 && bytes.Equal(itemInput.Bytes(), emptyObject) {
+					continue
+				}
+				res.tools.keyGen.Reset()
+				_, _ = res.tools.keyGen.Write(itemInput.Bytes())
+				itemHash := res.tools.keyGen.Sum64()
+				if ref, ok := res.tools.batchHashToIndex[itemHash]; ok &&
+					bytes.Equal(repsBuf.Bytes()[ref.start:ref.end], itemInput.Bytes()) {
+					batchStats[ref.index] = arena.SliceAppend(res.tools.a, batchStats[ref.index], items[i])
+					continue WithNextTemplateItem
+				}
+				if addSeparator {
+					repsBuf.WriteByte(',')
+				}
+				if l.responseCacheEnabledFor(res.ds.Name) {
+					responseCacheItems = append(responseCacheItems, caching.DigestBytes(itemInput.Bytes()))
+				}
+				start := repsBuf.Len()
+				_, _ = itemInput.WriteTo(repsBuf)
+				res.tools.batchHashToIndex[itemHash] = batchItemRef{index: batchItemIndex, start: start, end: repsBuf.Len()}
+				bucket := arena.AllocateSlice[*astjson.Value](res.tools.a, 1, 1)
+				bucket[0] = items[i]
+				batchStats = arena.SliceAppend(res.tools.a, batchStats, bucket)
+				batchItemIndex++
+				addSeparator = true
+			}
+		}
+
+		if len(batchStats) == 0 {
+			res.fetchSkipped = true
+			prepared.skipLoad = true
+			if l.ctx.TracingOptions.Enable {
+				fetch.Trace.LoadSkipped = true
+			}
+			return nil
+		}
+
+		repsBuf.WriteByte(']')
+		rendered, renderErr := fetch.QueryTemplate.Render(l.ctx, nil, repsBuf.Bytes())
+		if renderErr != nil {
+			return errors.WithStack(renderErr)
+		}
+		if rendered.Skipped {
+			res.fetchSkipped = true
+			prepared.skipLoad = true
+			if l.ctx.TracingOptions.Enable {
+				fetch.Trace.LoadSkipped = true
+			}
+			return nil
+		}
+
+		if len(responseCacheItems) > 0 {
+			// Hash pruned query + active non-representation variables + rendered
+			// envelope so entity cache keys are independent of unrelated batch
+			// companions while isolating tenant headers and variable defaults!
+			selection := caching.DigestParts(rendered.Query, rendered.NonRepVariablesJSON, rendered.EnvelopeKeyBytes)
+			l.responseCacheSetKeys(prepared, selection, responseCacheItems)
+		}
+
+		res.batchStats = make([][]*astjson.Value, len(batchStats))
+		for i := range batchStats {
+			res.batchStats[i] = make([]*astjson.Value, len(batchStats[i]))
+			copy(res.batchStats[i], batchStats[i])
+		}
+
+		allowed, err := l.validatePreFetch(rendered.Input, fetch.Info, res)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			prepared.skipLoad = true
+			return nil
+		}
+		prepared.source = fetch.DataSource
+		prepared.input = rendered.Input
+		prepared.trace = fetch.Trace
+		res.filterUploads = true
+		res.activeUploadVars = rendered.ActiveUploadVars
+		return nil
+	}
+
 	// I tried using arena here, but it only worsened the situation
 	var undefinedVariables []string
 
@@ -2056,6 +2404,13 @@ WithNextItem:
 	if len(responseCacheItems) > 0 {
 		rendered := preparedInput.Bytes()
 		selection := responseCacheSelection(rendered[:responseCacheHeaderEnd], rendered[responseCacheFooterStart:], undefinedVariables)
+		if cds, ok := fetch.DataSource.(conditionalDataSource); ok && cds.IsConditional() {
+			idHash, idErr := cds.RequestIdentity(l.activeConditionMask())
+			if idErr != nil {
+				return errors.WithStack(idErr)
+			}
+			selection = caching.DigestString(fmt.Sprintf("%x:%x", selection, idHash))
+		}
 		l.responseCacheSetKeys(prepared, selection, responseCacheItems)
 	}
 
@@ -2210,6 +2565,17 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 	headers, extraKey := l.headersForSubgraphRequest(fetchItem)
 	res.sentHeaders = headers
 
+	// For conditional gRPC/ConnectRPC datasources, include RenderedGRPCRequestIdentity
+	// in SubgraphRequestSingleFlight identity so concurrent requests with different
+	// active RPC call sets never collide.
+	if cds, ok := source.(conditionalDataSource); ok && cds.IsConditional() {
+		idHash, idErr := cds.RequestIdentity(l.activeConditionMask())
+		if idErr != nil {
+			return errors.WithStack(idErr)
+		}
+		extraKey ^= idHash * 0x9e3779b97f4a7c15
+	}
+
 	if !l.singleFlightAllowed(fetchItem) {
 		// Disable single flight for mutations
 		return l.loadByContextDirect(ctx, source, headers, input, res)
@@ -2301,8 +2667,25 @@ func (l *Loader) loadByContext(ctx context.Context, source DataSource, fetchItem
 }
 
 func (l *Loader) loadByContextDirect(ctx context.Context, source DataSource, headers http.Header, input []byte, res *result) error {
+	if l.ctx != nil && l.ctx.ConditionsEvaluated {
+		ctx = WithConditionsContext(ctx, l.ctx.Conditions)
+	}
 	if l.ctx.Files != nil {
-		res.out, res.err = source.LoadWithFiles(ctx, headers, input, l.ctx.Files)
+		files := l.ctx.Files
+		if res != nil && res.filterUploads {
+			files = filterAndRewriteFileUploads(files, res.activeUploadVars, l.ctx.RemapVariables)
+		} else if l.ctx != nil && l.ctx.ConditionsEvaluated && len(files) > 0 {
+			// Even for static fetches in conditional-planning mode, forward only
+			// uploads whose variable actually appears in this fetch's body.variables
+			// so unrelated subgraphs never receive inactive uploads!
+			staticVars := extractBodyUploadVariables(input)
+			files = filterAndRewriteFileUploads(files, staticVars, l.ctx.RemapVariables)
+		}
+		if len(files) > 0 {
+			res.out, res.err = source.LoadWithFiles(ctx, headers, input, files)
+		} else {
+			res.out, res.err = source.Load(ctx, headers, input)
+		}
 	} else {
 		res.out, res.err = source.Load(ctx, headers, input)
 	}
@@ -2310,6 +2693,270 @@ func (l *Loader) loadByContextDirect(ctx context.Context, source DataSource, hea
 		return errors.WithStack(res.err)
 	}
 	return nil
+}
+
+func extractBodyVariableNames(input []byte) []string {
+	varsRaw, dataType, _, err := jsonparser.Get(input, "body", "variables")
+	if err != nil || dataType != jsonparser.Object {
+		return nil
+	}
+	var names []string
+	_ = jsonparser.ObjectEach(varsRaw, func(key []byte, _ []byte, _ jsonparser.ValueType, _ int) error {
+		names = append(names, string(key))
+		return nil
+	})
+	return names
+}
+
+func extractBodyUploadVariables(input []byte) []ActiveUploadVariable {
+	names := extractBodyVariableNames(input)
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]ActiveUploadVariable, len(names))
+	for i, n := range names {
+		out[i] = ActiveUploadVariable{SourceName: n, RenderedName: n}
+	}
+	return out
+}
+
+func filterActiveFileUploadsByVarNames(files []*httpclient.FileUpload, activeVarNames []string, remap map[string]string) []*httpclient.FileUpload {
+	if len(activeVarNames) == 0 {
+		return nil
+	}
+	vars := make([]ActiveUploadVariable, len(activeVarNames))
+	for i, name := range activeVarNames {
+		vars[i] = ActiveUploadVariable{SourceName: name, RenderedName: name}
+	}
+	return filterAndRewriteFileUploads(files, vars, remap)
+}
+
+// filterAndRewriteFileUploads selects only uploads bound to active outgoing
+// variables and clones/rewrites each matched descriptor's VariablePath to the
+// outgoing rendered variable name (e.g. "variables.file" -> "variables.file_f1"
+// or "variables.orig.avatar" -> "variables.a_f1.avatar") while preserving nested
+// object and list path segments.
+func filterAndRewriteFileUploads(files []*httpclient.FileUpload, activeVars []ActiveUploadVariable, remap map[string]string) []*httpclient.FileUpload {
+	if len(activeVars) == 0 || len(files) == 0 {
+		return nil
+	}
+	matchesVar := func(vp, varName string) (string, bool) {
+		prefix := "variables." + varName
+		if vp == prefix {
+			return "", true
+		}
+		if strings.HasPrefix(vp, prefix+".") {
+			return vp[len(prefix):], true
+		}
+		return "", false
+	}
+
+	out := make([]*httpclient.FileUpload, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
+	for _, av := range activeVars {
+		renderedName := av.RenderedName
+		if renderedName == "" {
+			renderedName = av.SourceName
+		}
+		// If SourceName was remapped from an original client name `orig`, check
+		// whether any upload descriptor still uses `orig` (un-rewritten standalone
+		// caller). If so, match ONLY `orig` so canonical names never collide with
+		// a distinct client variable literally named `SourceName`. If Cosmo's
+		// prehandler already rewrote uploads to canonical `SourceName`, match
+		// `SourceName`.
+		matchName := av.SourceName
+		if orig, ok := remap[av.SourceName]; ok && orig != "" {
+			hasOrig := false
+			for _, f := range files {
+				if _, matched := matchesVar(f.VariablePath(), orig); matched {
+					hasOrig = true
+					break
+				}
+			}
+			if hasOrig {
+				matchName = orig
+			}
+		}
+		for _, f := range files {
+			suffix, matched := matchesVar(f.VariablePath(), matchName)
+			if !matched {
+				continue
+			}
+			rewritten := "variables." + renderedName + suffix
+			dedupKey := f.Path() + "\x00" + rewritten
+			if _, exists := seen[dedupKey]; exists {
+				continue
+			}
+			seen[dedupKey] = struct{}{}
+			if rewritten == f.VariablePath() {
+				out = append(out, f)
+			} else {
+				out = append(out, httpclient.NewFileUpload(f.Path(), f.Name(), rewritten))
+			}
+		}
+	}
+	return out
+}
+
+// attributeHiddenProviderErrors rewrites error paths pointing at hidden provider
+// fields or internal planner aliases (__internal_*) onto the active visible consumer
+// path (preserving list indices along shared path prefixes) so internal aliases
+// never leak while keeping consumer failures observable. Errors on currently
+// visible providers are never rewritten.
+func (l *Loader) attributeHiddenProviderErrors(deps *FetchDependencies, errorValues []*astjson.Value) {
+	if deps == nil || len(deps.ProviderConsumers) == 0 || len(errorValues) == 0 {
+		return
+	}
+	l.attributeHiddenProviderErrorsFromList(deps.ProviderConsumers, errorValues)
+}
+
+func (l *Loader) attributeHiddenProviderErrorsFromList(pcs []ProviderConsumer, errorValues []*astjson.Value) {
+	if len(pcs) == 0 || len(errorValues) == 0 {
+		return
+	}
+	mask := l.activeConditionMask()
+	for _, errObj := range errorValues {
+		if errObj == nil || errObj.Type() != astjson.TypeObject {
+			continue
+		}
+		pathVal := errObj.Get("path")
+		if pathVal == nil || pathVal.Type() != astjson.TypeArray {
+			continue
+		}
+		pathItems := pathVal.GetArray()
+		if len(pathItems) == 0 {
+			continue
+		}
+		lastSeg := pathItems[len(pathItems)-1]
+		if lastSeg == nil || lastSeg.Type() != astjson.TypeString {
+			continue
+		}
+		segName := string(lastSeg.GetStringBytes())
+		for i := range pcs {
+			pc := &pcs[i]
+			if pc.ProviderFieldName != segName {
+				continue
+			}
+			// Only rewrite errors on providers that are actually HIDDEN in this request!
+			if pc.ProviderVisibilityConditionID != ConditionAlwaysFalse && mask.IsTrue(pc.ProviderVisibilityConditionID) {
+				continue
+			}
+			if pc.ConditionID != ConditionAlwaysTrue && !mask.IsTrue(pc.ConditionID) {
+				continue
+			}
+			// When full ProviderPath is recorded, verify non-index segments match
+			// so unrelated fields with the same leaf name are never rewritten.
+			if len(pc.ProviderPath) > 0 && !errorPathMatchesFieldPath(pathItems, pc.ProviderPath) {
+				continue
+			}
+			if len(pc.ConsumerPath) > 0 && len(pc.ProviderPath) > 0 {
+				rewritten := l.rewriteErrorPathToConsumer(pathItems, pc.ProviderPath, pc.ConsumerPath)
+				if rewritten != nil {
+					errObj.Set(l.jsonArena, "path", rewritten)
+				}
+			} else if pc.ConsumerFieldName != "" {
+				pathVal.SetArrayItem(l.jsonArena, len(pathItems)-1, astjson.StringValue(l.jsonArena, pc.ConsumerFieldName))
+			}
+			break
+		}
+	}
+}
+
+// rewriteErrorPathToConsumer replaces the provider-specific suffix of errorPath
+// with the consumer-specific suffix while preserving every numeric list index
+// along the shared prefix (e.g. ["products", 2, "dimensions", "weight"] with
+// provider=["products","dimensions","weight"] and consumer=["products","shipping"]
+// becomes ["products", 2, "shipping"]).
+func (l *Loader) rewriteErrorPathToConsumer(pathItems []*astjson.Value, providerPath, consumerPath []string) *astjson.Value {
+	// If path rewriting is disabled on an entity fetch, the error path starts with
+	// "_entities" (and optionally a list index). Preserve that leading prefix and
+	// align the remaining segments against providerPath.
+	leadingPrefixEnd := 0
+	if len(pathItems) > 1 && pathItems[0] != nil && pathItems[0].Type() == astjson.TypeString &&
+		string(pathItems[0].GetStringBytes()) == "_entities" {
+		leadingPrefixEnd = 1
+		if leadingPrefixEnd < len(pathItems) && pathItems[leadingPrefixEnd] != nil &&
+			pathItems[leadingPrefixEnd].Type() == astjson.TypeNumber {
+			leadingPrefixEnd++
+		}
+	}
+	subItems := pathItems[leadingPrefixEnd:]
+
+	// Count string segments in subItems to locate suffix alignment inside providerPath.
+	var strPositions []int
+	for idx, item := range subItems {
+		if item != nil && item.Type() == astjson.TypeString {
+			strPositions = append(strPositions, idx)
+		}
+	}
+	if len(strPositions) == 0 || len(strPositions) > len(providerPath) {
+		return nil
+	}
+	offset := len(providerPath) - len(strPositions)
+	// Find length of common prefix between providerPath and consumerPath.
+	common := 0
+	for common < len(providerPath) && common < len(consumerPath) && providerPath[common] == consumerPath[common] {
+		common++
+	}
+	// Determine how many prefix items of subItems belong to the shared prefix
+	// (including any numeric list indices immediately following the last shared field).
+	keepUntil := 0
+	sharedInErr := common - offset
+	if sharedInErr > 0 {
+		if sharedInErr >= len(strPositions) {
+			keepUntil = len(subItems)
+		} else {
+			keepUntil = strPositions[sharedInErr]
+		}
+	}
+	newArr := astjson.ArrayValue(l.jsonArena)
+	outIdx := 0
+	for i := 0; i < leadingPrefixEnd; i++ {
+		newArr.SetArrayItem(l.jsonArena, outIdx, pathItems[i])
+		outIdx++
+	}
+	for i := 0; i < keepUntil; i++ {
+		newArr.SetArrayItem(l.jsonArena, outIdx, subItems[i])
+		outIdx++
+	}
+	// Append the consumer suffix segments starting at max(common, offset).
+	startConsumer := common
+	if startConsumer < offset {
+		startConsumer = offset
+	}
+	for i := startConsumer; i < len(consumerPath); i++ {
+		newArr.SetArrayItem(l.jsonArena, outIdx, astjson.StringValue(l.jsonArena, consumerPath[i]))
+		outIdx++
+	}
+	return newArr
+}
+
+func errorPathMatchesFieldPath(pathItems []*astjson.Value, fieldPath []string) bool {
+	// Extract string segments (ignoring numeric list indices) from the GraphQL error path.
+	var segs []string
+	for _, item := range pathItems {
+		if item != nil && item.Type() == astjson.TypeString {
+			segs = append(segs, string(item.GetStringBytes()))
+		}
+	}
+	// Strip leading "_entities" root on entity fetches when path rewriting is disabled.
+	if len(segs) > 1 && segs[0] == "_entities" {
+		segs = segs[1:]
+	}
+	if len(segs) == 0 || len(fieldPath) == 0 {
+		return true
+	}
+	// Check suffix match (subgraph-relative error paths omit parent response prefixes).
+	if len(segs) > len(fieldPath) {
+		return false
+	}
+	offset := len(fieldPath) - len(segs)
+	for i := range segs {
+		if segs[i] != fieldPath[offset+i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *Loader) executeSourceLoad(ctx context.Context, fetchItem *FetchItem, source DataSource, input []byte, res *result, trace *DataSourceLoadTrace) {

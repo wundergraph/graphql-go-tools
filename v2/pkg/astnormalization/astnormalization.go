@@ -154,6 +154,7 @@ type options struct {
 	removeNotMatchingOperationDefinitions bool
 	normalizeDefinition                   bool
 	ignoreSkipInclude                     bool
+	preserveConditionals                  bool
 	enableDefer                           bool
 	prevalidationRules                    []func(walker *astvisitor.Walker)
 	inlineArgumentsValidation             *InlineArgumentsValidationOptions
@@ -210,6 +211,24 @@ func WithIgnoreSkipInclude() Option {
 	}
 }
 
+// WithPreserveConditionals keeps @skip, @include, and @defer directives intact in
+// the normalized AST so normalization is independent of conditional variable values.
+// Static @skip/@include folding and @defer expansion are deferred to the query planner,
+// and inline fragment merging only merges immediately adjacent fragments to preserve
+// mutation serial order and query first-active response key order.
+func WithPreserveConditionals() Option {
+	return func(options *options) {
+		options.preserveConditionals = true
+	}
+}
+
+// ExtractVariablesOnly registers only the variable-extraction visitor on walker,
+// without running field merging, field deduplication, or inline-fragment rewriting.
+// This preserves existing AST field/fragment references for post-demand compilation.
+func ExtractVariablesOnly(walker *astvisitor.Walker) {
+	extractVariables(walker)
+}
+
 func WithPrevalidationRules(rules ...func(walker *astvisitor.Walker)) Option {
 	return func(options *options) {
 		options.prevalidationRules = rules
@@ -246,7 +265,9 @@ func (o *OperationNormalizer) setupOperationWalkers() {
 
 	directivesIncludeSkip := astvisitor.NewWalkerWithID(8, "DirectivesIncludeSkip")
 	preventFragmentCycles(&directivesIncludeSkip)
-	directiveIncludeSkipKeepNodes(&directivesIncludeSkip, o.options.ignoreSkipInclude)
+	if !o.options.preserveConditionals {
+		directiveIncludeSkipKeepNodes(&directivesIncludeSkip, o.options.ignoreSkipInclude)
+	}
 
 	if len(o.options.prevalidationRules) > 0 {
 		for _, rule := range o.options.prevalidationRules {
@@ -260,7 +281,7 @@ func (o *OperationNormalizer) setupOperationWalkers() {
 
 	cleanup := astvisitor.NewWalkerWithID(8, "Cleanup")
 	deduplicateFields(&cleanup)
-	if o.options.enableDefer {
+	if o.options.enableDefer && !o.options.preserveConditionals {
 		// should happen after inlining defer fragments, to not produce unnecessary typename placeholders
 		deferEnsureTypename(&cleanup)
 	}
@@ -287,12 +308,14 @@ func (o *OperationNormalizer) setupOperationWalkers() {
 		})
 	}
 
-	inlineDefer := astvisitor.NewWalkerWithID(8, "Inline defer")
-	o.inlineDeferVisitor = deferExpandIntoInternalWithDisabled(&inlineDefer, !o.options.enableDefer)
-	o.operationWalkers = append(o.operationWalkers, walkerStage{
-		name:   "inlineDefer",
-		walker: &inlineDefer,
-	})
+	if !o.options.preserveConditionals {
+		inlineDefer := astvisitor.NewWalkerWithID(8, "Inline defer")
+		o.inlineDeferVisitor = deferExpandIntoInternalWithDisabled(&inlineDefer, !o.options.enableDefer)
+		o.operationWalkers = append(o.operationWalkers, walkerStage{
+			name:   "inlineDefer",
+			walker: &inlineDefer,
+		})
+	}
 
 	if o.options.extractVariables {
 		extractVariablesWalker := astvisitor.NewWalkerWithID(8, "ExtractVariables")
@@ -312,7 +335,7 @@ func (o *OperationNormalizer) setupOperationWalkers() {
 	})
 
 	mergeInlineFragments := astvisitor.NewWalkerWithID(8, "MergeInlineFragmentSelections")
-	mergeInlineFragmentSelections(&mergeInlineFragments)
+	mergeInlineFragmentSelectionsWithOptions(&mergeInlineFragments, o.options.preserveConditionals)
 	o.operationWalkers = append(o.operationWalkers, walkerStage{
 		name:   "mergeInlineFragmentSelections",
 		walker: &mergeInlineFragments,
@@ -343,7 +366,7 @@ func (o *OperationNormalizer) setupOperationWalkers() {
 	// keep parents pointing at defer ids that alignment is about to remove (e.g. a
 	// defer whose only field was a now-stripped __typename). Running them as
 	// sequential stages guarantees the pre-scan sees the aligned tree.
-	if o.options.enableDefer {
+	if o.options.enableDefer && !o.options.preserveConditionals {
 		alignTypename := astvisitor.NewWalkerWithID(8, "AlignDeferTypenameScope")
 		deferAlignTypenameScope(&alignTypename)
 		o.operationWalkers = append(o.operationWalkers, walkerStage{
@@ -353,7 +376,7 @@ func (o *OperationNormalizer) setupOperationWalkers() {
 		})
 	}
 
-	if o.options.enableDefer {
+	if o.options.enableDefer && !o.options.preserveConditionals {
 		populateParentIds := astvisitor.NewWalkerWithID(8, "PopulateDeferParentIds")
 		deferPopulateParentIds(&populateParentIds)
 		o.operationWalkers = append(o.operationWalkers, walkerStage{

@@ -10,8 +10,17 @@ import (
 // mergeInlineFragmentSelections registers a visitor that
 // merges inline fragment and field selections.
 func mergeInlineFragmentSelections(walker *astvisitor.Walker) {
+	mergeInlineFragmentSelectionsWithOptions(walker, false)
+}
+
+// mergeInlineFragmentSelectionsWithOptions registers a visitor that merges inline
+// fragment and field selections. When adjacentInlineFragmentsOnly is true, inline
+// fragments are only merged with immediately adjacent compatible inline fragments
+// so intervening selections are never reordered.
+func mergeInlineFragmentSelectionsWithOptions(walker *astvisitor.Walker, adjacentInlineFragmentsOnly bool) {
 	visitor := inlineFragmentSelectionMergeVisitor{
-		Walker: walker,
+		Walker:                      walker,
+		adjacentInlineFragmentsOnly: adjacentInlineFragmentsOnly,
 	}
 	walker.RegisterEnterDocumentVisitor(&visitor)
 	walker.RegisterEnterSelectionSetVisitor(&visitor)
@@ -20,7 +29,8 @@ func mergeInlineFragmentSelections(walker *astvisitor.Walker) {
 type inlineFragmentSelectionMergeVisitor struct {
 	*astvisitor.Walker
 
-	operation *ast.Document
+	operation                   *ast.Document
+	adjacentInlineFragmentsOnly bool
 }
 
 func (f *inlineFragmentSelectionMergeVisitor) EnterDocument(operation, definition *ast.Document) {
@@ -109,6 +119,27 @@ func (f *inlineFragmentSelectionMergeVisitor) EnterSelectionSet(ref int) {
 			continue
 		}
 		leftRef := f.operation.Selections[leftSelection].Ref
+
+		if leftKind == ast.SelectionKindInlineFragment && f.adjacentInlineFragmentsOnly {
+			// Only merge immediately adjacent inline fragments so intervening selections
+			// preserve mutation serial execution order and query first-active key order.
+			for i+1 < len(refs) {
+				rightSelection := refs[i+1]
+				if f.operation.SelectionKind(rightSelection) != ast.SelectionKindInlineFragment {
+					break
+				}
+				rightRef := f.operation.Selections[rightSelection].Ref
+				if !f.fragmentsCanBeMerged(leftRef, rightRef) {
+					break
+				}
+				if !f.mergeInlineFragments(leftRef, rightRef) {
+					break
+				}
+				f.operation.RemoveFromSelectionSet(ref, i+1)
+				refs = f.operation.SelectionSets[ref].SelectionRefs
+			}
+			continue
+		}
 
 		for j := i + 1; j < len(refs); j++ {
 			rightSelection := refs[j]

@@ -14,14 +14,16 @@ import (
 	"github.com/wundergraph/go-arena"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/caching"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 )
 
 // preparedMultiEntry is the per-entry view carried from the prepare phase into
 // the merge phase of a MultiEntityFetch.
 type preparedMultiEntry struct {
-	entry *MultiEntityFetchEntry
-	items []*astjson.Value // merge targets from selectItemsForPath (jsonArena-backed)
-	res   *result          // per-entry view; init(entry.PostProcessing, entry.Info)
+	entry      *MultiEntityFetchEntry
+	items      []*astjson.Value // merge targets from selectItemsForPath (jsonArena-backed)
+	res        *result          // per-entry view; init(entry.PostProcessing, entry.Info)
+	prunedPart RenderedMultiEntityPart
 
 	// representations holds one digest per unique representation this entry
 	// rendered. Only live during prepare, where the keys are derived from it.
@@ -56,6 +58,7 @@ type multiAssembly struct {
 	fetch               *MultiEntityFetch
 	included            []bool
 	representationBytes [][]byte
+	prunedParts         []RenderedMultiEntityPart
 }
 
 // prepareMultiEntityFetch renders one merged upstream request out of several
@@ -85,12 +88,38 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 	// One subgraph answers the whole merged fetch, so one check covers every entry.
 	cacheItems := l.responseCacheEnabledFor(res.ds.Name)
 
+	mask := l.activeConditionMask()
+
 	for k := range fetch.Input.Entries {
 		entry := &fetch.Input.Entries[k]
 		entryRes := &result{}
 		entryRes.init(entry.PostProcessing, entry.Info)
+
+		// Skip condition-inactive entries cleanly before selecting targets or authorizing.
+		if entry.ConditionID != ConditionAlwaysTrue && !mask.IsTrue(entry.ConditionID) {
+			entryRes.fetchSkipped = true
+			entries[k] = preparedMultiEntry{entry: entry, res: entryRes}
+			continue
+		}
+
+		// Step 1 for conditional entries: render pruned per-entry selection first
+		// so dead entries skip cleanly and L2 entity cache keys hash the pruned shape.
+		var part RenderedMultiEntityPart
+		if entry.QueryTemplate != nil {
+			var tplErr error
+			part, tplErr = entry.QueryTemplate.RenderMultiEntityPart(l.ctx, nil)
+			if tplErr != nil {
+				return tplErr
+			}
+			if part.Skipped {
+				entryRes.fetchSkipped = true
+				entries[k] = preparedMultiEntry{entry: entry, res: entryRes}
+				continue
+			}
+		}
+
 		items := l.selectEntryTargets(entry)
-		entries[k] = preparedMultiEntry{entry: entry, items: items, res: entryRes}
+		entries[k] = preparedMultiEntry{entry: entry, items: items, res: entryRes, prunedPart: part}
 
 		allowed, err := l.authorizeEntry(entry, entryRes)
 		if err != nil {
@@ -116,11 +145,20 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 
 	prepared.multiEntries = entries
 
+	var prunedParts []RenderedMultiEntityPart
+	if fetch.Input.ConditionalMode {
+		prunedParts = make([]RenderedMultiEntityPart, len(entries))
+		for k := range entries {
+			prunedParts[k] = entries[k].prunedPart
+		}
+	}
+
 	assembled, err := l.assembleMultiEntity(&assembleMultiEntityOptions{
 		fetch:               fetch,
 		result:              res,
 		included:            included,
 		representationBytes: repsBytes,
+		prunedParts:         prunedParts,
 	})
 	if err != nil {
 		return err
@@ -147,12 +185,24 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 		prepared.skipLoad = true
 	}
 
+	if fetch.Input.ConditionalMode {
+		res.filterUploads = true
+		var mergedVars []ActiveUploadVariable
+		for k := range entries {
+			if included[k] && len(entries[k].prunedPart.ActiveUploadVars) > 0 {
+				mergedVars = append(mergedVars, entries[k].prunedPart.ActiveUploadVars...)
+			}
+		}
+		res.activeUploadVars = mergedVars
+	}
+
 	prepared.source = fetch.DataSource
 	prepared.input = assembled.inputBuffer
 	prepared.multiAssembly = &multiAssembly{
 		fetch:               fetch,
 		included:            included,
 		representationBytes: repsBytes,
+		prunedParts:         prunedParts,
 	}
 	prepared.trace = fetch.Trace
 	if l.ctx.TracingOptions.Enable && !l.ctx.TracingOptions.ExcludeRawInputData {
@@ -162,8 +212,11 @@ func (l *Loader) prepareMultiEntityFetch(fetchItem *FetchItem, fetch *MultiEntit
 }
 
 // selectEntryTargets picks this entry's merge targets via its own FetchPath
-// (type-condition- and taint-aware); the targets are jsonArena-backed.
+// (type-condition-, path-guard-, and taint-aware); the targets are jsonArena-backed.
 func (l *Loader) selectEntryTargets(entry *MultiEntityFetchEntry) []*astjson.Value {
+	if len(entry.PathGuards) > 0 {
+		return l.selectItemsForPathWithGuards(entry.Item.FetchPath, entry.PathGuards, l.activeConditionMask())
+	}
 	return l.selectItemsForPath(entry.Item.FetchPath)
 }
 
@@ -280,6 +333,7 @@ type assembleMultiEntityOptions struct {
 	result              *result
 	included            []bool
 	representationBytes [][]byte
+	prunedParts         []RenderedMultiEntityPart
 }
 
 // assembleMultiEntityResult carries the assembled request body.
@@ -292,6 +346,7 @@ type assembleMultiEntityResult struct {
 	header         []byte
 	footer         []byte
 	entryVariables [][]byte
+	envelopeKey    []byte
 }
 
 // assembleMultiEntity writes the merged request body into one buffer:
@@ -304,6 +359,10 @@ func (l *Loader) assembleMultiEntity(opts *assembleMultiEntityOptions) (*assembl
 	}
 
 	fetch := opts.fetch
+
+	if fetch.Input.ConditionalMode {
+		return l.assembleConditionalMultiEntity(opts)
+	}
 
 	buf := &bytes.Buffer{}
 	var undefined []string
@@ -360,6 +419,98 @@ func (l *Loader) assembleMultiEntity(opts *assembleMultiEntityOptions) (*assembl
 	}, nil
 }
 
+// assembleConditionalMultiEntity dynamically builds a compact, @include-free
+// merged GraphQL request containing ONLY entries where opts.included[k] is true,
+// preserving fixed plan-time wire aliases (f1, f2, ...) and active renamed vars.
+func (l *Loader) assembleConditionalMultiEntity(opts *assembleMultiEntityOptions) (*assembleMultiEntityResult, error) {
+	fetch := opts.fetch
+
+	var queryBuf bytes.Buffer
+	var varDeclsBuf bytes.Buffer
+	var selectionsBuf bytes.Buffer
+	var varsJSONBuf bytes.Buffer
+	firstDecl := true
+	firstSel := true
+	firstVarPair := true
+
+	varsJSONBuf.WriteByte('{')
+	for k := range fetch.Input.Entries {
+		if !opts.included[k] {
+			continue
+		}
+		entry := &fetch.Input.Entries[k]
+		part := opts.prunedParts[k]
+		if len(part.Selection) == 0 {
+			continue
+		}
+		for _, decl := range part.VarDecls {
+			if !firstDecl {
+				varDeclsBuf.WriteByte(',')
+			}
+			firstDecl = false
+			varDeclsBuf.Write(decl)
+		}
+		if !firstSel {
+			selectionsBuf.WriteByte(' ')
+		}
+		firstSel = false
+		selectionsBuf.Write(part.Selection)
+
+		if !firstVarPair {
+			varsJSONBuf.WriteByte(',')
+		}
+		firstVarPair = false
+		varsJSONBuf.WriteByte('"')
+		varsJSONBuf.WriteString(entry.RepresentationsVarName)
+		varsJSONBuf.WriteString(`":[`)
+		varsJSONBuf.Write(opts.representationBytes[k])
+		varsJSONBuf.WriteByte(']')
+		if len(part.ExtraVarsJSON) > 0 {
+			varsJSONBuf.Write(part.ExtraVarsJSON)
+		}
+	}
+	varsJSONBuf.WriteByte('}')
+
+	if firstSel {
+		return &assembleMultiEntityResult{}, nil
+	}
+
+	queryBuf.WriteString("query")
+	if fetch.Input.OperationName != "" {
+		queryBuf.WriteByte(' ')
+		queryBuf.WriteString(fetch.Input.OperationName)
+	}
+	if varDeclsBuf.Len() > 0 {
+		queryBuf.WriteByte('(')
+		queryBuf.Write(varDeclsBuf.Bytes())
+		queryBuf.WriteByte(')')
+	}
+	if len(fetch.Input.OperationHeader) > 0 {
+		queryBuf.Write(fetch.Input.OperationHeader)
+	}
+	queryBuf.WriteByte('{')
+	queryBuf.Write(selectionsBuf.Bytes())
+	queryBuf.WriteByte('}')
+
+	hdrBytes, urlStr, methodStr, err := renderEnvelope(
+		l.ctx,
+		nil,
+		fetch.Input.Envelope,
+		&fetch.Input.EnvelopeHeaderTemplate,
+		&fetch.Input.EnvelopeURLTemplate,
+		&fetch.Input.EnvelopeMethodTemplate,
+	)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+
+	input := httpclient.AssembleGraphQLRequestInput(varsJSONBuf.Bytes(), queryBuf.Bytes(), hdrBytes, urlStr, methodStr)
+	return &assembleMultiEntityResult{
+		inputBuffer: input,
+		envelopeKey: buildEnvelopeKeyBytes(methodStr, urlStr, hdrBytes),
+	}, nil
+}
+
 // setResponseCacheKeys derives and sets a key per unique representation of every
 // entry. Nothing is set for a subgraph the cache is off for.
 func (l *Loader) setResponseCacheKeys(subgraph string, entries []preparedMultiEntry, assembled *assembleMultiEntityResult) {
@@ -373,15 +524,33 @@ func (l *Loader) setResponseCacheKeys(subgraph string, entries []preparedMultiEn
 		if len(multiEntry.representations) == 0 {
 			continue
 		}
-		// The header and footer span every alias, so the alias goes in, or
-		// entries over the same entity collide, and so do the entry's own
-		// variables, which sit in between and would otherwise be left out.
-		selection := caching.DigestParts(
-			assembled.header,
-			[]byte(multiEntry.entry.Alias),
-			assembled.entryVariables[i],
-			assembled.footer,
-		)
+		var selection caching.Digest
+		if len(multiEntry.prunedPart.Selection) > 0 {
+			// Step 2 for conditional MultiEntityFetch: key strictly on this
+			// entry's pruned selection, variable declarations/defaults, operation
+			// directives, active variable inputs, and rendered envelope!
+			selection = caching.DigestParts(
+				multiEntry.prunedPart.OperationHeader,
+				multiEntry.prunedPart.VarDeclsBytes,
+				multiEntry.prunedPart.Selection,
+				multiEntry.prunedPart.ExtraVarsJSON,
+				assembled.envelopeKey,
+			)
+		} else {
+			// The header and footer span every alias, so the alias goes in, or
+			// entries over the same entity collide, and so do the entry's own
+			// variables, which sit in between and would otherwise be left out.
+			var entryVars []byte
+			if i < len(assembled.entryVariables) {
+				entryVars = assembled.entryVariables[i]
+			}
+			selection = caching.DigestParts(
+				assembled.header,
+				[]byte(multiEntry.entry.Alias),
+				entryVars,
+				assembled.footer,
+			)
+		}
 		multiEntry.responseCacheKeys, multiEntry.responseCachePrivateKeys = l.responseCacheKeys(sub, selection, multiEntry.representations)
 	}
 }
@@ -443,6 +612,7 @@ func (l *Loader) applyMultiEntityResponseCache(ctx context.Context, prepared *pr
 		result:              prepared.res,
 		included:            assembly.included,
 		representationBytes: assembly.representationBytes,
+		prunedParts:         assembly.prunedParts,
 	})
 	if err != nil {
 		return false, err
@@ -501,11 +671,12 @@ func (l *Loader) setMultiFetchRawInputTrace(entries []preparedMultiEntry, trace 
 // the entry's aliased data, uses pre-partitioned errors, and rewrites alias
 // prefixes in error paths.
 type multiEntryMergeConfig struct {
-	alias        string
-	originSingle bool
-	info         *FetchInfo     // taint-info source
-	response     *astjson.Value // pre-parsed shared response
-	errors       *astjson.Value // pre-partitioned errors array for this entry (nil = none)
+	alias             string
+	originSingle      bool
+	info              *FetchInfo     // taint-info source
+	response          *astjson.Value // pre-parsed shared response
+	errors            *astjson.Value // pre-partitioned errors array for this entry (nil = none)
+	providerConsumers []ProviderConsumer
 }
 
 // mergeMultiEntityResult demuxes one merged subgraph response into its entries.
@@ -644,11 +815,12 @@ func (l *Loader) applyParsedResponseToEntries(prepared *preparedFetch, response 
 // setMergeConfig gives the entry its slice of the shared response and its partitioned errors.
 func (e *preparedMultiEntry) setMergeConfig(res *result, response, entryErrors *astjson.Value) {
 	e.res.multi = &multiEntryMergeConfig{
-		alias:        e.entry.Alias,
-		originSingle: e.entry.OriginKind == EntityFetchOriginSingle,
-		info:         e.entry.Info,
-		response:     response,
-		errors:       entryErrors,
+		alias:             e.entry.Alias,
+		originSingle:      e.entry.OriginKind == EntityFetchOriginSingle,
+		info:              e.entry.Info,
+		response:          response,
+		errors:            entryErrors,
+		providerConsumers: e.entry.ProviderConsumers,
 	}
 	e.res.ds = res.ds
 	e.res.out = res.out // Not sure if we need this at all.

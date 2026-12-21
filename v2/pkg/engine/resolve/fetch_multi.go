@@ -5,7 +5,9 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astprinter"
 )
 
-// SubgraphOperation is the planner hand-off for MultiFetch merging.
+// SubgraphOperation is the planner hand-off for MultiFetch merging and
+// unified post-demand finalization (Tier 1 static, Tier 2 SubgraphQueryTemplate,
+// and post-demand gRPC/ConnectRPC compilation).
 type SubgraphOperation struct {
 	// Document is the normalized and validated upstream operation. Ownership
 	// transfers to the plan; the planner nils its own reference after storing.
@@ -18,6 +20,15 @@ type SubgraphOperation struct {
 	// Envelope carries the static request fields (method, url, header) that
 	// wrap the operation when the input is rendered.
 	Envelope SubgraphRequestEnvelope
+
+	// Conditional rendering and post-demand compilation metadata:
+	FieldConditions          map[int]SubgraphNodeCondition
+	InlineFragmentConditions map[int]SubgraphNodeCondition
+	OperationConditionID     ConditionID
+	FetchDeferScope          int
+	AbsorbedByParentScope    bool
+	IsConditional            bool
+	GRPCCompile              SubgraphGRPCCompileFunc
 
 	// printedQuery caches the minified operation print; produced at most once,
 	// on first need (dedupe comparison or input rendering). See PrintedQuery.
@@ -93,6 +104,16 @@ type MultiEntityInput struct {
 	Header  InputTemplate
 	Entries []MultiEntityFetchEntry
 	Footer  InputTemplate
+
+	// ConditionalMode enables dynamic @include-free merged query assembly from
+	// per-entry SubgraphQueryTemplates (zero skipped/cached entries on the wire).
+	ConditionalMode        bool
+	OperationName          string
+	OperationHeader        []byte
+	Envelope               SubgraphRequestEnvelope
+	EnvelopeHeaderTemplate InputTemplate
+	EnvelopeURLTemplate    InputTemplate
+	EnvelopeMethodTemplate InputTemplate
 }
 
 // MultiEntityFetchEntry is one original entity fetch inside the merged
@@ -105,14 +126,21 @@ type MultiEntityFetchEntry struct {
 	PostProcessing PostProcessingConfiguration
 	OriginKind     EntityFetchOriginKind
 
-	RepresentationsPrefix []byte // `"representations_f1":[` with a leading ',' for entries after the first
-	Representations       InputTemplate
-	IncludePrefix         []byte // `],"includeF1":`
-	Variables             []MultiEntityFetchVariable
+	RepresentationsPrefix  []byte // `"representations_f1":[` with a leading ',' for entries after the first
+	RepresentationsVarName string // e.g. "representations_f1"
+	Representations        InputTemplate
+	IncludePrefix          []byte // `],"includeF1":`
+	Variables              []MultiEntityFetchVariable
 
 	SkipNullItems        bool
 	SkipEmptyObjectItems bool
 	SkipErrItems         bool
+
+	// Conditional execution metadata for this entry:
+	ConditionID       ConditionID
+	PathGuards        []PathGuard
+	ProviderConsumers []ProviderConsumer
+	QueryTemplate     *SubgraphQueryTemplate
 }
 
 type MultiEntityFetchVariable struct {

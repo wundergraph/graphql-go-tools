@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/wundergraph/go-arena"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/errorcodes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/xcontext"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/pool"
@@ -362,7 +364,48 @@ type GraphQLResolveInfo struct {
 	ResponseWriteDuration time.Duration
 }
 
+// ensureConditionsEvaluated evaluates response.ConditionTable once per request
+// (if not already evaluated by the caller, e.g. Cosmo Router prehandler).
+// Fails closed on invalid or missing boolean directive variables. For
+// constant-only plans (nil ConditionTable) it marks ConditionsEvaluated with a
+// ConstantOnlyConditionMask so static upload filtering and guards remain active.
+func (r *Resolver) ensureConditionsEvaluated(ctx *Context, response *GraphQLResponse) error {
+	if ctx.ConditionsEvaluated || ctx.ExecutionOptions.SkipLoader {
+		return nil
+	}
+	if response == nil || response.ConditionTable == nil {
+		ctx.Conditions = ConstantOnlyConditionMask()
+		ctx.ConditionsEvaluated = true
+		return nil
+	}
+	mask, err := EvaluateConditions(response.ConditionTable, ctx.VariablesView())
+	if err != nil {
+		return err
+	}
+	ctx.Conditions = mask
+	ctx.ConditionsEvaluated = true
+	return nil
+}
+
+// validateSubscriptionConditions evaluates any conditional directives on a
+// subscription plan and checks DeferRejectionConditions. When rejected is true,
+// the caller must emit the terminal @defer-on-subscription error and terminate.
+func (r *Resolver) validateSubscriptionConditions(ctx *Context, subscription *GraphQLSubscription) (rejected bool, err error) {
+	if err := r.ensureConditionsEvaluated(ctx, subscription.Response); err != nil {
+		return false, err
+	}
+	for _, condID := range subscription.DeferRejectionConditions {
+		if ctx.Conditions.IsTrue(condID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (r *Resolver) ResolveGraphQLResponse(ctx *Context, response *GraphQLResponse, data []byte, writer io.Writer) (*GraphQLResolveInfo, error) {
+	if err := r.ensureConditionsEvaluated(ctx, response); err != nil {
+		return nil, err
+	}
 	resp := &GraphQLResolveInfo{}
 
 	start := time.Now()
@@ -421,6 +464,9 @@ func (r *Resolver) ResolveGraphQLResponse(ctx *Context, response *GraphQLRespons
 var errDeduplicatedLeaderPanicked = errors.New("deduplicated request failed: the request it waited on panicked")
 
 func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLResponse, writer io.Writer) (resp *GraphQLResolveInfo, err error) {
+	if err = r.ensureConditionsEvaluated(ctx, response); err != nil {
+		return nil, err
+	}
 	resp = &GraphQLResolveInfo{}
 
 	lead, shared, err := r.inboundRequestSingleFlight.join(ctx, response)
@@ -573,7 +619,276 @@ func (r *Resolver) ArenaResolveGraphQLResponse(ctx *Context, response *GraphQLRe
 	return resp, err
 }
 
+// ResolveGraphQLDeferResponseSynchronous resolves a GraphQLDeferResponse whose
+// evaluated DeferStates have no active incremental defers (all defers promoted
+// inline or hidden) as a single synchronous JSON response.
+func (r *Resolver) ResolveGraphQLDeferResponseSynchronous(ctx *Context, response *GraphQLDeferResponse, writer io.Writer) (*GraphQLResolveInfo, error) {
+	if err := r.ensureConditionsEvaluated(ctx, response.Response); err != nil {
+		return nil, err
+	}
+	if ctx.DeferStates == nil && len(response.DeferDescriptors) > 0 && !ctx.ExecutionOptions.SkipLoader {
+		ctx.DeferStates = ComputeEffectiveDeferStates(response.DeferDescriptors, ctx.Conditions)
+	}
+
+	resp := &GraphQLResolveInfo{}
+
+	start := time.Now()
+	<-r.maxConcurrency
+	resp.ResolveAcquireWaitTime = time.Since(start)
+	defer func() {
+		r.maxConcurrency <- struct{}{}
+	}()
+
+	resolveArena := r.resolveArenaPool.Acquire(ctx.Request.ID)
+	defer r.resolveArenaPool.Release(resolveArena)
+
+	resolvable := NewResolvable(resolveArena.Arena, r.options.ResolvableOptions)
+	authorization := NewFieldAuthorization(ctx)
+	resolvable.SetFieldAuthorization(authorization)
+
+	err := resolvable.Init(ctx, nil, response.Response.Info.OperationType)
+	if err != nil {
+		return nil, err
+	}
+
+	db := &DataBuffer{data: resolvable.data}
+	loader := NewLoader(r.options, r.allowedErrorExtensionFields, r.allowedErrorFields, r.subgraphRequestSingleFlight, resolveArena.Arena, db, authorization)
+
+	if !ctx.ExecutionOptions.SkipLoader {
+		if err := authorization.authorizePreFetch(response.Response); err != nil {
+			return nil, err
+		}
+		loader.Init(ctx, response.Response.Info)
+		if err := r.resolveInitialAndPromotedFetches(loader, ctx, response); err != nil {
+			loader.appendSubgraphErrorsToContext()
+			return nil, err
+		}
+		loader.appendSubgraphErrorsToContext()
+		resolvable.data = loader.dataBuffer.Get()
+		resolvable.errors = loader.errors
+		resolvable.subgraphExtensions = loader.subgraphExtensions
+		resolvable.skipValueCompletion = loader.skipValueCompletion
+	}
+
+	resolvable.deferMode = false
+	resolvable.currentDefer = nil
+	resolvable.deferDescriptors = response.DeferDescriptors
+
+	responseArena := r.responseBufferPool.Acquire(ctx.Request.ID)
+	buf := arena.NewArenaBuffer(responseArena.Arena)
+
+	responseResolveStart := time.Now()
+	err = resolvable.Resolve(ctx.ctx, response.Response.Data, response.Response.Fetches, buf)
+	resp.ResponseResolveStartTime = responseResolveStart
+	resp.ResponseResolveDuration = time.Since(responseResolveStart)
+	if err != nil {
+		r.responseBufferPool.Release(responseArena)
+		return nil, err
+	}
+	ctx.TypeNameStats = resolvable.typeNameStats
+
+	responseWriteStart := time.Now()
+	_, err = writer.Write(buf.Bytes())
+	resp.ResponseWriteStartTime = responseWriteStart
+	resp.ResponseWriteDuration = time.Since(responseWriteStart)
+	r.responseBufferPool.Release(responseArena)
+	return resp, err
+}
+
+// resolveInitialAndPromotedFetches executes response.Response.Fetches and all
+// visible defer groups promoted into initial scope (DeliveryScope == 0).
+// For Mutation operations, promoted defer groups whose dependencies are
+// satisfied by root fetch N execute immediately after root fetch N completes
+// (BEFORE root fetch N+1 starts), preserving GraphQL serial mutation completion!
+func (r *Resolver) resolveInitialAndPromotedFetches(loader *Loader, ctx *Context, response *GraphQLDeferResponse) error {
+	isMutation := response.Response != nil &&
+		response.Response.Info != nil &&
+		response.Response.Info.OperationType == ast.OperationTypeMutation
+	if isMutation && response.DeferTree != nil && len(ctx.DeferStates) > 0 &&
+		response.Response.Fetches != nil && response.Response.Fetches.Kind == FetchTreeNodeKindSequence {
+		promoted := collectPromotedDeferGroups(response.DeferTree, ctx.DeferStates, 0)
+		if len(promoted) > 0 {
+			completed := make(map[int]struct{}, len(response.Response.Fetches.ChildNodes)+len(promoted))
+			ranGroup := make([]bool, len(promoted))
+
+			runReadyPromoted := func() error {
+				for {
+					progressed := false
+					for idx, group := range promoted {
+						if ranGroup[idx] {
+							continue
+						}
+						if !fetchNodeDepsSatisfied(group.Fetches, completed) {
+							continue
+						}
+						if err := loader.ResolveFetchNode(group.Fetches); err != nil {
+							return err
+						}
+						recordCompletedFetchIDs(group.Fetches, completed)
+						ranGroup[idx] = true
+						progressed = true
+					}
+					if !progressed {
+						return nil
+					}
+				}
+			}
+
+			for _, child := range response.Response.Fetches.ChildNodes {
+				if err := loader.ResolveFetchNode(child); err != nil {
+					return err
+				}
+				recordCompletedFetchIDs(child, completed)
+				if err := runReadyPromoted(); err != nil {
+					return err
+				}
+			}
+			// Run any remaining promoted groups (e.g. those with no explicit deps).
+			for idx, group := range promoted {
+				if ranGroup[idx] {
+					continue
+				}
+				if err := loader.ResolveFetchNode(group.Fetches); err != nil {
+					return err
+				}
+				ranGroup[idx] = true
+			}
+			return nil
+		}
+	}
+
+	if err := loader.ResolveFetchNode(response.Response.Fetches); err != nil {
+		return err
+	}
+	if response.DeferTree != nil && len(ctx.DeferStates) > 0 {
+		if err := r.resolvePromotedDeferFetches(loader, ctx, response.DeferTree, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func collectPromotedDeferGroups(node *DeferTreeNode, states map[int]EffectiveDeferState, targetScope int) []*DeferFetchGroup {
+	if node == nil {
+		return nil
+	}
+	var out []*DeferFetchGroup
+	var walk func(n *DeferTreeNode)
+	walk = func(n *DeferTreeNode) {
+		if n == nil {
+			return
+		}
+		switch n.Kind {
+		case DeferTreeNodeKindSingle:
+			if n.Item != nil && n.Item.DeferID != targetScope && n.Item.Fetches != nil {
+				if st, ok := states[n.Item.DeferID]; ok && st.Visible && st.DeliveryScope == targetScope {
+					out = append(out, n.Item)
+				}
+			}
+		case DeferTreeNodeKindSequence, DeferTreeNodeKindParallel:
+			for _, child := range n.ChildNodes {
+				walk(child)
+			}
+		}
+	}
+	walk(node)
+	return out
+}
+
+func recordCompletedFetchIDs(node *FetchTreeNode, completed map[int]struct{}) {
+	if node == nil {
+		return
+	}
+	if node.Kind == FetchTreeNodeKindSingle && node.Item != nil && node.Item.Fetch != nil {
+		completed[node.FetchID()] = struct{}{}
+		return
+	}
+	for _, child := range node.ChildNodes {
+		recordCompletedFetchIDs(child, completed)
+	}
+}
+
+func fetchNodeDepsSatisfied(node *FetchTreeNode, completed map[int]struct{}) bool {
+	if node == nil {
+		return true
+	}
+	groupIDs := make(map[int]struct{})
+	recordCompletedFetchIDs(node, groupIDs)
+	satisfied := true
+	var walk func(n *FetchTreeNode)
+	walk = func(n *FetchTreeNode) {
+		if n == nil || !satisfied {
+			return
+		}
+		if n.Kind == FetchTreeNodeKindSingle && n.Item != nil && n.Item.Fetch != nil {
+			if deps := n.Item.Fetch.Dependencies(); deps != nil {
+				for _, depID := range deps.DependsOnFetchIDs {
+					if _, internal := groupIDs[depID]; internal {
+						continue
+					}
+					if _, done := completed[depID]; !done {
+						satisfied = false
+						return
+					}
+				}
+			}
+			return
+		}
+		for _, child := range n.ChildNodes {
+			walk(child)
+		}
+	}
+	walk(node)
+	return satisfied
+}
+
+// resolvePromotedDeferFetches executes all visible defer groups in node whose
+// EffectiveDeferState.DeliveryScope == targetScope in topological parent-before-child
+// order, merging their data and errors into loader so the owning scope renders them
+// inline with proper GraphQL null-bubbling.
+func (r *Resolver) resolvePromotedDeferFetches(loader *Loader, ctx *Context, node *DeferTreeNode, targetScope int) error {
+	if node == nil || len(ctx.DeferStates) == 0 {
+		return nil
+	}
+	switch node.Kind {
+	case DeferTreeNodeKindSingle:
+		group := node.Item
+		if group == nil || group.DeferID == targetScope {
+			return nil
+		}
+		st, ok := ctx.DeferStates[group.DeferID]
+		if !ok || !st.Visible || st.DeliveryScope != targetScope {
+			return nil
+		}
+		if group.Fetches == nil {
+			return nil
+		}
+		return loader.ResolveFetchNode(group.Fetches)
+	case DeferTreeNodeKindSequence:
+		for _, child := range node.ChildNodes {
+			if err := r.resolvePromotedDeferFetches(loader, ctx, child, targetScope); err != nil {
+				return err
+			}
+		}
+		return nil
+	case DeferTreeNodeKindParallel:
+		for _, child := range node.ChildNodes {
+			if err := r.resolvePromotedDeferFetches(loader, ctx, child, targetScope); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
 func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDeferResponse, writer DeferResponseWriter) (*GraphQLResolveInfo, error) {
+	if err := r.ensureConditionsEvaluated(ctx, response.Response); err != nil {
+		return nil, err
+	}
+	if ctx.DeferStates == nil && len(response.DeferDescriptors) > 0 && !ctx.ExecutionOptions.SkipLoader {
+		ctx.DeferStates = ComputeEffectiveDeferStates(response.DeferDescriptors, ctx.Conditions)
+	}
 	resolveInfo := &GraphQLResolveInfo{}
 
 	start := time.Now()
@@ -620,8 +935,8 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 
 		loader.Init(ctx, response.Response.Info)
 
-		// fetch initial response
-		if err := loader.ResolveFetchNode(response.Response.Fetches); err != nil {
+		// fetch initial response (interleaving promoted mutation defer groups in serial order)
+		if err := r.resolveInitialAndPromotedFetches(loader, ctx, response); err != nil {
 			loader.appendSubgraphErrorsToContext()
 			return nil, err
 		}
@@ -668,7 +983,7 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 		// anchor null-propagated is pruned away here. Nested defers are announced
 		// lazily as their parent is released (see ResolveDeferBatch).
 		if response.DeferTree != nil {
-			liveTree := pruneDeadDefers(response.DeferTree, liveTop)
+			liveTree := pruneDeadDefersWithStates(response.DeferTree, liveTop, ctx.DeferStates)
 			if liveTree != nil {
 				// outstanding tracks announced-but-not-completed defers: it starts at
 				// the top-level live count and is adjusted per frame as parents
@@ -743,6 +1058,22 @@ func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *Def
 		return nil, dc.writer.Flush(*outstanding == 0)
 	}
 
+	// Execute any nested defer groups promoted into this active defer scope
+	// (e.g. outer d1=true, inner d2=false -> d2 lands in d1's incremental patch).
+	if dc.response.DeferTree != nil && len(ctx.DeferStates) > 0 {
+		if promotedErr := r.resolvePromotedDeferFetches(groupLoader, ctx, dc.response.DeferTree, group.DeferID); promotedErr != nil {
+			dc.db.Lock()
+			defer dc.db.Unlock()
+			groupLoader.appendSubgraphErrorsToContext()
+			descriptor := dc.resolvable.deferDescriptors[group.DeferID]
+			dc.resolvable.currentDefer = &descriptor
+			if err := dc.resolvable.ResolveDeferError(dc.writer, promotedErr.Error(), outstanding); err != nil {
+				return nil, err
+			}
+			return nil, dc.writer.Flush(*outstanding == 0)
+		}
+	}
+
 	// RENDER PHASE — serialised by the DataBuffer lock.
 	dc.db.Lock()
 	defer dc.db.Unlock()
@@ -793,7 +1124,7 @@ func (r *Resolver) resolveDeferTree(dc *deferContext, ctx *Context, node *DeferT
 			return err
 		}
 		for _, child := range node.ChildNodes[1:] {
-			pruned := pruneDeadDefers(child, liveChildren)
+			pruned := pruneDeadDefersWithStates(child, liveChildren, ctx.DeferStates)
 			if pruned == nil {
 				continue
 			}
@@ -1829,6 +2160,12 @@ func (r *Resolver) ResolveGraphQLSubscription(ctx *Context, subscription *GraphQ
 			onEnd()
 		}
 	}()
+	if rejected, err := r.validateSubscriptionConditions(ctx, subscription); err != nil {
+		return err
+	} else if rejected {
+		msg := []byte(`{"errors":[{"message":"@defer is not supported on subscriptions"}]}`)
+		return writeFlushComplete(writer, msg)
+	}
 	if subscription.Trigger.Source == nil {
 		return errors.New("no data source found")
 	}
@@ -1970,6 +2307,12 @@ func (r *Resolver) AsyncResolveGraphQLSubscription(ctx *Context, subscription *G
 			onEnd()
 		}
 	}()
+	if rejected, err := r.validateSubscriptionConditions(ctx, subscription); err != nil {
+		return err
+	} else if rejected {
+		msg := []byte(`{"errors":[{"message":"@defer is not supported on subscriptions"}]}`)
+		return writeFlushComplete(writer, msg)
+	}
 	if subscription.Trigger.Source == nil {
 		return errors.New("no data source found")
 	}
@@ -2067,6 +2410,34 @@ func (r *Resolver) subscriptionInput(ctx *Context, subscription *GraphQLSubscrip
 		return nil, err
 	}
 	input = buf.Bytes()
+	if subscription.Trigger.QueryTemplate != nil {
+		rendered, renderErr := subscription.Trigger.QueryTemplate.Render(ctx, nil, nil)
+		if renderErr != nil {
+			return nil, renderErr
+		}
+		if rendered.Skipped {
+			return nil, errors.New("subscription root selection is inactive")
+		}
+		// Replace body.query and body.variables with the pruned compact query
+		// and active variable values while preserving transport envelope fields
+		// (url, header, use_sse, ws_subprotocol, forwarded headers).
+		encodedQuery, qErr := json.Marshal(string(rendered.Query))
+		if qErr != nil {
+			return nil, qErr
+		}
+		input, err = jsonparser.Set(input, encodedQuery, "body", "query")
+		if err != nil {
+			return nil, err
+		}
+		if len(rendered.VariablesJSON) > 0 {
+			input, err = jsonparser.Set(input, rendered.VariablesJSON, "body", "variables")
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			input = jsonparser.Delete(input, "body", "variables")
+		}
+	}
 	if len(ctx.InitialPayload) > 0 {
 		input, err = jsonparser.Set(input, ctx.InitialPayload, "initial_payload")
 		if err != nil {

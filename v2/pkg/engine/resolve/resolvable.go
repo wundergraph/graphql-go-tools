@@ -116,9 +116,13 @@ type Resolvable struct {
 	// render (set from the loader when a fetch had errors but no data).
 	skipValueCompletion bool
 
+	// representationConditions carries request-local conditions when Resolvable
+	// renders an entity representation object via GraphQLVariableResolveRenderer.
+	representationConditions    ConditionMask
+	hasRepresentationConditions bool
+
 	// deferMode switches rendering between a single complete response and
-	// incremental (@defer) delivery.
-	// when enabled, we walk object fields in a different way
+	// incremental (@defer) delivery; when enabled, object fields walk per scope.
 	deferMode bool
 
 	// currentDefer is the defer descriptor currently being rendered (nil for the
@@ -651,8 +655,17 @@ func (r *Resolvable) deferAnchorAlive(path []string) bool {
 // descriptors, not just ids.
 func (r *Resolvable) liveChildDescriptors(parentID int) map[int]DeferDescriptor {
 	var live map[int]DeferDescriptor
+	hasDeferStates := r.ctx != nil && len(r.ctx.DeferStates) > 0
 	for id, d := range r.deferDescriptors {
-		if d.ParentID == parentID && r.deferAnchorAlive(d.Path) {
+		if hasDeferStates {
+			st, ok := r.ctx.DeferStates[id]
+			if !ok || !st.Visible || st.DeliveryScope != id || !st.HasDeliveryDemand || st.ParentScope != parentID {
+				continue
+			}
+		} else if d.ParentID != parentID {
+			continue
+		}
+		if r.deferAnchorAlive(d.Path) {
 			if live == nil {
 				live = make(map[int]DeferDescriptor)
 			}
@@ -1511,31 +1524,105 @@ func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bo
 	return false
 }
 
+func (r *Resolvable) effectiveDeferScopeForID(deferID int) (deliveryScope int, visible bool) {
+	if deferID == 0 {
+		return 0, true
+	}
+	if r.ctx != nil && len(r.ctx.DeferStates) > 0 {
+		if st, ok := r.ctx.DeferStates[deferID]; ok {
+			return st.DeliveryScope, st.Visible
+		}
+	}
+	return deferID, true
+}
+
+func (r *Resolvable) effectiveFieldDeferScope(field *Field) (deliveryScope int, visible bool) {
+	// When merged occurrences carry per-guard DeferIDs, scan ALL active
+	// SelectionGuards before deciding ownership: initial delivery (scope 0)
+	// ALWAYS dominates regardless of guard order so a field already delivered
+	// in the initial payload is never re-emitted in a later deferred patch.
+	if len(field.SelectionGuards) > 0 {
+		mask := r.activeConditionMask()
+		found := false
+		matchedCurrent := false
+		bestScope := 0
+		for i := range field.SelectionGuards {
+			g := &field.SelectionGuards[i]
+			if g.ConditionID != ConditionAlwaysTrue && !mask.IsTrue(g.ConditionID) {
+				continue
+			}
+			if len(g.ParentTypeConditions) > 0 && !r.parentTypeNamesMatch(g.ParentTypeConditions) {
+				continue
+			}
+			scope, vis := r.effectiveDeferScopeForID(g.DeferID)
+			if !vis {
+				continue
+			}
+			if scope == 0 {
+				return 0, true
+			}
+			if r.currentDefer != nil && scope == r.currentDefer.ID {
+				matchedCurrent = true
+			}
+			if !found {
+				bestScope = scope
+				found = true
+			}
+		}
+		if matchedCurrent {
+			return r.currentDefer.ID, true
+		}
+		if found {
+			return bestScope, true
+		}
+		return 0, false
+	}
+	if field.Defer == nil {
+		return 0, true
+	}
+	return r.effectiveDeferScopeForID(field.Defer.DeferID)
+}
+
+func (r *Resolvable) effectiveDeferParentScope(deferID int) int {
+	if r.ctx != nil && len(r.ctx.DeferStates) > 0 {
+		if st, ok := r.ctx.DeferStates[deferID]; ok {
+			return st.ParentScope
+		}
+	}
+	return r.deferDescriptors[deferID].ParentID
+}
+
 func (r *Resolvable) collectDeferFields(obj *Object) (renderFields map[int]struct{}, passThroughFields map[int]struct{}) {
 	renderFields = make(map[int]struct{})
 	passThroughFields = make(map[int]struct{})
 
 	for i := range obj.Fields {
-		if r.shouldSkipFieldByTypeCondition(obj.Fields[i]) {
+		if r.shouldSkipFieldByCondition(obj.Fields[i]) {
+			continue
+		}
+
+		deliveryScope, visible := r.effectiveFieldDeferScope(obj.Fields[i])
+		if !visible {
 			continue
 		}
 
 		if r.currentDefer == nil {
 			// we are rendering the initial response
 
-			// skip all fields with defer
-			if obj.Fields[i].Defer != nil {
+			// skip all fields whose effective delivery scope is still deferred
+			if deliveryScope != 0 {
 				continue
 			}
 
-			// collect object fields without defer
+			// collect object fields belonging to initial response (including promoted @defer(if: false))
 			renderFields[i] = struct{}{}
+			continue
 		}
 
-		// we are rendering defer response
+		// we are rendering defer response for r.currentDefer.ID
 
-		// collect fields without defer into passThrough fields
-		if obj.Fields[i].Defer == nil {
+		// collect fields belonging to initial response into passThrough fields
+		if deliveryScope == 0 {
 			if !r.fieldNodeKindAllowsSeek(obj.Fields[i]) {
 				continue
 			}
@@ -1544,10 +1631,10 @@ func (r *Resolvable) collectDeferFields(obj *Object) (renderFields map[int]struc
 			continue
 		}
 
-		// allow looking into the fields with other defer ids
-		if obj.Fields[i].Defer.DeferID != r.currentDefer.ID {
-			// but only if they are ancestor to the current defer id
-			if !r.isDeferAncestor(obj.Fields[i].Defer.DeferID, r.currentDefer.ParentID) {
+		// allow looking into fields with other effective defer scopes
+		if deliveryScope != r.currentDefer.ID {
+			parentScope := r.effectiveDeferParentScope(r.currentDefer.ID)
+			if !r.isEffectiveDeferAncestor(deliveryScope, parentScope) {
 				continue
 			}
 
@@ -1559,11 +1646,23 @@ func (r *Resolvable) collectDeferFields(obj *Object) (renderFields map[int]struc
 			continue
 		}
 
-		// store fields with matching defer id
+		// store fields with matching effective delivery scope (including nested defers promoted into this scope)
 		renderFields[i] = struct{}{}
 	}
 
 	return
+}
+
+func (r *Resolvable) isEffectiveDeferAncestor(fieldScope, parentScope int) bool {
+	for {
+		if parentScope == 0 {
+			return false
+		}
+		if fieldScope == parentScope {
+			return true
+		}
+		parentScope = r.effectiveDeferParentScope(parentScope)
+	}
 }
 
 func (r *Resolvable) isDeferAncestor(fieldDeferID, parentID int) bool {
@@ -1611,6 +1710,63 @@ type walkFieldsFilter struct {
 func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjson.Value, filter walkFieldsFilter) (hasErrors bool) {
 	addComma := false
 
+	// When repeated conditional field keys exist with intervening fields, walk
+	// obj.FieldOrder so each response key is emitted at its first active occurrence.
+	if len(obj.FieldOrder) > 0 {
+		mask := r.activeConditionMask()
+		var emittedStack [64]bool
+		var emitted []bool
+		if len(obj.Fields) <= len(emittedStack) {
+			emitted = emittedStack[:len(obj.Fields)]
+		} else {
+			emitted = make([]bool, len(obj.Fields))
+		}
+		for _, occ := range obj.FieldOrder {
+			i := occ.FieldIndex
+			if i < 0 || i >= len(obj.Fields) || emitted[i] {
+				continue
+			}
+			if occ.ConditionID != ConditionAlwaysTrue && !mask.IsTrue(occ.ConditionID) {
+				continue
+			}
+			if len(occ.ParentTypeNames) != 0 && !slices.ContainsFunc(occ.ParentTypeNames, r.parentTypeNamesMatch) {
+				continue
+			}
+			if occ.OnTypeNames != nil && r.skipFieldOnTypeNames(&Field{OnTypeNames: occ.OnTypeNames}) {
+				continue
+			}
+			if filter.enabled {
+				occScope, occVisible := r.effectiveDeferScopeForID(occ.DeferID)
+				if !occVisible {
+					continue
+				}
+				if filter.passThrough {
+					if _, ok := filter.passThroughFields[i]; !ok {
+						continue
+					}
+				} else {
+					if _, ok := filter.renderFields[i]; !ok {
+						continue
+					}
+					if r.currentDefer == nil && occScope != 0 {
+						continue
+					}
+					if r.currentDefer != nil && occScope != r.currentDefer.ID {
+						continue
+					}
+				}
+			} else if r.shouldSkipFieldByCondition(obj.Fields[i]) {
+				continue
+			}
+			emitted[i] = true
+			done, retErr := r.walkSingleField(obj, obj.Fields[i], value, parent, &addComma)
+			if done {
+				return retErr
+			}
+		}
+		return false
+	}
+
 	for i := range obj.Fields {
 		if filter.enabled {
 			// if mode is passThrough
@@ -1627,72 +1783,113 @@ func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjs
 				}
 			}
 		} else {
-			if r.shouldSkipFieldByTypeCondition(obj.Fields[i]) {
+			if r.shouldSkipFieldByCondition(obj.Fields[i]) {
 				continue
 			}
 		}
 
-		if !r.render() {
-			skip := r.authorizeField(value, obj.Fields[i])
-			if skip {
-				if obj.Fields[i].Value.NodeNullable() {
-					// if the field value is nullable, we can just set it to null
-					// we already set an error in authorizeField
-					path := obj.Fields[i].Value.NodePath()
-					field := value.Get(path...)
-					if field != nil {
-						astjson.SetNull(r.astjsonArena, value, path...)
-					}
-
-					continue
-				} else if obj.Nullable && len(obj.Path) > 0 {
-					// if the field value is not nullable, but the object is nullable
-					// we can just set the whole object to null
-					astjson.SetNull(r.astjsonArena, parent, obj.Path...)
-					return false
-				}
-
-				// if the field value is not nullable and the object is not nullable
-				// we return true to indicate an error
-				return true
-			}
+		done, retErr := r.walkSingleField(obj, obj.Fields[i], value, parent, &addComma)
+		if done {
+			return retErr
 		}
-		if r.render() {
-			if addComma {
-				r.printBytes(comma)
-			}
-			r.printBytes(quote)
-			r.printBytes(obj.Fields[i].Name)
-			r.printBytes(quote)
-			r.printBytes(colon)
-			r.recordFieldReached(value, obj.Fields[i])
-		}
-		r.currentFieldInfo = obj.Fields[i].Info
-		err := r.walkNode(obj.Fields[i].Value, value)
-		if err {
-			if r.render() {
-				// Field key already written; complete with null to produce valid JSON.
-				r.printBytes(null)
-				if obj.Nullable {
-					// Nullable parent: absorb the error, render null, continue to next field.
-					addComma = true
-					continue
-				}
-				// Non-nullable parent: propagate error; caller closes the envelope.
-				return err
-			}
-			if obj.Nullable {
-				if len(obj.Path) > 0 {
-					astjson.SetNull(r.astjsonArena, parent, obj.Path...)
-					return false
-				}
-			}
-			return err
-		}
-		addComma = true
 	}
 
 	return false
+}
+
+func (r *Resolvable) walkSingleField(obj *Object, field *Field, value *astjson.Value, parent *astjson.Value, addComma *bool) (done bool, hasErrors bool) {
+	if !r.render() {
+		skip := r.authorizeField(value, field)
+		if skip {
+			if field.Value.NodeNullable() {
+				// if the field value is nullable, we can just set it to null
+				// we already set an error in authorizeField
+				path := field.Value.NodePath()
+				fv := value.Get(path...)
+				if fv != nil {
+					astjson.SetNull(r.astjsonArena, value, path...)
+				}
+
+				return false, false
+			} else if obj.Nullable && len(obj.Path) > 0 {
+				// if the field value is not nullable, but the object is nullable
+				// we can just set the whole object to null
+				astjson.SetNull(r.astjsonArena, parent, obj.Path...)
+				return true, false
+			}
+
+			// if the field value is not nullable and the object is not nullable
+			// we return true to indicate an error
+			return true, true
+		}
+	}
+	if r.render() {
+		if *addComma {
+			r.printBytes(comma)
+		}
+		r.printBytes(quote)
+		r.printBytes(field.Name)
+		r.printBytes(quote)
+		r.printBytes(colon)
+		r.recordFieldReached(value, field)
+	}
+	r.currentFieldInfo = field.Info
+	err := r.walkNode(field.Value, value)
+	if err {
+		if r.render() {
+			// Field key already written; complete with null to produce valid JSON.
+			r.printBytes(null)
+			if obj.Nullable {
+				// Nullable parent: absorb the error, render null, continue to next field.
+				*addComma = true
+				return false, false
+			}
+			// Non-nullable parent: propagate error; caller closes the envelope.
+			return true, err
+		}
+		if obj.Nullable {
+			if len(obj.Path) > 0 {
+				astjson.SetNull(r.astjsonArena, parent, obj.Path...)
+				return true, false
+			}
+		}
+		return true, err
+	}
+	*addComma = true
+	return false, false
+}
+
+func (r *Resolvable) activeConditionMask() ConditionMask {
+	if r.hasRepresentationConditions {
+		return r.representationConditions
+	}
+	if r.ctx != nil && r.ctx.ConditionsEvaluated {
+		return r.ctx.Conditions
+	}
+	return ConstantOnlyConditionMask()
+}
+
+func (r *Resolvable) shouldSkipFieldByCondition(field *Field) bool {
+	mask := r.activeConditionMask()
+	if len(field.SelectionGuards) > 0 {
+		if field.OnTypeNames != nil && r.skipFieldOnTypeNames(field) {
+			return true
+		}
+		for i := range field.SelectionGuards {
+			g := &field.SelectionGuards[i]
+			if g.ConditionID != ConditionAlwaysTrue && !mask.IsTrue(g.ConditionID) {
+				continue
+			}
+			if len(g.ParentTypeConditions) == 0 || r.parentTypeNamesMatch(g.ParentTypeConditions) {
+				return false
+			}
+		}
+		return true
+	}
+	if field.ConditionID != ConditionAlwaysTrue && !mask.IsTrue(field.ConditionID) {
+		return true
+	}
+	return r.shouldSkipFieldByTypeCondition(field)
 }
 
 func (r *Resolvable) shouldSkipFieldByTypeCondition(field *Field) bool {
@@ -1793,6 +1990,9 @@ func (r *Resolvable) walkUnreachedFields(obj *Object) {
 	r.inUnreachedSubtree = true
 	for i := range obj.Fields {
 		field := obj.Fields[i]
+		if r.shouldSkipFieldByCondition(field) {
+			continue
+		}
 		if r.emitUnreachedFieldDeny(field) {
 			continue
 		}

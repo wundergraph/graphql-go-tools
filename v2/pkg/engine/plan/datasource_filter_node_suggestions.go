@@ -527,6 +527,27 @@ func (f *NodeSuggestions) SuggestionsForFieldRef(fieldRef int) []*NodeSuggestion
 	return out
 }
 
+// SelectedSuggestionsForFieldRef returns all non-orphan, selected suggestions
+// bound specifically to fieldRef (avoiding cross-contamination when sibling
+// conditional fields share the same dot-delimited path).
+func (f *NodeSuggestions) SelectedSuggestionsForFieldRef(fieldRef int) []*NodeSuggestion {
+	field, ok := f.responseTree.find(fieldRef)
+	if !ok {
+		return nil
+	}
+
+	itemIndexes := field.suggestionIndexes
+	out := make([]*NodeSuggestion, 0, len(itemIndexes))
+	for _, itemIdx := range itemIndexes {
+		if f.items[itemIdx].IsOrphan || !f.items[itemIdx].Selected {
+			continue
+		}
+		out = append(out, f.items[itemIdx])
+	}
+
+	return out
+}
+
 // addProvidedSelection stores the provided selection applying to the children of the
 // given field ref for a datasource
 func (f *NodeSuggestions) addProvidedSelection(dsHash DSHash, fieldRef int, selection providesSelection) {

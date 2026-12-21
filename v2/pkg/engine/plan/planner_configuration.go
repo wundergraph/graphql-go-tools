@@ -21,6 +21,7 @@ type plannerConfiguration[T any] struct {
 type plannerConfigurationOptions struct {
 	EnableOperationNamePropagation bool
 	EnableMultiFetch               bool
+	EnableConditionalPlanning      bool
 }
 
 type PlannerConfiguration interface {

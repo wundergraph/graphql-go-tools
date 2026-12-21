@@ -338,6 +338,7 @@ func (d *dataSourceConfiguration[T]) CreatePlannerConfiguration(logger abstractl
 		options: plannerConfigurationOptions{
 			EnableOperationNamePropagation: configuration.EnableOperationNamePropagation,
 			EnableMultiFetch:               configuration.EnableMultiFetch,
+			EnableConditionalPlanning:      configuration.EnableConditionalPlanning,
 		},
 	}
 
@@ -523,4 +524,5 @@ type SubscriptionConfiguration struct {
 	DataSource     resolve.SubscriptionDataSource
 	PostProcessing resolve.PostProcessingConfiguration
 	QueryPlan      *resolve.QueryPlan
+	QueryTemplate  *resolve.SubgraphQueryTemplate
 }

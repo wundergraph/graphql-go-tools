@@ -12,6 +12,7 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astvisitor"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/plan"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
 )
 
@@ -29,6 +30,9 @@ type rpcPlanVisitorFederation struct {
 	plan         *RPCExecutionPlan
 	subgraphName string
 	currentCall  *RPCCall
+
+	fieldConditions          map[int]resolve.SubgraphNodeCondition
+	inlineFragmentConditions map[int]resolve.SubgraphNodeCondition
 
 	callIndex int // global counter for all calls.
 	// contains the indices of the resolver fields in the resolverFields slice
@@ -59,10 +63,12 @@ type rpcPlanVisitorFederation struct {
 func newRPCPlanVisitorFederation(config rpcPlanVisitorConfig) *rpcPlanVisitorFederation {
 	walker := astvisitor.NewWalker(48)
 	visitor := &rpcPlanVisitorFederation{
-		walker:       &walker,
-		plan:         &RPCExecutionPlan{},
-		subgraphName: cases.Title(language.Und, cases.NoLower).String(config.subgraphName),
-		mapping:      config.mapping,
+		walker:                   &walker,
+		plan:                     &RPCExecutionPlan{},
+		subgraphName:             cases.Title(language.Und, cases.NoLower).String(config.subgraphName),
+		mapping:                  config.mapping,
+		fieldConditions:          config.fieldConditions,
+		inlineFragmentConditions: config.inlineFragmentConditions,
 		entityInfo: entityInfo{
 			entityRootFieldRef:      ast.InvalidRef,
 			entityInlineFragmentRef: ast.InvalidRef,
@@ -143,6 +149,7 @@ func (r *rpcPlanVisitorFederation) LeaveDocument(_, _ *ast.Document) {
 			r.walker.StopWithInternalErr(err)
 			return
 		}
+		call.ConditionID = prf.conditionID
 
 		r.plan.Calls = append(r.plan.Calls, call)
 	}
@@ -171,11 +178,17 @@ func (r *rpcPlanVisitorFederation) EnterInlineFragment(ref int) {
 		return
 	}
 
+	var entityCondID resolve.ConditionID
+	if nc, ok := r.inlineFragmentConditions[ref]; ok {
+		entityCondID = nc.ConditionID
+	}
+
 	r.currentCall = &RPCCall{
 		ID:                  r.callIndex,
 		ServiceName:         r.planCtx.resolveServiceName(r.subgraphName),
 		Kind:                CallKindEntity,
 		RequestedEntityType: fragmentName,
+		ConditionID:         entityCondID,
 	}
 
 	r.callIndex++
@@ -517,11 +530,17 @@ func (r *rpcPlanVisitorFederation) enterRequiredField(ref, fieldDefRef int, pare
 		return fmt.Errorf("required field not found for type %s and field %s", r.entityInfo.typeName, fieldName)
 	}
 
+	var reqCondID resolve.ConditionID
+	if nc, ok := r.fieldConditions[ref]; ok {
+		reqCondID = nc.ConditionID
+	}
+
 	planned := plannedRequiredField{
 		typeName:     r.entityInfo.typeName,
 		fieldName:    fieldName,
 		selectionSet: selectionSet,
 		resultField:  field,
+		conditionID:  reqCondID,
 	}
 
 	fieldArgs := r.operation.FieldArguments(ref)
@@ -596,6 +615,11 @@ func (r *rpcPlanVisitorFederation) enterFieldResolver(ref int, fieldDefRef int) 
 		requiredFieldIdx = r.requiredFieldIdx
 	}
 
+	var resCondID resolve.ConditionID
+	if nc, ok := r.fieldConditions[ref]; ok {
+		resCondID = nc.ConditionID
+	}
+
 	resolvedField := resolverField{
 		id:                     r.callIndex,
 		callerRef:              parentID,
@@ -604,6 +628,7 @@ func (r *rpcPlanVisitorFederation) enterFieldResolver(ref int, fieldDefRef int) 
 		fieldRef:               ref,
 		responsePath:           r.walker.Path[1:].WithoutInlineFragmentNames().WithFieldNameItem(r.operation.FieldAliasOrNameBytes(ref)),
 		fieldDefinitionTypeRef: r.definition.FieldDefinitionType(fieldDefRef),
+		conditionID:            resCondID,
 	}
 
 	r.callIndex++
@@ -742,6 +767,7 @@ type plannedRequiredField struct {
 	selectionSet   string // @requires selection set, copied from the federation config
 	resultField    RPCField
 	fieldArguments []fieldArgument
+	conditionID    resolve.ConditionID
 }
 
 // requiredFieldSelectionSet returns the @requires selection set for a required field,

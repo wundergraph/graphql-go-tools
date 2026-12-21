@@ -121,6 +121,7 @@ type objectFetchConfiguration struct {
 	fetchItem          *resolve.FetchItem
 	dependsOnFetchIDs  []int
 	rootFields         []resolve.GraphCoordinate
+	rootFieldRefs      [][]int
 	operationType      ast.OperationType
 	deferID            int
 }
@@ -477,8 +478,14 @@ func (c *pathBuilderVisitor) EnterField(fieldRef int) {
 
 	currentPath := parentPath + "." + fieldAliasOrName
 
-	suggestions := c.nodeSuggestions.SuggestionsForPath(typeName, fieldName, currentPath)
-	shareable := len(suggestions) > 1
+	var suggestions []*NodeSuggestion
+	if c.plannerConfiguration.EnableConditionalPlanning {
+		suggestions = c.nodeSuggestions.SelectedSuggestionsForFieldRef(fieldRef)
+	}
+	if len(suggestions) == 0 {
+		suggestions = c.nodeSuggestions.SuggestionsForPath(typeName, fieldName, currentPath)
+	}
+	shareable := len(c.nodeSuggestions.SuggestionsForPath(typeName, fieldName, currentPath)) > 1
 
 	field := &currentFieldInfo{
 		fieldRef:            fieldRef,
@@ -713,8 +720,13 @@ func (c *pathBuilderVisitor) addRootField(fieldRef, plannerIdx int) {
 	}
 
 	fetchConfiguration := c.planners[plannerIdx].ObjectFetchConfiguration()
-	if !slices.Contains(fetchConfiguration.rootFields, coordinate) {
+	if idx := slices.Index(fetchConfiguration.rootFields, coordinate); idx >= 0 {
+		if idx < len(fetchConfiguration.rootFieldRefs) && !slices.Contains(fetchConfiguration.rootFieldRefs[idx], fieldRef) {
+			fetchConfiguration.rootFieldRefs[idx] = append(fetchConfiguration.rootFieldRefs[idx], fieldRef)
+		}
+	} else {
 		fetchConfiguration.rootFields = append(fetchConfiguration.rootFields, coordinate)
+		fetchConfiguration.rootFieldRefs = append(fetchConfiguration.rootFieldRefs, []int{fieldRef})
 	}
 }
 
@@ -824,8 +836,29 @@ func (c *pathBuilderVisitor) isPlannerDependenciesAllowsToPlanField(fieldRef int
 	return true
 }
 
+func (c *pathBuilderVisitor) currentMutationRootFieldRef() int {
+	if len(c.mutationRootFieldPlanners) == 0 {
+		return ast.InvalidRef
+	}
+	for _, anc := range c.walker.Ancestors {
+		if anc.Kind == ast.NodeKindField {
+			return anc.Ref
+		}
+	}
+	return ast.InvalidRef
+}
+
 func (c *pathBuilderVisitor) planWithExistingPlanners(field *currentFieldInfo) (plannerIdx int, planned bool) {
+	mutRootRef := ast.InvalidRef
+	if c.plannerConfiguration.EnableConditionalPlanning {
+		mutRootRef = c.currentMutationRootFieldRef()
+	}
 	for plannerIdx, plannerConfig := range c.planners {
+		if mutRootRef != ast.InvalidRef && slices.Contains(c.mutationRootFieldPlanners, plannerIdx) {
+			if ofc := plannerConfig.ObjectFetchConfiguration(); ofc != nil && ofc.fieldRef != mutRootRef {
+				continue
+			}
+		}
 		dsConfiguration := plannerConfig.DataSourceConfiguration()
 		planningBehaviour := dsConfiguration.PlanningBehavior()
 		currentPlannerDSHash := dsConfiguration.Hash()

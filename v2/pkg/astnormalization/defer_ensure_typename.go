@@ -19,6 +19,13 @@ import (
 //   - parent deferred, a child shares its id:  no placeholder needed.
 //
 // Only nested selection sets are considered; the operation root is skipped.
+// DeferEnsureTypename registers a visitor that adds a __typename placeholder to a
+// field whose child fields are all deferred, so the planner never produces an empty
+// selection set.
+func DeferEnsureTypename(walker *astvisitor.Walker) {
+	deferEnsureTypename(walker)
+}
+
 func deferEnsureTypename(walker *astvisitor.Walker) {
 	visitor := deferEnsureTypenameVisitor{
 		Walker: walker,

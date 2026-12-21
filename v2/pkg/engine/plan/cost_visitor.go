@@ -25,6 +25,9 @@ type CostVisitor struct {
 	// Pointer to the main visitor's operationDefinition (set during EnterDocument)
 	operationDefinition *int
 
+	// conditionalState attaches symbolic visibility conditions to CostTreeNodes.
+	conditionalState *ConditionalPlanningState
+
 	// stack to keep track of the current node
 	stack []*CostTreeNode
 
@@ -139,6 +142,7 @@ func (v *CostVisitor) EnterField(fieldRef int) {
 		isEnclosingTypeAbstract: isEnclosingTypeAbstract,
 		arguments:               arguments,
 		fieldPath:               fieldPath,
+		conditionID:             v.conditionalState.FieldVisibility(fieldRef),
 	}
 
 	// Attach to the parent
