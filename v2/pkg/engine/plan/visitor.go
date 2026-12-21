@@ -444,8 +444,9 @@ func (v *Visitor) resolveFieldInfo(ref, typeRef int, onTypeNames [][]byte) *reso
 			IDs:   sourceIDs,
 			Names: sourceNames,
 		},
-		ExactParentTypeName:  enclosingTypeName,
-		HasAuthorizationRule: fieldHasAuthorizationRule,
+		ExactParentTypeName:    enclosingTypeName,
+		ExactParentIsInterface: v.Walker.EnclosingTypeDefinition.Kind == ast.NodeKindInterfaceTypeDefinition,
+		HasAuthorizationRule:   fieldHasAuthorizationRule,
 	}
 
 	if value, ok := v.indirectInterfaceFields[v.Walker.Ancestors[len(v.Walker.Ancestors)-1].Ref]; ok {

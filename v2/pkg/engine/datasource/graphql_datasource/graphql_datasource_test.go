@@ -517,10 +517,11 @@ func TestGraphQLDataSource(t *testing.T) {
 														Path: []string{"name"},
 													},
 													Info: &resolve.FieldInfo{
-														Name:                "name",
-														ParentTypeNames:     []string{"Character", "Droid", "Human"},
-														ExactParentTypeName: "Character",
-														NamedType:           "String",
+														Name:                   "name",
+														ParentTypeNames:        []string{"Character", "Droid", "Human"},
+														ExactParentTypeName:    "Character",
+														ExactParentIsInterface: true,
+														NamedType:              "String",
 														Source: resolve.TypeFieldSource{
 															IDs:   []string{"https://swapi.com"},
 															Names: []string{"https://swapi.com"},
@@ -568,10 +569,11 @@ func TestGraphQLDataSource(t *testing.T) {
 										Path: []string{"name"},
 									},
 									Info: &resolve.FieldInfo{
-										Name:                "name",
-										ParentTypeNames:     []string{"Character", "Droid", "Human"},
-										ExactParentTypeName: "Character",
-										NamedType:           "String",
+										Name:                   "name",
+										ParentTypeNames:        []string{"Character", "Droid", "Human"},
+										ExactParentTypeName:    "Character",
+										ExactParentIsInterface: true,
+										NamedType:              "String",
 										Source: resolve.TypeFieldSource{
 											IDs:   []string{"https://swapi.com"},
 											Names: []string{"https://swapi.com"},

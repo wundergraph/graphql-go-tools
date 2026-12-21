@@ -64,9 +64,11 @@ func TestResolvableAuthorizationAuthorizeField(t *testing.T) {
 		return &Field{
 			Name: []byte("secret"),
 			Info: &FieldInfo{
-				Name:                 "secret",
-				ExactParentTypeName:  "DeclaredParent",
-				HasAuthorizationRule: true,
+				Name:                   "secret",
+				ExactParentTypeName:    "DeclaredParent",
+				ParentTypeNames:        []string{"ActualParent", "DeclaredParent"},
+				ExactParentIsInterface: true,
+				HasAuthorizationRule:   true,
 				Source: TypeFieldSource{
 					IDs:   []string{"accounts"},
 					Names: []string{"Accounts"},
@@ -762,17 +764,125 @@ func TestResolvableAuthorizationRejectErrors(t *testing.T) {
 func TestResolvableAuthorizationObjectFieldTypeName(t *testing.T) {
 	resolvable := NewResolvable(nil, ResolvableOptions{})
 	field := &Field{
-		Info: &FieldInfo{ExactParentTypeName: "Fallback"},
+		Info: &FieldInfo{ExactParentTypeName: "Fallback", ParentTypeNames: []string{"Concrete", "Fallback"}, ExactParentIsInterface: true},
 	}
 
 	assert.Equal(t, "Concrete", resolvable.objectFieldTypeName(mustParseAuthorizationValue(t, `{"__typename":"Concrete"}`), field))
 	assert.Equal(t, "Fallback", resolvable.objectFieldTypeName(mustParseAuthorizationValue(t, `{}`), field))
+	// client alias on __typename: not a planned parent type
+	assert.Equal(t, "Fallback", resolvable.objectFieldTypeName(mustParseAuthorizationValue(t, `{"__typename":"Forged"}`), field))
+
+	// concrete parent: always the plan type
+	field.Info.ExactParentIsInterface = false
+	assert.Equal(t, "Fallback", resolvable.objectFieldTypeName(mustParseAuthorizationValue(t, `{"__typename":"Concrete"}`), field))
+}
+
+func TestResolvableAuthorizationForgedTypename(t *testing.T) {
+	// router: no rule for coordinate = allowed
+	denyOnly := func(denied GraphCoordinate) *resolvableAuthorizationAuthorizer {
+		return &resolvableAuthorizationAuthorizer{
+			authorizeObjectField: func(ctx *Context, dataSourceID string, object json.RawMessage, coordinate GraphCoordinate) (*AuthorizationDeny, error) {
+				if coordinate == denied {
+					return &AuthorizationDeny{Reason: "missing required scopes"}, nil
+				}
+				return nil, nil
+			},
+		}
+	}
+	secretField := func(parent string, isInterface bool, parentTypes ...string) *Field {
+		return &Field{
+			Name: []byte("secret"),
+			Info: &FieldInfo{
+				Name:                   "secret",
+				ExactParentTypeName:    parent,
+				ParentTypeNames:        parentTypes,
+				ExactParentIsInterface: isInterface,
+				HasAuthorizationRule:   true,
+				Source:                 TypeFieldSource{IDs: []string{"test1"}, Names: []string{"test1"}},
+			},
+			Value: &String{Path: []string{"secret"}, Nullable: true},
+		}
+	}
+	resolve := func(t *testing.T, authorizer *resolvableAuthorizationAuthorizer, data string, object *Object) string {
+		t.Helper()
+		ctx := NewContext(context.Background())
+		ctx.SetAuthorizer(authorizer)
+		res := NewResolvable(nil, ResolvableOptions{})
+		require.NoError(t, res.Init(ctx, []byte(data), ast.OperationTypeQuery))
+		out := &bytes.Buffer{}
+		require.NoError(t, res.Resolve(context.Background(), object, nil, out))
+		return out.String()
+	}
+
+	t.Run("root alias on __typename", func(t *testing.T) {
+		// { __typename: delay(response: "NotQuery") secret }
+		authorizer := denyOnly(GraphCoordinate{TypeName: "Query", FieldName: "secret"})
+		object := &Object{Fields: []*Field{
+			{Name: []byte("__typename"), Value: &String{Path: []string{"__typename"}}},
+			secretField("Query", false, "Query"),
+		}}
+
+		out := resolve(t, authorizer, `{"__typename":"NotQuery","secret":"top secret"}`, object)
+
+		assert.Equal(t, `{"errors":[{"message":"Unauthorized to load field 'Query.secret', Reason: missing required scopes.","path":["secret"],"extensions":{"code":"UNAUTHORIZED_FIELD_OR_TYPE"}}],"data":{"__typename":"NotQuery","secret":null}}`, out)
+		assert.Equal(t, []GraphCoordinate{{TypeName: "Query", FieldName: "secret"}}, authorizer.seenCoordinates)
+	})
+
+	t.Run("root alias on __typename with a renamed root type", func(t *testing.T) {
+		// { __typename: delay(response: "RenamedQuery") ... on Query @include(if: true) { secret } }
+		authorizer := denyOnly(GraphCoordinate{TypeName: "Query", FieldName: "secret"})
+		object := &Object{Fields: []*Field{
+			{Name: []byte("__typename"), Value: &String{Path: []string{"__typename"}}},
+			secretField("Query", false, "Query", "RenamedQuery"),
+		}}
+
+		resolve(t, authorizer, `{"__typename":"RenamedQuery","secret":"top secret"}`, object)
+
+		assert.Equal(t, []GraphCoordinate{{TypeName: "Query", FieldName: "secret"}}, authorizer.seenCoordinates)
+	})
+
+	t.Run("interface member type is used", func(t *testing.T) {
+		authorizer := denyOnly(GraphCoordinate{TypeName: "Admin", FieldName: "secret"})
+		object := &Object{Fields: []*Field{
+			{
+				Name: []byte("node"),
+				Value: &Object{
+					Path:     []string{"node"},
+					Nullable: true,
+					Fields:   []*Field{secretField("Node", true, "Admin", "Node", "User")},
+				},
+			},
+		}}
+
+		out := resolve(t, authorizer, `{"node":{"__typename":"Admin","secret":"top secret"}}`, object)
+
+		assert.Equal(t, `{"errors":[{"message":"Unauthorized to load field 'Query.node.secret', Reason: missing required scopes.","path":["node","secret"],"extensions":{"code":"UNAUTHORIZED_FIELD_OR_TYPE"}}],"data":{"node":{"secret":null}}}`, out)
+		assert.Equal(t, []GraphCoordinate{{TypeName: "Admin", FieldName: "secret"}}, authorizer.seenCoordinates)
+	})
+
+	t.Run("unplanned type on interface falls back to the interface", func(t *testing.T) {
+		authorizer := denyOnly(GraphCoordinate{TypeName: "Node", FieldName: "secret"})
+		object := &Object{Fields: []*Field{
+			{
+				Name: []byte("node"),
+				Value: &Object{
+					Path:     []string{"node"},
+					Nullable: true,
+					Fields:   []*Field{secretField("Node", true, "Admin", "Node", "User")},
+				},
+			},
+		}}
+
+		resolve(t, authorizer, `{"node":{"__typename":"Forged","secret":"top secret"}}`, object)
+
+		assert.Equal(t, []GraphCoordinate{{TypeName: "Node", FieldName: "secret"}}, authorizer.seenCoordinates)
+	})
 }
 
 func TestResolvableAuthorizationObjectFieldTypeNameOwnsMemory(t *testing.T) {
 	resolvable := NewResolvable(nil, ResolvableOptions{})
 	field := &Field{
-		Info: &FieldInfo{ExactParentTypeName: "Fallback"},
+		Info: &FieldInfo{ExactParentTypeName: "Fallback", ParentTypeNames: []string{"Concrete", "Fallback"}, ExactParentIsInterface: true},
 	}
 	object := mustParseAuthorizationValue(t, `{"__typename":"Concrete"}`)
 
