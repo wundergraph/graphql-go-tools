@@ -10,10 +10,11 @@ func indexOf(refs []int, ref int) (int, bool) {
 	return -1, false
 }
 
-// deleteRef - is a slice trick to remove an item with preserving items order
-// Note: danger modifies pointer to the arr
+// deleteRef removes the item at index, preserving order.
+// It allocates a new backing array so that callers ranging over the old slice
+// (e.g. the walker visiting a node's directives) are not affected by the removal.
 func deleteRef(refs *[]int, index int) {
-	*refs = append((*refs)[:index], (*refs)[index+1:]...)
+	*refs = append((*refs)[:index:index], (*refs)[index+1:]...)
 }
 
 // Splits byte slices into lines based on line terminators (\n, \r, \r\n)
