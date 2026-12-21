@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/wundergraph/go-arena"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/graphql_datasource/subscriptionclient/transport"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/errorcodes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/xcontext"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/pool"
@@ -1810,6 +1812,23 @@ func hashNegotiatedParams(negotiated NegotiatedParams, xxh *xxhash.Digest) {
 	write(2, negotiated.SubscriptionCursor.ResumeToken)
 }
 
+// subscriptionOnCreateErrorResponse renders an error returned by SubscriptionOnCreate as a GraphQL
+// error response carrying the error message. If the error is a transport.ErrFailedSubscriptionConnection,
+// its status code is added as extensions.statusCode. An error with an empty message falls back to a
+// generic message.
+func subscriptionOnCreateErrorResponse(err error) []byte {
+	text := err.Error()
+	if text == "" {
+		text = "failed to prepare subscription trigger"
+	}
+	message, _ := json.Marshal(text) // marshaling a string cannot fail
+	var connErr transport.ErrFailedSubscriptionConnection
+	if errors.As(err, &connErr) && connErr.StatusCode != 0 {
+		return fmt.Appendf(nil, `{"errors":[{"message":%s,"extensions":{"statusCode":%d}}]}`, message, connErr.StatusCode)
+	}
+	return fmt.Appendf(nil, `{"errors":[{"message":%s}]}`, message)
+}
+
 // ResolveGraphQLSubscription starts a subscription and blocks until it ends.
 //
 // Request-caused setup failures (invalid input, authorization denial, failed SubscriptionOnCreate
@@ -1876,8 +1895,7 @@ func (r *Resolver) ResolveGraphQLSubscription(ctx *Context, subscription *GraphQ
 	if hook, ok := subscription.Trigger.Source.(HookablePubsubDatasource); ok {
 		input, err = hook.SubscriptionOnCreate(ctx.Context(), input)
 		if err != nil {
-			msg := []byte(`{"errors":[{"message":"failed to prepare subscription trigger"}]}`)
-			return writeFlushComplete(writer, msg)
+			return writeFlushComplete(writer, subscriptionOnCreateErrorResponse(err))
 		}
 	}
 
@@ -2021,8 +2039,7 @@ func (r *Resolver) AsyncResolveGraphQLSubscription(ctx *Context, subscription *G
 	if hook, ok := subscription.Trigger.Source.(HookablePubsubDatasource); ok {
 		input, err = hook.SubscriptionOnCreate(ctx.Context(), input)
 		if err != nil {
-			msg := []byte(`{"errors":[{"message":"failed to prepare subscription trigger"}]}`)
-			return writeFlushComplete(writer, msg)
+			return writeFlushComplete(writer, subscriptionOnCreateErrorResponse(err))
 		}
 	}
 
