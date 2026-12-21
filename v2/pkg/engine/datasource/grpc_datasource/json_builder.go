@@ -98,9 +98,10 @@ func (j *jsonBuilder) mergeEntities(left *astjson.Value, rightResult fetchResult
 
 // mergeWithPath merges a JSON value with a resolved value by its path.
 // If indexMap is set, only the items of the root array at these indexes are merged.
-func (j *jsonBuilder) mergeWithPath(base *astjson.Value, resolved *astjson.Value, path ast.Path, indexMap entityIndexMap) error {
+// With withPositions and indexMap set, it returns each resolved value's entity position.
+func (j *jsonBuilder) mergeWithPath(base *astjson.Value, resolved *astjson.Value, path ast.Path, indexMap entityIndexMap, withPositions bool) ([]int, error) {
 	if len(path) == 0 {
-		return errors.New("path is empty")
+		return nil, errors.New("path is empty")
 	}
 
 	resolvedValues := resolved.GetArray(resolveResponsePath)
@@ -113,47 +114,63 @@ func (j *jsonBuilder) mergeWithPath(base *astjson.Value, resolved *astjson.Value
 	// We retrieve a flat list of all the values that we need to merge with the resolved values.
 	next := base.Get(searchPath[0].FieldName.String())
 	if next == nil {
-		return fmt.Errorf("field %s not found in object", searchPath[0].FieldName.String())
+		return nil, fmt.Errorf("field %s not found in object", searchPath[0].FieldName.String())
 	}
 
+	var positions []int
 	switch next.Type() {
 	case astjson.TypeArray:
 		arr := next.GetArray()
-		if len(indexMap) > 0 {
-			indexedValues := make([]*astjson.Value, 0, len(indexMap))
-			for _, index := range indexMap {
-				if index < 0 || index >= len(arr) {
-					return fmt.Errorf("index %d is out of bounds for array of length %d", index, len(arr))
+		if len(indexMap) == 0 || !withPositions {
+			if len(indexMap) > 0 {
+				indexed := make([]*astjson.Value, 0, len(indexMap))
+				for _, index := range indexMap {
+					if index < 0 || index >= len(arr) {
+						return nil, fmt.Errorf("index %d is out of bounds for array of length %d", index, len(arr))
+					}
+					indexed = append(indexed, arr[index])
 				}
-
-				indexedValues = append(indexedValues, arr[index])
+				arr = indexed
 			}
-
-			arr = indexedValues
+			values, err := j.flattenList(arr, searchPath[1:])
+			if err != nil {
+				return nil, err
+			}
+			responseValues = append(responseValues, values...)
+			break
 		}
-
-		values, err := j.flattenList(arr, searchPath[1:])
-		if err != nil {
-			return err
+		// One entity at a time, so each value's entity is known.
+		positions = make([]int, 0, len(resolvedValues))
+		for _, index := range indexMap {
+			if index < 0 || index >= len(arr) {
+				return nil, fmt.Errorf("index %d is out of bounds for array of length %d", index, len(arr))
+			}
+			values, err := j.flattenObject(arr[index], searchPath[1:])
+			if err != nil {
+				return nil, err
+			}
+			responseValues = append(responseValues, values...)
+			for range values {
+				positions = append(positions, index)
+			}
 		}
-		responseValues = append(responseValues, values...)
 	default:
 		values, err := j.flattenObject(next, searchPath[1:])
 		if err != nil {
-			return err
+			return nil, err
 		}
 		responseValues = append(responseValues, values...)
 	}
 
 	if len(resolvedValues) != len(responseValues) {
-		return fmt.Errorf("length of values doesn't match the length of the result array, expected %d, got %d", len(responseValues), len(resolvedValues))
+		return nil, fmt.Errorf("length of values doesn't match the length of the result array, expected %d, got %d", len(responseValues), len(resolvedValues))
 	}
 
 	for i := range responseValues {
 		responseValues[i].Set(j.jsonArena, elementName, resolvedValues[i].Get(elementName))
 	}
 
-	return nil
+	return positions, nil
 }
 
 // flattenObject flattens a JSON object into a list of values.
@@ -598,6 +615,33 @@ func (j *jsonBuilder) toDataObject(root *astjson.Value) *astjson.Value {
 	data := astjson.ObjectValue(j.jsonArena)
 	data.Set(j.jsonArena, dataPath, root)
 	return data
+}
+
+// setCacheTags adds declared cache tags under the extension keys a GraphQL
+// subgraph uses: apolloCacheTags flat, or apolloEntityCacheTags per entity.
+func (j *jsonBuilder) setCacheTags(response *astjson.Value, flat []string, perEntity [][]string) {
+	if len(flat) == 0 && perEntity == nil {
+		return
+	}
+	extensions := astjson.ObjectValue(j.jsonArena)
+	if len(flat) > 0 {
+		extensions.Set(j.jsonArena, "apolloCacheTags", j.stringArray(flat))
+	} else {
+		lists := astjson.ArrayValue(j.jsonArena)
+		for i, tags := range perEntity {
+			lists.SetArrayItem(j.jsonArena, i, j.stringArray(tags))
+		}
+		extensions.Set(j.jsonArena, "apolloEntityCacheTags", lists)
+	}
+	response.Set(j.jsonArena, "extensions", extensions)
+}
+
+func (j *jsonBuilder) stringArray(values []string) *astjson.Value {
+	arr := astjson.ArrayValue(j.jsonArena)
+	for i, v := range values {
+		arr.SetArrayItem(j.jsonArena, i, astjson.StringValue(j.jsonArena, v))
+	}
+	return arr
 }
 
 // writeErrorBytes creates a properly formatted GraphQL error response in JSON format.

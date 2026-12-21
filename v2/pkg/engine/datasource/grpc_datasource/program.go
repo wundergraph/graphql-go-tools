@@ -13,6 +13,8 @@ import (
 
 type program struct {
 	stages []stage
+	// answersEntities: program answers _entities, so tags are per entity.
+	answersEntities bool
 }
 
 type stage struct {
@@ -136,6 +138,9 @@ func compileProgram(plan *RPCExecutionPlan, runtime *runtimeSchema) (*program, e
 		fetch, err := compileFetch(call, runtime, dependentCall)
 		if err != nil {
 			return nil, err
+		}
+		if call.Kind == CallKindEntity || call.Kind == CallKindRequired {
+			program.answersEntities = true
 		}
 
 		stageMap[stageIndexes[i]] = append(stageMap[stageIndexes[i]], fetch)
