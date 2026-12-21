@@ -76,21 +76,31 @@ func TestResolvableAuthorizationAuthorizeField(t *testing.T) {
 		}
 	}
 
+	authorize := func(t *testing.T, resolvable *Resolvable, value *astjson.Value, field *Field) bool {
+		t.Helper()
+		frozen, err := FreezeObject(&Object{Fields: []*Field{field}}, FreezeOptions{})
+		require.NoError(t, err)
+		resolvable.frozen = frozen
+		defer func() { resolvable.frozen = nil }()
+		ff := &frozen.Fields[0]
+		return resolvable.authorizeFrozenField(value, ff, frozen.Node(ff.Value))
+	}
+
 	t.Run("field info nil", func(t *testing.T) {
 		resolvable := newResolvableForAuthorizationTest(NewContext(context.Background()))
-		assert.False(t, resolvable.authorizeField(value, &Field{}))
+		assert.False(t, authorize(t, resolvable, value, &Field{Value: &String{}}))
 	})
 
 	t.Run("field has no authorization rule", func(t *testing.T) {
 		resolvable := newResolvableForAuthorizationTest(NewContext(context.Background()))
 		field := baseField()
 		field.Info.HasAuthorizationRule = false
-		assert.False(t, resolvable.authorizeField(value, field))
+		assert.False(t, authorize(t, resolvable, value, field))
 	})
 
 	t.Run("no authorizers", func(t *testing.T) {
 		resolvable := newResolvableForAuthorizationTest(NewContext(context.Background()))
-		assert.False(t, resolvable.authorizeField(value, baseField()))
+		assert.False(t, authorize(t, resolvable, value, baseField()))
 	})
 
 	t.Run("empty source IDs", func(t *testing.T) {
@@ -99,7 +109,7 @@ func TestResolvableAuthorizationAuthorizeField(t *testing.T) {
 		resolvable := newResolvableForAuthorizationTest(ctx)
 		field := baseField()
 		field.Info.Source.IDs = nil
-		assert.False(t, resolvable.authorizeField(value, field))
+		assert.False(t, authorize(t, resolvable, value, field))
 	})
 
 	t.Run("allowed", func(t *testing.T) {
@@ -108,7 +118,7 @@ func TestResolvableAuthorizationAuthorizeField(t *testing.T) {
 		ctx.SetAuthorizer(authorizer)
 		resolvable := newResolvableForAuthorizationTest(ctx)
 
-		assert.False(t, resolvable.authorizeField(value, baseField()))
+		assert.False(t, authorize(t, resolvable, value, baseField()))
 		require.Len(t, authorizer.seenCoordinates, 1)
 		assert.Equal(t, GraphCoordinate{TypeName: "ActualParent", FieldName: "secret"}, authorizer.seenCoordinates[0])
 	})
@@ -123,7 +133,7 @@ func TestResolvableAuthorizationAuthorizeField(t *testing.T) {
 		ctx.SetAuthorizer(authorizer)
 		resolvable := newResolvableForAuthorizationTest(ctx)
 
-		assert.True(t, resolvable.authorizeField(value, baseField()))
+		assert.True(t, authorize(t, resolvable, value, baseField()))
 		assert.Equal(t, `[{"message":"Unauthorized to load field 'Query.secret', Reason: missing scope.","path":["secret"],"extensions":{"code":"UNAUTHORIZED_FIELD_OR_TYPE"}}]`, resolvable.errors.String())
 		require.Error(t, ctx.subgraphErrors["Accounts"])
 	})
@@ -135,7 +145,7 @@ func TestResolvableAuthorizationAuthorizeField(t *testing.T) {
 		ctx.SetPreFetchFieldAuthorizer(&batchTestAuthorizer{})
 		resolvable := newResolvableForAuthorizationTest(ctx)
 
-		assert.False(t, resolvable.authorizeField(value, baseField()))
+		assert.False(t, authorize(t, resolvable, value, baseField()))
 		require.Len(t, authorizer.seenCoordinates, 1)
 		assert.Equal(t, GraphCoordinate{TypeName: "DeclaredParent", FieldName: "secret"}, authorizer.seenCoordinates[0])
 	})
@@ -151,7 +161,7 @@ func TestResolvableAuthorizationAuthorizeField(t *testing.T) {
 		ctx.SetAuthorizer(authorizer)
 		resolvable := newResolvableForAuthorizationTest(ctx)
 
-		assert.True(t, resolvable.authorizeField(value, baseField()))
+		assert.True(t, authorize(t, resolvable, value, baseField()))
 		assert.ErrorIs(t, resolvable.authorizationError, authErr)
 	})
 }
@@ -279,8 +289,12 @@ func TestResolvableAuthorizationUnreachedData(t *testing.T) {
 	// exactly as Resolve does for the initial walk in pre-fetch mode.
 	walkUnreached := func(t *testing.T, resolvable *Resolvable, root *Object, data *astjson.Value) {
 		t.Helper()
+		frozen, err := FreezeObject(root, FreezeOptions{})
+		require.NoError(t, err)
+		resolvable.frozen = frozen
+		defer func() { resolvable.frozen = nil }()
 		resolvable.unreachedAuthWalk = true
-		resolvable.walkObject(root, data)
+		resolvable.walkFrozenObject(frozen.Root, data)
 		resolvable.unreachedAuthWalk = false
 	}
 
@@ -739,11 +753,15 @@ func TestResolvableAuthorizationHelpers(t *testing.T) {
 
 func TestResolvableAuthorizationRejectErrors(t *testing.T) {
 	field := &Field{Name: []byte("secret"), Value: &String{Path: []string{"account", "secret"}}}
+	frozen, err := FreezeObject(&Object{Fields: []*Field{field}}, FreezeOptions{})
+	require.NoError(t, err)
+	valNode := frozen.Node(frozen.Fields[0].Value)
 
 	t.Run("field error with reason", func(t *testing.T) {
 		resolvable := newResolvableForAuthorizationTest(NewContext(context.Background()))
+		resolvable.frozen = frozen
 
-		resolvable.addRejectFieldError("missing scope", DataSourceInfo{ID: "accounts", Name: "Accounts"}, field)
+		resolvable.addRejectFrozenFieldError("missing scope", DataSourceInfo{ID: "accounts", Name: "Accounts"}, valNode)
 
 		assert.Equal(t, `[{"message":"Unauthorized to load field 'Query.account.secret', Reason: missing scope.","path":["account","secret"],"extensions":{"code":"UNAUTHORIZED_FIELD_OR_TYPE"}}]`, resolvable.errors.String())
 		require.Error(t, resolvable.ctx.subgraphErrors["Accounts"])
@@ -751,8 +769,9 @@ func TestResolvableAuthorizationRejectErrors(t *testing.T) {
 
 	t.Run("field error without reason", func(t *testing.T) {
 		resolvable := newResolvableForAuthorizationTest(NewContext(context.Background()))
+		resolvable.frozen = frozen
 
-		resolvable.addRejectFieldError("", DataSourceInfo{ID: "accounts", Name: "Accounts"}, field)
+		resolvable.addRejectFrozenFieldError("", DataSourceInfo{ID: "accounts", Name: "Accounts"}, valNode)
 
 		assert.Equal(t, `[{"message":"Unauthorized to load field 'Query.account.secret'.","path":["account","secret"],"extensions":{"code":"UNAUTHORIZED_FIELD_OR_TYPE"}}]`, resolvable.errors.String())
 	})
@@ -760,23 +779,37 @@ func TestResolvableAuthorizationRejectErrors(t *testing.T) {
 }
 
 func TestResolvableAuthorizationObjectFieldTypeName(t *testing.T) {
-	resolvable := NewResolvable(nil, ResolvableOptions{})
-	field := &Field{
-		Info: &FieldInfo{ExactParentTypeName: "Fallback"},
-	}
+	resolvable := newResolvableForAuthorizationTest(NewContext(context.Background()))
+	frozen, err := FreezeObject(&Object{
+		Fields: []*Field{{
+			Name:  []byte("secret"),
+			Info:  &FieldInfo{Name: "secret", ExactParentTypeName: "Fallback"},
+			Value: &String{},
+		}},
+	}, FreezeOptions{})
+	require.NoError(t, err)
+	resolvable.frozen = frozen
+	info := frozen.FieldInfo(frozen.Fields[0].InfoIdx)
 
-	assert.Equal(t, "Concrete", resolvable.objectFieldTypeName(mustParseAuthorizationValue(t, `{"__typename":"Concrete"}`), field))
-	assert.Equal(t, "Fallback", resolvable.objectFieldTypeName(mustParseAuthorizationValue(t, `{}`), field))
+	assert.Equal(t, "Concrete", resolvable.frozenFieldAuthorizationCoordinate(mustParseAuthorizationValue(t, `{"__typename":"Concrete"}`), info).TypeName)
+	assert.Equal(t, "Fallback", resolvable.frozenFieldAuthorizationCoordinate(mustParseAuthorizationValue(t, `{}`), info).TypeName)
 }
 
 func TestResolvableAuthorizationObjectFieldTypeNameOwnsMemory(t *testing.T) {
-	resolvable := NewResolvable(nil, ResolvableOptions{})
-	field := &Field{
-		Info: &FieldInfo{ExactParentTypeName: "Fallback"},
-	}
+	resolvable := newResolvableForAuthorizationTest(NewContext(context.Background()))
+	frozen, err := FreezeObject(&Object{
+		Fields: []*Field{{
+			Name:  []byte("secret"),
+			Info:  &FieldInfo{Name: "secret", ExactParentTypeName: "Fallback"},
+			Value: &String{},
+		}},
+	}, FreezeOptions{})
+	require.NoError(t, err)
+	resolvable.frozen = frozen
+	info := frozen.FieldInfo(frozen.Fields[0].InfoIdx)
 	object := mustParseAuthorizationValue(t, `{"__typename":"Concrete"}`)
 
-	typeName := resolvable.objectFieldTypeName(object, field)
+	typeName := resolvable.frozenFieldAuthorizationCoordinate(object, info).TypeName
 	clear(object.GetStringBytes("__typename"))
 
 	assert.Equal(t, "Concrete", typeName)

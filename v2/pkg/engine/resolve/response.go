@@ -34,13 +34,27 @@ type GraphQLSubscriptionTrigger struct {
 //  3. Loader executes Fetches to collect all JSON data.
 //  4. Resolver uses Data to create a final JSON shape that is returned as a response.
 type GraphQLResponse struct {
-	Data *Object
+	Data   *Object
+	frozen *FrozenResponse
 
 	RawFetches []*FetchItem
 	Fetches    *FetchTreeNode
 
 	Info        *GraphQLResponseInfo
 	DataSources []DataSourceInfo
+}
+
+// FrozenResponse returns the pointer-free frozen representation of Data, if compiled.
+func (g *GraphQLResponse) FrozenResponse() *FrozenResponse {
+	if g == nil {
+		return nil
+	}
+	return g.frozen
+}
+
+// SetFrozenResponse attaches a prebuilt FrozenResponse to g.
+func (g *GraphQLResponse) SetFrozenResponse(f *FrozenResponse) {
+	g.frozen = f
 }
 
 func (g *GraphQLResponse) SingleFlightAllowed() bool {

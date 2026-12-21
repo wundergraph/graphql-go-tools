@@ -328,8 +328,9 @@ func (c *CSVVariableRenderer) RenderVariable(_ context.Context, data *astjson.Va
 }
 
 type GraphQLVariableResolveRenderer struct {
-	Kind string
-	Node Node
+	Kind   string
+	Node   Node
+	frozen *FrozenResponse
 }
 
 func NewGraphQLVariableResolveRenderer(node Node) *GraphQLVariableResolveRenderer {
@@ -373,5 +374,8 @@ func (g *GraphQLVariableResolveRenderer) RenderVariableWithArena(ctx context.Con
 
 	// make depth 1 to not render as the root object fields - we need braces
 	r.depth = 1
+	if g.frozen != nil {
+		return r.ResolveFrozenNode(g.frozen, data, out)
+	}
 	return r.ResolveNode(g.Node, data, out)
 }

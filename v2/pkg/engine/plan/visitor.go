@@ -721,12 +721,16 @@ func (v *Visitor) resolveFieldValue(fieldRef, typeRef int, nullable bool, path [
 	case ast.TypeKindList:
 		listItem := v.resolveFieldValue(fieldRef, ofType, true, nil)
 
-		return &resolve.Array{
+		arr := &resolve.Array{
 			Nullable: nullable,
 			Path:     path,
 			Item:     listItem,
 			SkipItem: v.resolveSkipArrayItem(fieldRef, fieldName, enclosingTypeName),
 		}
+		if v.introspectionShouldEvaluateIncludeDeprecated(fieldName, enclosingTypeName) {
+			arr.SetSkipDeprecated(v.includeDeprecatedVariableName(fieldRef))
+		}
+		return arr
 	case ast.TypeKindNamed:
 		typeName := v.Definition.ResolveTypeNameString(typeRef)
 		typeDefinitionNode, ok := v.Definition.Index.FirstNodeByNameStr(typeName)
