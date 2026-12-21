@@ -282,6 +282,32 @@ func TestInputDefaultValueExtraction(t *testing.T) {
 			`{"a":[[{"thirdField":1,"firstField":"firstField","secondField":1}, {"thirdField":2,"firstField":"firstField","secondField":1}, {"thirdField":3,"firstField":"firstField","secondField":1}],[{"thirdField":4,"firstField":"firstField","secondField":1}, {"thirdField":5,"firstField":"firstField","secondField":1}],[{"thirdField":6,"firstField":"firstField","secondField":1}]]}`)
 	})
 
+	t.Run("list with null items", func(t *testing.T) {
+		runWithVariablesAssert(t, func(walker *astvisitor.Walker) {
+			injectInputFieldDefaults(walker)
+		}, testInputDefaultSchema, `
+			mutation mutationSimpleInputList($a: [SimpleTestInput]) {
+			  mutationSimpleInputList(data: $a)
+			}`, "", `
+			mutation mutationSimpleInputList($a: [SimpleTestInput]) {
+			  mutationSimpleInputList(data: $a)
+		}`, `{"a":[null,{"thirdField":1},{"thirdField":2}]}`,
+			`{"a":[null,{"thirdField":1,"firstField":"firstField","secondField":1},{"thirdField":2,"firstField":"firstField","secondField":1}]}`)
+	})
+
+	t.Run("double nested list with null items", func(t *testing.T) {
+		runWithVariablesAssert(t, func(walker *astvisitor.Walker) {
+			injectInputFieldDefaults(walker)
+		}, testInputDefaultSchema, `
+			mutation mutationSimpleInputListDoubleNested($a: [[SimpleTestInput]]) {
+			  mutationSimpleInputListDoubleNested(data: $a)
+			}`, "", `
+			mutation mutationSimpleInputListDoubleNested($a: [[SimpleTestInput]]) {
+			  mutationSimpleInputListDoubleNested(data: $a)
+		}`, `{"a":[null,[null,{"thirdField":1}]]}`,
+			`{"a":[null,[null,{"thirdField":1,"firstField":"firstField","secondField":1}]]}`)
+	})
+
 	t.Run("use custom scalar variable", func(t *testing.T) {
 		runWithVariablesAssert(t, func(walker *astvisitor.Walker) {
 			injectInputFieldDefaults(walker)

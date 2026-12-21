@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.38.0](https://github.com/wundergraph/graphql-go-tools/compare/v2.37.1...v2.38.0) (2026-12-18)
+
+
+### Features
+
+* **plan:** validate context configuration of data sources ([#1890](https://github.com/wundergraph/graphql-go-tools/issues/1890)) ([c14dba5](https://github.com/wundergraph/graphql-go-tools/commit/c14dba54bebcf5f8d8ae7650af252ab5130f7513))
+
+
+### Bug Fixes
+
+* **astnormalization:** reset upload path mappings for each operation ([#1901](https://github.com/wundergraph/graphql-go-tools/issues/1901)) ([236d975](https://github.com/wundergraph/graphql-go-tools/commit/236d975c29696ae80c04242763b44754065b2dce))
+* **parser:** return early on certain types and values in parser ([#1903](https://github.com/wundergraph/graphql-go-tools/issues/1903)) ([ff58267](https://github.com/wundergraph/graphql-go-tools/commit/ff58267484abb537ec82782d511e39785adb996d))
+
 ## [2.37.1](https://github.com/wundergraph/graphql-go-tools/compare/v2.37.0...v2.37.1) (2026-12-17)
 
 
