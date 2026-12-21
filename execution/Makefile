@@ -4,16 +4,14 @@ else
  FORMAT := pkgname
 endif
 
-GO_TOOL := go tool
-
 .PHONY: test
 test:
 	# The idiomatic way to disable test caching explicitly is to use -count=1
-	$(GO_TOOL) gotestsum -f $(FORMAT) --format-hide-empty-pkg --hide-summary=skipped -- -race -count=1 ./...
+	gotestsum -f $(FORMAT) --format-hide-empty-pkg --hide-summary=skipped -- -race -count=1 ./...
 
 .PHONY: test-quick
 test-quick:
-	$(GO_TOOL) gotestsum -f $(FORMAT) --format-hide-empty-pkg --hide-summary=skipped -- -count=1 ./...
+	gotestsum -f $(FORMAT) --format-hide-empty-pkg --hide-summary=skipped -- -count=1 ./...
 	go test -run=^$$ -bench=. -benchtime=1x ./...
 
 # update-fixtures will update all! golden fixtures
@@ -24,14 +22,14 @@ update-fixtures:
 # golangci-lint will find the config file in the root dir of the repo.
 .PHONY: format
 format:
-	$(GO_TOOL) golangci-lint fmt
+	golangci-lint fmt
 
 lint:
-	$(GO_TOOL) golangci-lint run
+	golangci-lint run
 
 .PHONY: lint-fix
 lint-fix:
-	$(GO_TOOL) golangci-lint run --fix
+	golangci-lint run --fix
 
 .PHONY: prepare-merge
 prepare-merge: format test

@@ -1,0 +1,25 @@
+name: Run Go linters
+description: Run the mise-installed golangci-lint with caching and annotations
+inputs:
+  working-directory:
+    description: Go module directory to lint
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: ~/.cache/golangci-lint
+        key: golangci-lint-${{ runner.os }}-${{ runner.arch }}-${{ inputs.working-directory }}-${{ hashFiles('mise.lock', '.golangci.yml', '**/go.sum', 'go.work.sum') }}
+        restore-keys: |
+          golangci-lint-${{ runner.os }}-${{ runner.arch }}-${{ inputs.working-directory }}-
+    - name: Run golangci-lint
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        echo "::add-matcher::$GITHUB_ACTION_PATH/problem-matcher.json"
+        golangci-lint run --timeout=3m --path-mode=abs --output.text.colors=false
+    - name: Remove problem matcher
+      if: always()
+      shell: bash
+      run: echo "::remove-matcher owner=golangci-lint::"
