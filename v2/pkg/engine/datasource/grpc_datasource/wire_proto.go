@@ -202,7 +202,7 @@ func (f *wireField) setProtoLeafField(msg protoref.Message, fd protoref.FieldDes
 		msg.Set(fd, protoref.ValueOfEnum(protoref.EnumNumber(num)))
 		return nil
 	}
-	val, err := scalarProtoValue(f.runtime.dataType, data)
+	val, err := f.runtime.scalarValue(data)
 	if err != nil {
 		return err
 	}
@@ -241,7 +241,7 @@ func (f *wireField) appendProtoRepeated(msg protoref.Message, fd protoref.FieldD
 			}
 			list.Append(protoref.ValueOfEnum(protoref.EnumNumber(num)))
 		default:
-			val, err := scalarProtoValue(f.runtime.dataType, element)
+			val, err := f.runtime.scalarValue(element)
 			if err != nil {
 				return err
 			}
@@ -353,7 +353,7 @@ func (f *wireField) traverseProtoList(rootMsg protoref.Message, wrapperRT *runti
 				}
 				itemsList.Append(protoref.ValueOfEnum(protoref.EnumNumber(num)))
 			default:
-				val, err := scalarProtoValue(itemsRTField.dataType, element)
+				val, err := itemsRTField.scalarValue(element)
 				if err != nil {
 					return err
 				}

@@ -74,7 +74,7 @@ type wireField struct {
 // field is a google.protobuf.*Value wrapper or a proto3 optional scalar.
 // Nullable enums are plain proto enum fields: protobuf has no wrapper type for them.
 func (f *wireField) isOptionalScalar() bool {
-	return f.optional && f.dataType != DataTypeMessage && f.dataType != DataTypeEnum
+	return f.optional && f.dataType != DataTypeMessage && f.dataType != DataTypeEnum && (f.fieldMessage == nil || !isScalarMessage(f.fieldMessage.desc))
 }
 
 const (

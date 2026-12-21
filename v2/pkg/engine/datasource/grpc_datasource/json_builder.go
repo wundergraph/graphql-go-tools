@@ -216,6 +216,9 @@ func (j *jsonBuilder) flattenList(items []*astjson.Value, path ast.Path) ([]*ast
 // including oneOf types, nested messages, lists, and scalar values.
 func (j *jsonBuilder) marshalResponseJSON(message *RPCMessage, data protoref.Message) (*astjson.Value, error) {
 	if message == nil {
+		if data != nil && data.IsValid() && isScalarMessage(data.Descriptor()) {
+			return scalarMessageJSON(j.jsonArena, data)
+		}
 		return astjson.NullValue, nil
 	}
 
@@ -330,7 +333,7 @@ func (j *jsonBuilder) marshalResponseJSON(message *RPCMessage, data protoref.Mes
 			}
 
 			// Handle optional scalar wrapper types (e.g., google.protobuf.StringValue)
-			if field.IsOptionalScalar() {
+			if field.IsOptionalScalar() && !isScalarMessage(fd.Message()) {
 				err := j.resolveOptionalField(root, field.AliasOrPath(), msg)
 				if err != nil {
 					return nil, err
@@ -462,8 +465,8 @@ func (j *jsonBuilder) traverseList(level int, current *astjson.Value, md *ListMe
 
 	// Process each item in the final list
 	for i := 0; i < list.Len(); i++ {
-		if message != nil {
-			// List of complex objects - recursively marshal each item
+		if fd.Kind() == protoref.MessageKind {
+			// List of complex objects or well-known scalar messages - recursively marshal each item
 			val, err := j.marshalResponseJSON(message, list.Get(i).Message())
 			if err != nil {
 				return nil, err

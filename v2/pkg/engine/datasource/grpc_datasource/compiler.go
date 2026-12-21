@@ -7,6 +7,7 @@ import (
 
 	"github.com/bufbuild/protocompile"
 	protoref "google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/pool"
 )
@@ -179,13 +180,16 @@ func (d *Document) MessageRefByName(name string) int {
 // It extracts information about services, methods, messages, and enums
 // from the protobuf schema.
 func NewProtoCompiler(schema string, mapping *GRPCMapping) (*RPCCompiler, error) {
-	// Create a protocompile compiler with standard imports
 	c := protocompile.Compiler{
-		Resolver: protocompile.WithStandardImports(&protocompile.SourceResolver{
-			Accessor: protocompile.SourceAccessorFromMap(map[string]string{
-				"": schema,
-			}),
-		}),
+		Resolver: protocompile.WithStandardImports(protocompile.ResolverFunc(func(path string) (protocompile.SearchResult, error) {
+			if path == "" {
+				return protocompile.SearchResult{Source: strings.NewReader(schema)}, nil
+			}
+			if file := scalarFiles[path]; file != nil {
+				return protocompile.SearchResult{Desc: file}, nil
+			}
+			return protocompile.SearchResult{}, protoregistry.NotFound
+		})),
 	}
 
 	// Compile the schema

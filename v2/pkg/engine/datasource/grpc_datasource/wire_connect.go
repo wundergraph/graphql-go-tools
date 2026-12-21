@@ -286,6 +286,7 @@ func (f *wireField) appendListFieldValue(buf *bytes.Buffer, data *astjson.Value,
 
 	for i := range elements {
 		iwf := wireField{
+			runtime:      itemsField,
 			number:       itemsField.desc.Number(),
 			dataType:     f.dataType,
 			wireType:     getWireType(itemsField.dataType),
@@ -332,6 +333,7 @@ func (f *wireField) appendOptionalScalarFieldValue(buf *bytes.Buffer, data *astj
 	}
 
 	wf := wireField{
+		runtime:      wrapperField,
 		number:       wrapperField.desc.Number(),
 		dataType:     wrapperField.dataType,
 		wireType:     getWireType(wrapperField.dataType),
@@ -395,8 +397,21 @@ func (f *wireField) appendFieldValue(buf *bytes.Buffer, data *astjson.Value) err
 
 	switch f.wireType {
 	case protowire.BytesType:
+		var value []byte
+		if f.fieldMessage != nil && isScalarMessage(f.fieldMessage.desc) {
+			msg, err := f.fieldMessage.parseScalar(data)
+			if err != nil {
+				return err
+			}
+			value, err = proto.Marshal(msg.Interface())
+			if err != nil {
+				return err
+			}
+		} else {
+			value = getBytesValue(data)
+		}
 		buf.Write(f.tag)
-		buf.Write(protowire.AppendBytes(buf.AvailableBuffer(), getBytesValue(data)))
+		buf.Write(protowire.AppendBytes(buf.AvailableBuffer(), value))
 	case protowire.VarintType:
 		var value uint64
 		if f.runtimeEnum != nil {
@@ -433,7 +448,7 @@ func (f *wireField) appendFieldValue(buf *bytes.Buffer, data *astjson.Value) err
 func (f *wireField) getUint64Value(data *astjson.Value) uint64 {
 	switch data.Type() {
 	case astjson.TypeNumber:
-		switch f.dataType {
+		switch f.runtime.dataType {
 		case DataTypeUint32, DataTypeUint64:
 			return data.GetUint64()
 		default:
@@ -594,6 +609,14 @@ func resolveDataForPath(message protoref.Message, path ast.Path) []protoref.Valu
 			return []protoref.Value{protoref.ValueOfList(field.List())}
 		}
 
+		// A mapped scalar is a leaf even though its protobuf representation is a message.
+		if path.Len() == 1 && isScalarMessage(fd.Message()) {
+			if !message.Has(fd) {
+				return []protoref.Value{{}}
+			}
+			return []protoref.Value{field}
+		}
+
 		// A wrapper message holds a nullable scalar. An unset wrapper is null.
 		if path.Len() == 1 && isWrapperMessage(fd.Message()) {
 			if !field.Message().IsValid() {
@@ -743,6 +766,9 @@ func convertProtoRefValue(a arena.Arena, value protoref.Value) (*astjson.Value, 
 		}
 		return av, nil
 	case protoref.Message:
+		if isScalarMessage(t.Descriptor()) {
+			return scalarMessageJSON(a, t)
+		}
 		bytes, err := proto.Marshal(t.Interface())
 		if err != nil {
 			return nil, err
