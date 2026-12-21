@@ -64,6 +64,7 @@ func NewNodeSelectionBuilder(config *Configuration) *NodeSelectionBuilder {
 	nodeSelectionVisitor := &nodeSelectionVisitor{
 		walker:                        &nodeSelectionsWalker,
 		addTypenameInNestedSelections: config.ValidateRequiredExternalFields,
+		enableConditionalPlanning:     config.EnableConditionalPlanning,
 		unfetchableFieldRefs:          make(map[int]struct{}),
 		unresolvableFieldRefs:         make(map[int]struct{}),
 		fieldMergingAliasRefs:         make(map[int][]byte),

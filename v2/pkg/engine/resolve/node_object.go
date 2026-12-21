@@ -10,6 +10,11 @@ type Object struct {
 	Path     []string
 	Fields   []*Field
 
+	// FieldOrder records repeated conditional field occurrences in original AST
+	// order so the renderer emits each response key at its first active occurrence.
+	// Nil when no repeated conditional keys exist on this object.
+	FieldOrder []FieldOccurrence
+
 	// Unresolvable marks an object whose selection set was dropped during planning
 	// because the abstract type has no possible runtime types able to provide the
 	// requested fields. Resolving such an object is always an error.
@@ -33,6 +38,7 @@ func (o *Object) Copy() Node {
 		Nullable:     o.Nullable,
 		Path:         o.Path,
 		Fields:       fields,
+		FieldOrder:   slices.Clone(o.FieldOrder),
 		Unresolvable: o.Unresolvable,
 	}
 }
@@ -125,7 +131,15 @@ type Field struct {
 	// The field renders when at least one group matches the runtime parent types.
 	// Inside a group every depth must match.
 	ParentOnTypeNames [][]ParentOnTypeNames
-	Info              *FieldInfo
+	// ConditionID is the compiled visibility condition for this field when it has
+	// a single occurrence (0 = ConditionAlwaysTrue).
+	ConditionID ConditionID
+	// SelectionGuards pairs multi-depth type conditions with per-occurrence
+	// visibility conditions when multiple conditional occurrences were merged.
+	SelectionGuards []SelectionGuard
+	// SourceOrder records the original AST occurrence order for first-active key ordering.
+	SourceOrder int
+	Info        *FieldInfo
 }
 
 type ParentOnTypeNames struct {
@@ -149,6 +163,17 @@ func (f *Field) Copy() *Field {
 			parentOnTypeNames[i] = slices.Clone(f.ParentOnTypeNames[i])
 		}
 	}
+	var selectionGuards []SelectionGuard
+	if f.SelectionGuards != nil {
+		selectionGuards = make([]SelectionGuard, len(f.SelectionGuards))
+		for i := range f.SelectionGuards {
+			selectionGuards[i] = SelectionGuard{
+				ParentTypeConditions: slices.Clone(f.SelectionGuards[i].ParentTypeConditions),
+				ConditionID:          f.SelectionGuards[i].ConditionID,
+				DeferID:              f.SelectionGuards[i].DeferID,
+			}
+		}
+	}
 	return &Field{
 		Name:              f.Name,
 		Value:             f.Value.Copy(),
@@ -157,6 +182,9 @@ func (f *Field) Copy() *Field {
 		Stream:            f.Stream,
 		OnTypeNames:       f.OnTypeNames,
 		ParentOnTypeNames: parentOnTypeNames,
+		ConditionID:       f.ConditionID,
+		SelectionGuards:   selectionGuards,
+		SourceOrder:       f.SourceOrder,
 		Info:              f.Info,
 	}
 }

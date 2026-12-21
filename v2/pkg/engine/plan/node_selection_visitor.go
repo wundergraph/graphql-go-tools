@@ -52,6 +52,7 @@ type nodeSelectionVisitor struct {
 	// addTypenameInNestedSelections controls forced addition of __typename to nested selection sets
 	// used by "requires" keys, not only when fragments are present.
 	addTypenameInNestedSelections bool
+	enableConditionalPlanning     bool
 
 	// unfetchableFieldRefs is a set of field refs which are kept in the operation
 	// to preserve the response shape, but must not be planned on any datasource -
@@ -265,7 +266,13 @@ func (c *nodeSelectionVisitor) handleEnterField(fieldRef int, handleRequires boo
 	parentPath := c.walker.Path.DotDelimitedString()
 	currentPath := parentPath + "." + fieldAliasOrName
 
-	suggestions := c.nodeSuggestions.SuggestionsForPath(typeName, fieldName, currentPath)
+	var suggestions []*NodeSuggestion
+	if c.enableConditionalPlanning {
+		suggestions = c.nodeSuggestions.SelectedSuggestionsForFieldRef(fieldRef)
+	}
+	if len(suggestions) == 0 {
+		suggestions = c.nodeSuggestions.SuggestionsForPath(typeName, fieldName, currentPath)
+	}
 
 	for _, suggestion := range suggestions {
 		dsIdx := slices.IndexFunc(c.dataSources, func(d DataSource) bool {

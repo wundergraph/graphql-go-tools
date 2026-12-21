@@ -29,6 +29,12 @@ var deferTypenameLiteral = []byte("__typename")
 // the whole tree for live defer ids, and this rule rewrites __typename ids during
 // EnterField — on a shared walker the pre-scan would run before the rewrites and
 // miss them. See the staging comment in astnormalization.go.
+// DeferAlignTypenameScope aligns @__defer_internal-stamped __typename fields to
+// their enclosing object's defer scope.
+func DeferAlignTypenameScope(walker *astvisitor.Walker) {
+	deferAlignTypenameScope(walker)
+}
+
 func deferAlignTypenameScope(walker *astvisitor.Walker) {
 	visitor := &deferAlignTypenameScopeVisitor{Walker: walker}
 	walker.RegisterEnterDocumentVisitor(visitor)

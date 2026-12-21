@@ -18,6 +18,7 @@ import (
 	"github.com/jensneuse/abstractlogger"
 	"github.com/pkg/errors"
 	"github.com/tidwall/sjson"
+	"github.com/wundergraph/astjson"
 	"google.golang.org/grpc"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
@@ -26,6 +27,7 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astparser"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astprinter"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astvalidation"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/astvisitor"
 	grpcdatasource "github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/grpc_datasource"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/plan"
@@ -99,6 +101,11 @@ type Planner[T Configuration] struct {
 	rpcTransport grpcdatasource.RPCTransport
 
 	printKitPool *sync.Pool
+
+	// Conditional planning state for this fetch's upstream AST.
+	fieldConditions          map[int]resolve.SubgraphNodeCondition
+	inlineFragmentConditions map[int]resolve.SubgraphNodeCondition
+	hasConditionalSelections bool
 }
 
 func (p *Planner[T]) EnableSubgraphRequestMinifier() {
@@ -156,9 +163,19 @@ func (p *Planner[T]) EnterDirective(ref int) {
 }
 
 func (p *Planner[T]) addDirectiveToNode(directiveRef int, node ast.Node) {
+	dirNameBytes := p.visitor.Operation.DirectiveNameBytes(directiveRef)
 	// do not propagate internal directives to upstream query document
-	if bytes.Equal(p.visitor.Operation.DirectiveNameBytes(directiveRef), literal.DEFER_INTERNAL) {
+	if bytes.Equal(dirNameBytes, literal.DEFER_INTERNAL) {
 		return
+	}
+	// In conditional planning mode, router-evaluated @skip, @include, and @defer
+	// directives are consumed by the router and never forwarded to subgraphs.
+	if p.dataSourcePlannerConfig.Options.EnableConditionalPlanning {
+		if bytes.Equal(dirNameBytes, literal.SKIP) ||
+			bytes.Equal(dirNameBytes, literal.INCLUDE) ||
+			bytes.Equal(dirNameBytes, literal.DEFER) {
+			return
+		}
 	}
 
 	directiveName := p.visitor.Operation.DirectiveNameString(directiveRef)
@@ -187,11 +204,31 @@ func (p *Planner[T]) addDirectiveToNode(directiveRef int, node ast.Node) {
 
 	var variables []ast.Value
 
-	// Collect all the variable arguments.
-	if directive.HasArguments {
+	if p.dataSourcePlannerConfig.Options.EnableConditionalPlanning {
+		// Collect all variable arguments (including variables nested inside lists/input objects).
+		var collectVars func(val ast.Value)
+		collectVars = func(val ast.Value) {
+			switch val.Kind {
+			case ast.ValueKindVariable:
+				variables = append(variables, val)
+			case ast.ValueKindList:
+				for _, itemRef := range p.visitor.Operation.ListValues[val.Ref].Refs {
+					collectVars(p.visitor.Operation.Values[itemRef])
+				}
+			case ast.ValueKindObject:
+				for _, fieldRef := range p.visitor.Operation.ObjectValues[val.Ref].Refs {
+					collectVars(p.visitor.Operation.ObjectFields[fieldRef].Value)
+				}
+			}
+		}
+		if directive.HasArguments {
+			for _, argument := range directive.Arguments.Refs {
+				collectVars(p.visitor.Operation.ArgumentValue(argument))
+			}
+		}
+	} else if directive.HasArguments {
 		for _, argument := range directive.Arguments.Refs {
 			value := p.visitor.Operation.ArgumentValue(argument)
-			// TODO: also handle literal values that CONTAIN variables
 			if value.Kind == ast.ValueKindVariable {
 				variables = append(variables, value)
 			}
@@ -386,12 +423,12 @@ func (p *Planner[T]) ConfigureFetch() resolve.FetchConfiguration {
 	requiresEntityFetch := p.requiresEntityFetch()
 	requiresEntityBatchFetch := p.requiresEntityBatchFetch()
 
-	// When MultiFetch recording is on for an entity fetch, defer input assembly:
-	// the renderSubgraphInputs postprocess stage renders the input from the
-	// structured SubgraphOperation artifact (or the MultiFetch merge builds it
-	// from the same artifact), so the planner leaves FetchConfiguration.Input
-	// empty. recordUpstreamVariables already implies grpc == nil.
-	deferInput := p.recordUpstreamVariables && (requiresEntityFetch || requiresEntityBatchFetch)
+	// When MultiFetch recording is on for an entity fetch, or when conditional
+	// rendering is active (Tier 2 SubgraphQueryTemplate), defer input assembly
+	// to the unified postprocess/render_subgraph_inputs finalization seam.
+	deferInput := (p.recordUpstreamVariables && (requiresEntityFetch || requiresEntityBatchFetch)) ||
+		(p.config.grpc == nil && (p.hasConditionalSelections || (p.dataSourcePlannerConfig.Options.EnableConditionalPlanning && p.visitor.HasDefers())))
+	deferGRPC := p.config.grpc != nil && p.dataSourcePlannerConfig.Options.EnableConditionalPlanning
 
 	var input []byte
 	if !deferInput {
@@ -408,38 +445,99 @@ func (p *Planner[T]) ConfigureFetch() resolve.FetchConfiguration {
 	}
 
 	var dataSource resolve.DataSource
+	if !deferGRPC {
+		dataSource = &Source{httpClient: p.fetchClient}
+	}
 
-	dataSource = &Source{httpClient: p.fetchClient}
-
+	var grpcCompile resolve.SubgraphGRPCCompileFunc
 	if p.config.grpc != nil {
-		var err error
+		if deferGRPC {
+			// Move grpcdatasource.NewDataSource to the unified post-demand
+			// finalization seam in postprocess/render_subgraph_inputs so it
+			// receives final settled conditions and skips Tier 1/2 GraphQL pruning.
+			// Keep dataSource nil so a compile failure can NEVER fall back to HTTP POST!
+			rpcTransport := p.rpcTransport
+			upstreamSchemaAst := p.config.schemaConfiguration.upstreamSchemaAst
+			grpcCfg := p.config.grpc
+			fedConfigs := p.dataSourcePlannerConfig.RequiredFields
+			subgraphName := p.dataSourceConfig.Name()
+			grpcCompile = func(op *resolve.SubgraphOperation, _ *resolve.FetchDependencies) (resolve.DataSource, error) {
+				if op == nil || op.Document == nil {
+					return nil, errors.New("deferred gRPC compilation requires upstream operation document")
+				}
+				// Extract inline literal arguments ONLY (never run field merging or
+				// deduplication here, which would collapse duplicate conditional
+				// resolver fields and break op.FieldConditions AST references).
+				extractWalker := astvisitor.NewWalkerWithID(8, "GRPCExtractVariablesOnly")
+				astnormalization.ExtractVariablesOnly(&extractWalker)
+				var normReport operationreport.Report
+				extractWalker.Walk(op.Document, upstreamSchemaAst, &normReport)
+				if normReport.HasErrors() {
+					return nil, fmt.Errorf("deferred gRPC variable extraction failed: %w", &normReport)
+				}
+				// Merge any newly extracted literal variable values into op.Variables
+				// so direct engine callers receive them in fetch.Input.
+				if len(op.Document.Input.Variables) > 0 {
+					if parsedVars, parseErr := astjson.ParseBytes(op.Document.Input.Variables); parseErr == nil && parsedVars != nil && parsedVars.Type() == astjson.TypeObject {
+						existing := make(map[string]struct{}, len(op.Variables))
+						for _, v := range op.Variables {
+							existing[v.Name] = struct{}{}
+						}
+						parsedVars.GetObject().Visit(func(key []byte, v *astjson.Value) {
+							k := string(key)
+							if _, ok := existing[k]; !ok {
+								op.Variables = append(op.Variables, resolve.SubgraphVariable{
+									Name:  k,
+									Value: v.MarshalTo(nil),
+								})
+							}
+						})
+					}
+				}
+				return grpcdatasource.NewDataSource(rpcTransport, grpcdatasource.DataSourceConfig{
+					Operation:                op.Document,
+					Definition:               upstreamSchemaAst,
+					Mapping:                  grpcCfg.Mapping,
+					Compiler:                 grpcCfg.Compiler,
+					Disabled:                 grpcCfg.Disabled,
+					UseProtoReflect:          grpcCfg.UseProtoReflect,
+					FederationConfigs:        fedConfigs,
+					SubgraphName:             subgraphName,
+					FieldConditions:          op.FieldConditions,
+					InlineFragmentConditions: op.InlineFragmentConditions,
+					IsConditional:            op.IsConditional,
+				})
+			}
+		} else {
+			var err error
 
-		opDocument, opReport := astparser.ParseGraphqlDocumentBytes(operation)
-		if opReport.HasErrors() {
-			p.stopWithError(errors.WithStack(fmt.Errorf("failed to parse operation: %w", &opReport)))
-			return resolve.FetchConfiguration{}
-		}
+			opDocument, opReport := astparser.ParseGraphqlDocumentBytes(operation)
+			if opReport.HasErrors() {
+				p.stopWithError(errors.WithStack(fmt.Errorf("failed to parse operation: %w", &opReport)))
+				return resolve.FetchConfiguration{}
+			}
 
-		dataSource, err = grpcdatasource.NewDataSource(p.rpcTransport, grpcdatasource.DataSourceConfig{
-			Operation:         &opDocument,
-			Definition:        p.config.schemaConfiguration.upstreamSchemaAst,
-			Mapping:           p.config.grpc.Mapping,
-			Compiler:          p.config.grpc.Compiler,
-			Disabled:          p.config.grpc.Disabled,
-			UseProtoReflect:   p.config.grpc.UseProtoReflect,
-			FederationConfigs: p.dataSourcePlannerConfig.RequiredFields,
-			// TODO: remove fallback logic in visitor for subgraph name and
-			// add proper error handling if the subgraph name is not set in the mapping
-			SubgraphName: p.dataSourceConfig.Name(),
-		})
-		if err != nil {
-			p.stopWithError(errors.WithStack(fmt.Errorf("failed to create datasource: %w", err)))
-			return resolve.FetchConfiguration{}
+			dataSource, err = grpcdatasource.NewDataSource(p.rpcTransport, grpcdatasource.DataSourceConfig{
+				Operation:         &opDocument,
+				Definition:        p.config.schemaConfiguration.upstreamSchemaAst,
+				Mapping:           p.config.grpc.Mapping,
+				Compiler:          p.config.grpc.Compiler,
+				Disabled:          p.config.grpc.Disabled,
+				UseProtoReflect:   p.config.grpc.UseProtoReflect,
+				FederationConfigs: p.dataSourcePlannerConfig.RequiredFields,
+				// TODO: remove fallback logic in visitor for subgraph name and
+				// add proper error handling if the subgraph name is not set in the mapping
+				SubgraphName: p.dataSourceConfig.Name(),
+			})
+			if err != nil {
+				p.stopWithError(errors.WithStack(fmt.Errorf("failed to create datasource: %w", err)))
+				return resolve.FetchConfiguration{}
+			}
 		}
 	}
 
 	var subgraphOperation *resolve.SubgraphOperation
-	if deferInput {
+	if deferInput || deferGRPC {
 		// Record only the header bytes that are actually printed into the
 		// envelope today: omit when empty or JSON null (mirrors the guard in
 		// httpclient.AssembleGraphQLRequestInput).
@@ -455,11 +553,18 @@ func (p *Planner[T]) ConfigureFetch() resolve.FetchConfiguration {
 				URL:    fetchURL,
 				Header: envelopeHeader,
 			},
+			FieldConditions:          p.fieldConditions,
+			InlineFragmentConditions: p.inlineFragmentConditions,
+			OperationConditionID:     p.visitor.FetchCondition(p.id),
+			IsConditional:            p.hasConditionalSelections,
+			GRPCCompile:              grpcCompile,
 		}
 		// Seed the print cache with the compact operation bytes printOperation
 		// already produced (preserving minification), so the renderSubgraphInputs
 		// stage and dedupe reuse them verbatim instead of re-printing.
-		subgraphOperation.SetPrintedQuery(operation)
+		if !p.hasConditionalSelections && !deferGRPC {
+			subgraphOperation.SetPrintedQuery(operation)
+		}
 		p.upstreamOperation = nil
 	}
 
@@ -534,6 +639,23 @@ func (p *Planner[T]) ConfigureSubscription() plan.SubscriptionConfiguration {
 		input = httpclient.SetForwardedClientHeaderRegularExpressions(input, headers)
 	}
 
+	var subTpl *resolve.SubgraphQueryTemplate
+	if p.dataSourcePlannerConfig.Options.EnableConditionalPlanning && (len(p.fieldConditions) > 0 || len(p.inlineFragmentConditions) > 0) && p.upstreamOperation != nil {
+		subOp := &resolve.SubgraphOperation{
+			Document:                 p.upstreamOperation,
+			Variables:                p.upstreamVariablesList,
+			FieldConditions:          p.fieldConditions,
+			InlineFragmentConditions: p.inlineFragmentConditions,
+			IsConditional:            true,
+		}
+		compiled, tplErr := resolve.CompileSubgraphQueryTemplate(subOp, p.variables, "", "")
+		if tplErr != nil {
+			p.stopWithError(errors.WithStack(fmt.Errorf("ConfigureSubscription: failed to compile conditional template: %w", tplErr)))
+			return plan.SubscriptionConfiguration{}
+		}
+		subTpl = compiled
+	}
+
 	return plan.SubscriptionConfiguration{
 		Input: string(input),
 		DataSource: &SubscriptionSource{
@@ -543,6 +665,7 @@ func (p *Planner[T]) ConfigureSubscription() plan.SubscriptionConfiguration {
 		Variables:      p.variables,
 		PostProcessing: DefaultPostProcessingConfiguration,
 		QueryPlan:      p.queryPlan,
+		QueryTemplate:  subTpl,
 	}
 }
 
@@ -752,6 +875,19 @@ func (p *Planner[T]) EnterInlineFragment(ref int) {
 
 	inlineFragmentNode := ast.Node{Kind: ast.NodeKindInlineFragment, Ref: inlineFragmentRef}
 	p.nodes = append(p.nodes, inlineFragmentNode)
+
+	if p.dataSourcePlannerConfig.Options.EnableConditionalPlanning {
+		fragCond := p.visitor.FragmentExecutionCondition(ref)
+		if p.inlineFragmentConditions == nil {
+			p.inlineFragmentConditions = make(map[int]resolve.SubgraphNodeCondition)
+		}
+		p.inlineFragmentConditions[inlineFragmentRef] = resolve.SubgraphNodeCondition{
+			ConditionID: fragCond,
+		}
+		if fragCond != resolve.ConditionAlwaysTrue {
+			p.hasConditionalSelections = true
+		}
+	}
 }
 
 func (p *Planner[T]) LeaveInlineFragment(ref int) {
@@ -833,7 +969,27 @@ func (p *Planner[T]) addCustomField(ref int) (upstreamFieldRef int) {
 		Ref:  fieldNode.Ref,
 	}
 	p.upstreamOperation.AddSelection(p.nodes[len(p.nodes)-1].Ref, selection)
+	p.recordUpstreamFieldCondition(ref, fieldNode.Ref)
 	return fieldNode.Ref
+}
+
+func (p *Planner[T]) recordUpstreamFieldCondition(downstreamFieldRef, upstreamFieldRef int) {
+	if !p.dataSourcePlannerConfig.Options.EnableConditionalPlanning {
+		return
+	}
+	execCond := p.visitor.FieldExecutionCondition(downstreamFieldRef)
+	deferScope, hasDeferScope := p.visitor.FieldDeferScope(downstreamFieldRef)
+	if p.fieldConditions == nil {
+		p.fieldConditions = make(map[int]resolve.SubgraphNodeCondition)
+	}
+	p.fieldConditions[upstreamFieldRef] = resolve.SubgraphNodeCondition{
+		ConditionID:   execCond,
+		DeferScope:    deferScope,
+		HasDeferScope: hasDeferScope,
+	}
+	if execCond != resolve.ConditionAlwaysTrue || hasDeferScope {
+		p.hasConditionalSelections = true
+	}
 }
 
 func (p *Planner[T]) LeaveField(ref int) {
@@ -889,8 +1045,11 @@ func (p *Planner[T]) EnterDocument(_, _ *ast.Document) {
 	p.parentTypeNodes = p.parentTypeNodes[:0]
 	p.upstreamVariables = nil
 	p.upstreamVariablesList = nil
-	p.recordUpstreamVariables = p.dataSourcePlannerConfig.Options.EnableMultiFetch && p.config.grpc == nil
+	p.recordUpstreamVariables = (p.dataSourcePlannerConfig.Options.EnableMultiFetch || p.dataSourcePlannerConfig.Options.EnableConditionalPlanning) && p.config.grpc == nil
 	p.representationsVariableNameCached = ""
+	p.fieldConditions = nil
+	p.inlineFragmentConditions = nil
+	p.hasConditionalSelections = false
 	p.variables = p.variables[:0]
 	p.hasFederationRoot = false
 	p.queryPlan = nil
@@ -1588,11 +1747,18 @@ func (p *Planner[T]) printOperation() (operationBytes []byte, variablesBytes []b
 	// we have to replace a query type with a current root type.
 	p.replaceQueryType(definition)
 
-	// normalize upstream operation
-	kit.normalizer.NormalizeOperation(p.upstreamOperation, definition, kit.report)
-	if kit.report.HasErrors() {
-		p.stopWithError(errors.WithStack(fmt.Errorf("printOperation planner id: %d: normalization failed: %w", p.id, kit.report)))
-		return nil, nil
+	// When conditional selections exist on this fetch (Tier 2 or conditional gRPC),
+	// preserve the upstream AST node refs intact for SubgraphQueryTemplate / gRPC
+	// compilation (skipping destructive merging/flattening and structural astminify).
+	preserveForConditional := p.hasConditionalSelections || (p.config.grpc != nil && p.dataSourcePlannerConfig.Options.EnableConditionalPlanning)
+
+	if !preserveForConditional {
+		// normalize upstream operation
+		kit.normalizer.NormalizeOperation(p.upstreamOperation, definition, kit.report)
+		if kit.report.HasErrors() {
+			p.stopWithError(errors.WithStack(fmt.Errorf("printOperation planner id: %d: normalization failed: %w", p.id, kit.report)))
+			return nil, nil
+		}
 	}
 
 	if len(p.upstreamOperation.Input.Variables) > 0 {
@@ -1619,8 +1785,8 @@ func (p *Planner[T]) printOperation() (operationBytes []byte, variablesBytes []b
 	rawOperationBytes := make([]byte, kit.buf.Len())
 	copy(rawOperationBytes, kit.buf.Bytes())
 
-	// gRPC DataSource requires minification to be disabled.
-	if p.minifier != nil && !p.config.IsGRPC() && len(rawOperationBytes) > 140 {
+	// gRPC DataSource and Tier 2 conditional templates require structural minification to be disabled.
+	if p.minifier != nil && !p.config.IsGRPC() && !preserveForConditional && len(rawOperationBytes) > 140 {
 		kit.buf.Reset()
 		madeReplacements, err := p.minifier.Minify(rawOperationBytes, definition, astminify.MinifyOptions{
 			SortAST: true,
@@ -1804,6 +1970,7 @@ func (p *Planner[T]) addField(ref int) (upstreamFieldRef int) {
 
 	p.upstreamOperation.AddSelection(p.nodes[len(p.nodes)-1].Ref, selection)
 	p.nodes = append(p.nodes, field)
+	p.recordUpstreamFieldCondition(ref, field.Ref)
 
 	return field.Ref
 }

@@ -22,10 +22,15 @@ type collectAuthorizationCoordinates struct {
 	disable bool
 }
 
-type authorizationCoordinateKey struct {
+type authorizationCoordinateBaseKey struct {
 	dataSourceID string
 	typeName     string
 	fieldName    string
+}
+
+type authorizationCoordinateGroup struct {
+	unconditional bool
+	conditions    map[resolve.ConditionID]struct{}
 }
 
 func (c *collectAuthorizationCoordinates) Process(response *resolve.GraphQLResponse) {
@@ -36,28 +41,46 @@ func (c *collectAuthorizationCoordinates) Process(response *resolve.GraphQLRespo
 		return
 	}
 
-	coordinates := make(map[authorizationCoordinateKey]resolve.AuthorizationCoordinate)
+	groups := make(map[authorizationCoordinateBaseKey]*authorizationCoordinateGroup)
 	for i := range response.RawFetches {
-		c.collectFetchItem(response.RawFetches[i], coordinates)
+		c.collectFetchItem(response.RawFetches[i], groups)
 	}
 	if response.Fetches != nil {
-		c.collectFetchItem(response.Fetches.Item, coordinates)
+		c.collectFetchItem(response.Fetches.Item, groups)
 		for _, child := range response.Fetches.ChildNodes {
 			if child == nil {
 				continue
 			}
-			c.collectFetchItem(child.Item, coordinates)
+			c.collectFetchItem(child.Item, groups)
 		}
 	}
-	c.collectNode(response.Data, coordinates)
-	if len(coordinates) == 0 {
+	c.collectNode(response.Data, groups)
+	if len(groups) == 0 {
 		response.Info.AuthorizationCoordinates = nil
 		return
 	}
 
 	response.Info.AuthorizationCoordinates = response.Info.AuthorizationCoordinates[:0]
-	for _, coordinate := range coordinates {
-		response.Info.AuthorizationCoordinates = append(response.Info.AuthorizationCoordinates, coordinate)
+	for base, group := range groups {
+		coord := resolve.GraphCoordinate{
+			TypeName:  base.typeName,
+			FieldName: base.fieldName,
+		}
+		if group.unconditional {
+			response.Info.AuthorizationCoordinates = append(response.Info.AuthorizationCoordinates, resolve.AuthorizationCoordinate{
+				DataSourceID: base.dataSourceID,
+				Coordinate:   coord,
+				ConditionID:  resolve.ConditionAlwaysTrue,
+			})
+			continue
+		}
+		for condID := range group.conditions {
+			response.Info.AuthorizationCoordinates = append(response.Info.AuthorizationCoordinates, resolve.AuthorizationCoordinate{
+				DataSourceID: base.dataSourceID,
+				Coordinate:   coord,
+				ConditionID:  condID,
+			})
+		}
 	}
 	sort.Slice(response.Info.AuthorizationCoordinates, func(i, j int) bool {
 		left := response.Info.AuthorizationCoordinates[i]
@@ -68,11 +91,14 @@ func (c *collectAuthorizationCoordinates) Process(response *resolve.GraphQLRespo
 		if left.Coordinate.TypeName != right.Coordinate.TypeName {
 			return left.Coordinate.TypeName < right.Coordinate.TypeName
 		}
-		return left.Coordinate.FieldName < right.Coordinate.FieldName
+		if left.Coordinate.FieldName != right.Coordinate.FieldName {
+			return left.Coordinate.FieldName < right.Coordinate.FieldName
+		}
+		return left.ConditionID < right.ConditionID
 	})
 }
 
-func (c *collectAuthorizationCoordinates) collectFetchItem(item *resolve.FetchItem, coordinates map[authorizationCoordinateKey]resolve.AuthorizationCoordinate) {
+func (c *collectAuthorizationCoordinates) collectFetchItem(item *resolve.FetchItem, groups map[authorizationCoordinateBaseKey]*authorizationCoordinateGroup) {
 	if item == nil || item.Fetch == nil {
 		return
 	}
@@ -80,15 +106,20 @@ func (c *collectAuthorizationCoordinates) collectFetchItem(item *resolve.FetchIt
 	if info == nil {
 		return
 	}
+	fetchCond := item.Fetch.Dependencies().ConditionID
 	for i := range info.RootFields {
 		if !info.RootFields[i].HasAuthorizationRule {
 			continue
 		}
-		c.addCoordinate(coordinates, info.DataSourceID, info.RootFields[i])
+		cond := fetchCond
+		if len(info.RootFieldConditions) > 0 {
+			cond = info.RootFieldCondition(i)
+		}
+		c.addCoordinate(groups, info.DataSourceID, info.RootFields[i], cond)
 	}
 }
 
-func (c *collectAuthorizationCoordinates) collectNode(node resolve.Node, coordinates map[authorizationCoordinateKey]resolve.AuthorizationCoordinate) {
+func (c *collectAuthorizationCoordinates) collectNode(node resolve.Node, groups map[authorizationCoordinateBaseKey]*authorizationCoordinateGroup) {
 	switch n := node.(type) {
 	case *resolve.Object:
 		if n == nil {
@@ -99,34 +130,61 @@ func (c *collectAuthorizationCoordinates) collectNode(node resolve.Node, coordin
 			if field.Info != nil && field.Info.HasAuthorizationRule {
 				// A merged (e.g. @shareable) field can be resolved by multiple data sources; seed a
 				// coordinate for each so every source that could serve it gets a pre-fetch decision.
+				conds := fieldAuthorizationConditions(field)
 				for _, dataSourceID := range field.Info.Source.IDs {
-					c.addCoordinate(coordinates, dataSourceID, resolve.GraphCoordinate{
-						TypeName:  field.Info.ExactParentTypeName,
-						FieldName: field.Info.Name,
-					})
+					for _, condID := range conds {
+						c.addCoordinate(groups, dataSourceID, resolve.GraphCoordinate{
+							TypeName:  field.Info.ExactParentTypeName,
+							FieldName: field.Info.Name,
+						}, condID)
+					}
 				}
 			}
-			c.collectNode(field.Value, coordinates)
+			c.collectNode(field.Value, groups)
 		}
 	case *resolve.Array:
 		if n == nil {
 			return
 		}
-		c.collectNode(n.Item, coordinates)
+		c.collectNode(n.Item, groups)
 	}
 }
 
-func (c *collectAuthorizationCoordinates) addCoordinate(coordinates map[authorizationCoordinateKey]resolve.AuthorizationCoordinate, dataSourceID string, coordinate resolve.GraphCoordinate) {
-	key := authorizationCoordinateKey{
+func fieldAuthorizationConditions(field *resolve.Field) []resolve.ConditionID {
+	if len(field.SelectionGuards) > 0 {
+		conds := make([]resolve.ConditionID, 0, len(field.SelectionGuards))
+		for i := range field.SelectionGuards {
+			conds = append(conds, field.SelectionGuards[i].ConditionID)
+		}
+		return conds
+	}
+	return []resolve.ConditionID{field.ConditionID}
+}
+
+func (c *collectAuthorizationCoordinates) addCoordinate(groups map[authorizationCoordinateBaseKey]*authorizationCoordinateGroup, dataSourceID string, coordinate resolve.GraphCoordinate, conditionID resolve.ConditionID) {
+	if conditionID == resolve.ConditionAlwaysFalse {
+		return
+	}
+	base := authorizationCoordinateBaseKey{
 		dataSourceID: dataSourceID,
 		typeName:     coordinate.TypeName,
 		fieldName:    coordinate.FieldName,
 	}
-	coordinates[key] = resolve.AuthorizationCoordinate{
-		DataSourceID: dataSourceID,
-		Coordinate: resolve.GraphCoordinate{
-			TypeName:  coordinate.TypeName,
-			FieldName: coordinate.FieldName,
-		},
+	group, exists := groups[base]
+	if !exists {
+		group = &authorizationCoordinateGroup{}
+		groups[base] = group
 	}
+	if group.unconditional {
+		return
+	}
+	if conditionID == resolve.ConditionAlwaysTrue {
+		group.unconditional = true
+		group.conditions = nil
+		return
+	}
+	if group.conditions == nil {
+		group.conditions = make(map[resolve.ConditionID]struct{}, 2)
+	}
+	group.conditions[conditionID] = struct{}{}
 }

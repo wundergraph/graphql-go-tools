@@ -3,6 +3,7 @@ package postprocess
 import (
 	"slices"
 
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
 )
 
@@ -10,16 +11,37 @@ import (
 // from the initial fetch tree. It merges their fetch paths and updates dependencies accordingly.
 // NOTE: initial tree structure should be flat and contain a single root item with all fetches as children.
 type deduplicateSingleFetches struct {
-	disable bool
+	disable                   bool
+	enableConditionalPlanning bool
 }
 
 func (d *deduplicateSingleFetches) ProcessFetchTree(root *resolve.FetchTreeNode) {
 	if d.disable {
 		return
 	}
-	for i := range root.ChildNodes {
+	for i := 0; i < len(root.ChildNodes); i++ {
+		if d.skipMutationDedupe(root.ChildNodes[i].Item.Fetch) {
+			continue
+		}
 		for j := i + 1; j < len(root.ChildNodes); j++ {
+			if d.skipMutationDedupe(root.ChildNodes[j].Item.Fetch) {
+				continue
+			}
+			if !d.conditionsCompatibleForDedupe(root.ChildNodes[i].Item.Fetch.Dependencies(), root.ChildNodes[j].Item.Fetch.Dependencies()) {
+				continue
+			}
 			if root.ChildNodes[i].Item.EqualSingleFetch(root.ChildNodes[j].Item) {
+				leftDeps := root.ChildNodes[i].Item.Fetch.Dependencies()
+				rightDeps := root.ChildNodes[j].Item.Fetch.Dependencies()
+				if rightDeps.ConditionID == resolve.ConditionAlwaysTrue {
+					leftDeps.ConditionID = resolve.ConditionAlwaysTrue
+				}
+				// Unrestricted (empty PathGuards) dominates restricted guards.
+				if len(leftDeps.PathGuards) == 0 || len(rightDeps.PathGuards) == 0 {
+					leftDeps.PathGuards = nil
+				} else {
+					leftDeps.PathGuards = append(leftDeps.PathGuards, rightDeps.PathGuards...)
+				}
 				root.ChildNodes[i].Item.FetchPath = d.mergeFetchPath(root.ChildNodes[i].Item.FetchPath, root.ChildNodes[j].Item.FetchPath)
 
 				newId := root.ChildNodes[i].FetchID()
@@ -36,6 +58,26 @@ func (d *deduplicateSingleFetches) ProcessFetchTree(root *resolve.FetchTreeNode)
 	}
 }
 
+func (d *deduplicateSingleFetches) skipMutationDedupe(fetch resolve.Fetch) bool {
+	if fetch == nil {
+		return false
+	}
+	info := fetch.FetchInfo()
+	if info == nil || info.OperationType != ast.OperationTypeMutation {
+		return false
+	}
+	if d.enableConditionalPlanning {
+		return true
+	}
+	if deps := fetch.Dependencies(); deps != nil && (deps.ConditionID != resolve.ConditionAlwaysTrue || len(deps.PathGuards) > 0) {
+		return true
+	}
+	if sf, ok := fetch.(*resolve.SingleFetch); ok && sf.SubgraphOperation != nil && sf.SubgraphOperation.IsConditional {
+		return true
+	}
+	return false
+}
+
 // replaceDependsOnFetchID replaces all occurrences of oldId with newId in the
 // dependencies of the fetch tree. It walks the organized tree (Sequence and
 // Parallel nesting), not just the flat root children: createMultiFetch now runs
@@ -43,7 +85,7 @@ func (d *deduplicateSingleFetches) ProcessFetchTree(root *resolve.FetchTreeNode)
 // nested Sequence/Parallel node. On a flat tree (the dedupe caller) this reduces
 // to iterating the root's Single children exactly as before.
 func replaceDependsOnFetchID(root *resolve.FetchTreeNode, oldId, newId int) {
-	for i := range root.ChildNodes {
+	for i := 0; i < len(root.ChildNodes); i++ {
 		node := root.ChildNodes[i]
 		switch node.Kind {
 		case resolve.FetchTreeNodeKindSequence, resolve.FetchTreeNodeKindParallel:
@@ -88,6 +130,22 @@ func (d *deduplicateSingleFetches) mergeFetchPath(left, right []resolve.FetchIte
 	}
 
 	return left
+}
+
+func (d *deduplicateSingleFetches) conditionsCompatibleForDedupe(left, right *resolve.FetchDependencies) bool {
+	if left.ConditionID == right.ConditionID {
+		return true
+	}
+	// If either side is unconditional (ConditionAlwaysTrue) with no restricting path guards,
+	// the merged fetch is safely unconditional. Otherwise keep separate so distinct
+	// runtime conditions never over-fetch or require post-freeze ConditionTable mutation.
+	if left.ConditionID == resolve.ConditionAlwaysTrue && len(left.PathGuards) == 0 {
+		return true
+	}
+	if right.ConditionID == resolve.ConditionAlwaysTrue && len(right.PathGuards) == 0 {
+		return true
+	}
+	return false
 }
 
 func (d *deduplicateSingleFetches) mergeTypeNames(left []string, right []string) []string {

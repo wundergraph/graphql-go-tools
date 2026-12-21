@@ -45,16 +45,64 @@ var _ resolve.DataSource = (*DataSource)(nil)
 // It handles the conversion of GraphQL queries to gRPC requests and
 // transforms the responses back to GraphQL format.
 type DataSource struct {
-	plan              *RPCExecutionPlan
-	transport         RPCTransport
-	mapping           *GRPCMapping
-	federationConfigs plan.FederationFieldConfigurations
-	definition        *ast.Document
-	disabled          bool
-	useProtoReflect   bool
+	plan               *RPCExecutionPlan
+	transport          RPCTransport
+	mapping            *GRPCMapping
+	federationConfigs  plan.FederationFieldConfigurations
+	definition         *ast.Document
+	disabled           bool
+	useProtoReflect    bool
+	isConditional      bool
+	hasDynamicCond     bool
+	hasAnyCondition    bool
+	relevantConditions []resolve.ConditionID
+	callConditions     []resolve.ConditionID
+	programFingerprint uint64
 
 	pool    *arena.Pool
 	program *program
+}
+
+// IsConditional reports whether this gRPC/ConnectRPC datasource evaluates
+// request-local compiled conditions from context (including constant-false RPCs).
+func (d *DataSource) IsConditional() bool {
+	return d.isConditional || d.hasAnyCondition
+}
+
+// RelevantConditionIDs returns the deduplicated ConditionIDs evaluated by this
+// datasource's RPC calls.
+func (d *DataSource) RelevantConditionIDs() []resolve.ConditionID {
+	return d.relevantConditions
+}
+
+// RequestIdentity computes a deterministic, collision-free RenderedGRPCRequestIdentity
+// fingerprint over this datasource's compiled RPC program AND the exact set of
+// active RPC calls under mask, failing closed via EvalChecked if mask is incomplete.
+func (d *DataSource) RequestIdentity(mask resolve.ConditionMask) (uint64, error) {
+	h := xxhash.New()
+	var buf [8]byte
+	buf[0] = byte(d.programFingerprint)
+	buf[1] = byte(d.programFingerprint >> 8)
+	buf[2] = byte(d.programFingerprint >> 16)
+	buf[3] = byte(d.programFingerprint >> 24)
+	buf[4] = byte(d.programFingerprint >> 32)
+	buf[5] = byte(d.programFingerprint >> 40)
+	buf[6] = byte(d.programFingerprint >> 48)
+	buf[7] = byte(d.programFingerprint >> 56)
+	_, _ = h.Write(buf[:])
+
+	for i, cid := range d.callConditions {
+		active, err := mask.EvalChecked(cid)
+		if err != nil {
+			return 0, fmt.Errorf("gRPC request identity condition check failed for call %d: %w", i, err)
+		}
+		if active {
+			_, _ = h.Write([]byte{1})
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+	}
+	return h.Sum64(), nil
 }
 
 type DataSourceConfig struct {
@@ -74,6 +122,13 @@ type DataSourceConfig struct {
 	Disabled bool
 	// UseProtoReflect builds gRPC requests with protoreflect instead of wire encoding.
 	UseProtoReflect bool
+	// FieldConditions and InlineFragmentConditions carry post-demand symbolic
+	// execution conditions compiled for conditional planning mode.
+	FieldConditions          map[int]resolve.SubgraphNodeCondition
+	InlineFragmentConditions map[int]resolve.SubgraphNodeCondition
+	// IsConditional marks that this datasource requires request-local ConditionMask
+	// via resolve.ConditionsFromContext and fails closed if absent.
+	IsConditional bool
 }
 
 // NewDataSource creates a new datasource with the given RPCTransport.
@@ -88,29 +143,71 @@ func NewDataSource(transport RPCTransport, config DataSourceConfig) (*DataSource
 		return nil, fmt.Errorf("compiler is required")
 	}
 
-	planner, err := NewPlanner(config.SubgraphName, config.Mapping, config.FederationConfigs)
+	planner, err := NewPlannerWithConditions(
+		config.SubgraphName,
+		config.Mapping,
+		config.FederationConfigs,
+		config.FieldConditions,
+		config.InlineFragmentConditions,
+	)
 	if err != nil {
 		return nil, err
 	}
-	plan, err := planner.PlanOperation(config.Operation, config.Definition)
+	rpcPlan, err := planner.PlanOperation(config.Operation, config.Definition)
 	if err != nil {
 		return nil, err
 	}
-	program, err := compileProgram(plan, config.Compiler.runtime)
+	prog, err := compileProgram(rpcPlan, config.Compiler.runtime)
 	if err != nil {
 		return nil, err
 	}
 
+	var relevant []resolve.ConditionID
+	callConditions := make([]resolve.ConditionID, len(rpcPlan.Calls))
+	seenCond := make(map[resolve.ConditionID]struct{})
+	hasDynamicCond := false
+	hasAnyCond := false
+	fp := xxhash.New()
+	_, _ = fp.WriteString(config.SubgraphName)
+	_, _ = fp.Write([]byte{0})
+	for i := range rpcPlan.Calls {
+		call := &rpcPlan.Calls[i]
+		cid := call.ConditionID
+		callConditions[i] = cid
+		_, _ = fp.WriteString(call.ServiceName)
+		_, _ = fp.Write([]byte{0})
+		_, _ = fp.WriteString(call.MethodName)
+		_, _ = fp.Write([]byte{0, byte(call.Kind)})
+		_, _ = fp.WriteString(call.ResponsePath.String())
+		_, _ = fp.Write([]byte{0})
+		if cid != resolve.ConditionAlwaysTrue {
+			hasAnyCond = true
+			if cid >= 2 {
+				hasDynamicCond = true
+			}
+			if _, seen := seenCond[cid]; !seen {
+				seenCond[cid] = struct{}{}
+				relevant = append(relevant, cid)
+			}
+		}
+	}
+
 	return &DataSource{
-		plan:              plan,
-		transport:         transport,
-		mapping:           config.Mapping,
-		definition:        config.Definition,
-		federationConfigs: config.FederationConfigs,
-		disabled:          config.Disabled,
-		useProtoReflect:   config.UseProtoReflect,
-		pool:              arena.NewArenaPool(),
-		program:           program,
+		plan:               rpcPlan,
+		transport:          transport,
+		mapping:            config.Mapping,
+		definition:         config.Definition,
+		federationConfigs:  config.FederationConfigs,
+		disabled:           config.Disabled,
+		useProtoReflect:    config.UseProtoReflect,
+		isConditional:      config.IsConditional && hasDynamicCond,
+		hasDynamicCond:     hasDynamicCond,
+		hasAnyCondition:    hasAnyCond,
+		relevantConditions: relevant,
+		callConditions:     callConditions,
+		programFingerprint: fp.Sum64(),
+		pool:               arena.NewArenaPool(),
+		program:            prog,
 	}, nil
 }
 
@@ -195,6 +292,29 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 	astJsonVariables := value.Get("variables")
 	builder := newJSONBuilder(item.Arena, d.mapping)
 
+	// Fail closed when conditional RPC execution requires request-local ConditionMask,
+	// and validate EVERY fetch condition via EvalChecked BEFORE starting any RPC stage!
+	var condMask resolve.ConditionMask
+	if d.isConditional || d.hasDynamicCond {
+		var ok bool
+		condMask, ok = resolve.ConditionsFromContext(ctx)
+		if !ok {
+			return nil, errors.New("conditional gRPC execution requires evaluated conditions in context")
+		}
+	} else {
+		condMask = resolve.ConstantOnlyConditionMask()
+	}
+
+	if d.isConditional || d.hasAnyCondition {
+		for _, stage := range d.program.stages {
+			for i := range stage.fetches {
+				if _, err := condMask.EvalChecked(stage.fetches[i].conditionID); err != nil {
+					return nil, fmt.Errorf("conditional gRPC condition mask validation failed for %s: %w", stage.fetches[i].methodName, err)
+				}
+			}
+		}
+	}
+
 	root := astjson.ObjectValue(nil)
 	callMap := make(map[int]fetchResult)
 
@@ -204,6 +324,16 @@ func (d *DataSource) execute(ctx context.Context, input []byte, buildRequest req
 		errGrp, errCtx := errgroup.WithContext(ctx)
 
 		for i, fetch := range stage.fetches {
+			// Skip inactive RPC calls before allocating an arena or invoking transport.
+			if fetch.conditionID != resolve.ConditionAlwaysTrue && !condMask.IsTrue(fetch.conditionID) {
+				results[i] = fetchResult{
+					kind:         fetch.kind,
+					responsePath: fetch.responsePath,
+					skipped:      true,
+				}
+				continue
+			}
+
 			// Each fetch gets its own arena so the request builder and
 			// marshalResponseJSON never share allocator state across goroutines.
 			fetchItem := d.acquirePoolItem(input, fetch.id+1)

@@ -77,6 +77,17 @@ type Configuration struct {
 	// When true, factories that support it will allow differing nullability
 	// (e.g. String! vs String) on fields in non-overlapping inline fragments.
 	RelaxSubgraphOperationFieldSelectionMergingNullability bool
+
+	// EnableConditionalPlanning enables compiled symbolic condition planning for
+	// @skip, @include, and @defer(if:) directives so a single cached plan serves
+	// all combinations of conditional variable values.
+	EnableConditionalPlanning bool
+
+	// EnableDefer enables planner-owned @defer expansion when EnableConditionalPlanning is set.
+	EnableDefer bool
+
+	// MaxConditionNodes caps the number of nodes in ConditionTable (defaults to resolve.DefaultMaxConditionNodes).
+	MaxConditionNodes int
 }
 
 type DebugConfiguration struct {

@@ -69,6 +69,66 @@ type Visitor struct {
 
 	// fieldEnclosingTypeNames maps fieldRef to the enclosing type name.
 	fieldEnclosingTypeNames map[int]string
+
+	// conditionalState holds compiled symbolic conditions and propagated demand
+	// when Config.EnableConditionalPlanning is true.
+	conditionalState *ConditionalPlanningState
+	// suppressedFetchDeps maps statically dead (AlwaysFalse) fetch IDs to their
+	// transitive dependencies so serial mutation chains stay intact.
+	suppressedFetchDeps map[int][]int
+}
+
+// ConditionalPlanningEnabled reports whether symbolic conditional planning is active.
+func (v *Visitor) ConditionalPlanningEnabled() bool {
+	return v.conditionalState != nil
+}
+
+// ConditionTable returns the frozen condition table for the current plan, or nil.
+func (v *Visitor) ConditionTable() *resolve.ConditionTable {
+	if v.conditionalState == nil {
+		return nil
+	}
+	return v.conditionalState.Table
+}
+
+// FieldExecutionCondition returns the propagated execution condition for fieldRef.
+func (v *Visitor) FieldExecutionCondition(fieldRef int) resolve.ConditionID {
+	return v.conditionalState.FieldExecution(fieldRef)
+}
+
+// FieldVisibilityCondition returns the client visibility condition for fieldRef.
+func (v *Visitor) FieldVisibilityCondition(fieldRef int) resolve.ConditionID {
+	return v.conditionalState.FieldVisibility(fieldRef)
+}
+
+// FragmentExecutionCondition returns the propagated execution condition for fragRef.
+func (v *Visitor) FragmentExecutionCondition(fragRef int) resolve.ConditionID {
+	return v.conditionalState.FragmentExecution(fragRef)
+}
+
+// HasDefers reports whether the current operation contains any @defer scopes.
+func (v *Visitor) HasDefers() bool {
+	return len(v.deferDescriptors) > 0
+}
+
+// FieldDeferScope returns the defer scope ID of fieldRef and whether it is deferred.
+func (v *Visitor) FieldDeferScope(fieldRef int) (int, bool) {
+	if v.conditionalState == nil {
+		return 0, false
+	}
+	id, ok := v.conditionalState.FieldDeferScopes[fieldRef]
+	return id, ok && id != 0
+}
+
+// FetchCondition returns the derived execution condition for plannerID.
+func (v *Visitor) FetchCondition(plannerID int) resolve.ConditionID {
+	if v.conditionalState == nil {
+		return resolve.ConditionAlwaysTrue
+	}
+	if cond, ok := v.conditionalState.FetchConditions[plannerID]; ok {
+		return cond
+	}
+	return resolve.ConditionAlwaysTrue
 }
 
 func NewVisitor(w *astvisitor.Walker) *Visitor {
@@ -343,6 +403,8 @@ func (v *Visitor) EnterField(ref int) {
 		Name:        responseName,
 		OnTypeNames: onTypeNames,
 		Position:    v.resolveFieldPosition(ref),
+		ConditionID: v.FieldVisibilityCondition(ref),
+		SourceOrder: v.conditionalState.SourceOrder(ref),
 		Info:        v.resolveFieldInfo(ref, fieldDefinitionTypeRef, onTypeNames),
 	}
 
@@ -484,6 +546,20 @@ func (v *Visitor) resolveOnTypeNames(fieldRef int, fieldName ast.ByteSlice) (onT
 	typeName := v.Operation.InlineFragmentTypeConditionName(inlineFragment.Ref)
 	if typeName == nil {
 		typeName = v.Walker.EnclosingTypeDefinition.NameBytes(v.Definition)
+	}
+	if v.Config.EnableConditionalPlanning {
+		if v.Operation.InlineFragmentIsOfTheSameType(inlineFragment.Ref) {
+			return nil
+		}
+		// If the enclosing type before this inline fragment is already a concrete
+		// ObjectTypeDefinition matching typeName, the fragment imposes no runtime
+		// type restriction (and the subgraph does not need __typename for it).
+		if len(v.Walker.TypeDefinitions) >= 2 {
+			parentType := v.Walker.TypeDefinitions[len(v.Walker.TypeDefinitions)-2]
+			if parentType.Kind == ast.NodeKindObjectTypeDefinition && bytes.Equal(v.Definition.NodeNameBytes(parentType), typeName) {
+				return nil
+			}
+		}
 	}
 	node, exists := v.Definition.NodeByName(typeName)
 	// If not an interface, return the concrete type
@@ -1058,14 +1134,34 @@ func (v *Visitor) EnterOperationDefinition(opRef int) {
 
 func (v *Visitor) EnterDocument(operation, definition *ast.Document) {
 	v.Operation, v.Definition = operation, definition
+	v.suppressedFetchDeps = nil
 }
 
 func (v *Visitor) LeaveDocument(_, _ *ast.Document) {
+	if v.response != nil && v.conditionalState != nil {
+		v.response.ConditionTable = v.conditionalState.Table
+	}
+	if v.subscription != nil && v.conditionalState != nil && len(v.conditionalState.SubscriptionDeferConditions) > 0 {
+		v.subscription.DeferRejectionConditions = slices.Clone(v.conditionalState.SubscriptionDeferConditions)
+	}
 	for i := range v.planners {
 		if v.planners[i].ObjectFetchConfiguration().isSubscription {
 			v.configureSubscription(v.planners[i].ObjectFetchConfiguration())
 		} else {
 			v.configureObjectFetch(v.planners[i].ObjectFetchConfiguration())
+		}
+	}
+	// Run a final dependency expansion pass so any forward reference to a later
+	// statically suppressed (AlwaysFalse) fetch can never dangle.
+	if len(v.suppressedFetchDeps) > 0 && v.response != nil {
+		for _, item := range v.response.RawFetches {
+			if item == nil || item.Fetch == nil {
+				continue
+			}
+			deps := item.Fetch.Dependencies()
+			if deps != nil && len(deps.DependsOnFetchIDs) > 0 {
+				deps.DependsOnFetchIDs = v.expandSuppressedDeps(deps.DependsOnFetchIDs)
+			}
 		}
 	}
 }
@@ -1246,6 +1342,7 @@ func (v *Visitor) configureSubscription(config *objectFetchConfiguration) {
 	v.subscription.Trigger.Source = subscription.DataSource
 	v.subscription.Trigger.PostProcessing = subscription.PostProcessing
 	v.subscription.Trigger.QueryPlan = subscription.QueryPlan
+	v.subscription.Trigger.QueryTemplate = subscription.QueryTemplate
 	v.resolveInputTemplates(config, &subscription.Input, &v.subscription.Trigger.Variables)
 	v.subscription.Trigger.Input = []byte(subscription.Input)
 	v.subscription.Trigger.SourceName = config.sourceName
@@ -1254,9 +1351,23 @@ func (v *Visitor) configureSubscription(config *objectFetchConfiguration) {
 }
 
 func (v *Visitor) configureObjectFetch(config *objectFetchConfiguration) {
+	// Suppress completely dead fetches whose execution condition is statically AlwaysFalse,
+	// recording their transitive DependsOnFetchIDs so serial mutation chains stay connected.
+	if v.conditionalState != nil && v.FetchCondition(config.fetchID) == resolve.ConditionAlwaysFalse {
+		if v.suppressedFetchDeps == nil {
+			v.suppressedFetchDeps = make(map[int][]int)
+		}
+		v.suppressedFetchDeps[config.fetchID] = v.expandSuppressedDeps(config.dependsOnFetchIDs)
+		return
+	}
+	if len(v.suppressedFetchDeps) > 0 && len(config.dependsOnFetchIDs) > 0 {
+		config.dependsOnFetchIDs = v.expandSuppressedDeps(config.dependsOnFetchIDs)
+	}
+
 	fetchConfig := config.planner.ConfigureFetch()
-	// If the datasource is missing, we can expect that configure fetch failed
-	if fetchConfig.DataSource == nil {
+	// If the datasource is missing (and not deferred to post-demand gRPC compilation),
+	// we can expect that configure fetch failed.
+	if fetchConfig.DataSource == nil && (fetchConfig.SubgraphOperation == nil || fetchConfig.SubgraphOperation.GRPCCompile == nil) {
 		return
 	}
 
@@ -1272,10 +1383,50 @@ func (v *Visitor) configureObjectFetch(config *objectFetchConfiguration) {
 	v.response.RawFetches = append(v.response.RawFetches, fetchItem)
 }
 
+func (v *Visitor) expandSuppressedDeps(deps []int) []int {
+	if len(v.suppressedFetchDeps) == 0 || len(deps) == 0 {
+		return deps
+	}
+	var out []int
+	seen := make(map[int]struct{}, len(deps))
+	var add func(id int)
+	add = func(id int) {
+		if repl, suppressed := v.suppressedFetchDeps[id]; suppressed {
+			for _, r := range repl {
+				add(r)
+			}
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for _, d := range deps {
+		add(d)
+	}
+	return out
+}
+
 // configureFetch builds and assembles all fields of resolve.SingleFetch.
 func (v *Visitor) configureFetch(internal *objectFetchConfiguration, external resolve.FetchConfiguration) *resolve.SingleFetch {
-	dataSourceType := reflect.TypeOf(external.DataSource).String()
-	dataSourceType = strings.TrimPrefix(dataSourceType, "*")
+	var dataSourceType string
+	if external.DataSource != nil {
+		dataSourceType = strings.TrimPrefix(reflect.TypeOf(external.DataSource).String(), "*")
+	}
+
+	var fetchCond resolve.ConditionID
+	var pathGuards []resolve.PathGuard
+	var providerConsumers []resolve.ProviderConsumer
+	if v.conditionalState != nil {
+		fetchCond = v.FetchCondition(internal.fetchID)
+		pathGuards = v.conditionalState.FetchPathGuards[internal.fetchID]
+		providerConsumers = v.conditionalState.FetchProviderConsumers[internal.fetchID]
+		if external.QueryPlan != nil && fetchCond != resolve.ConditionAlwaysTrue && v.conditionalState.Table != nil {
+			external.QueryPlan.Condition = v.conditionalState.Table.FormatBounded(fetchCond, 256)
+		}
+	}
 
 	singleFetch := &resolve.SingleFetch{
 		FetchConfiguration: external,
@@ -1283,6 +1434,9 @@ func (v *Visitor) configureFetch(internal *objectFetchConfiguration, external re
 			FetchID:           internal.fetchID,
 			DependsOnFetchIDs: internal.dependsOnFetchIDs,
 			DeferID:           internal.deferID,
+			ConditionID:       fetchCond,
+			PathGuards:        pathGuards,
+			ProviderConsumers: providerConsumers,
 		},
 		DataSourceIdentifier: []byte(dataSourceType),
 	}
@@ -1290,12 +1444,19 @@ func (v *Visitor) configureFetch(internal *objectFetchConfiguration, external re
 	if v.Config.DisableIncludeInfo {
 		return singleFetch
 	}
+	var rootFieldConds []resolve.ConditionID
+	if v.conditionalState != nil {
+		if precomputed, ok := v.conditionalState.FetchRootFieldConditions[internal.fetchID]; ok && len(precomputed) == len(internal.rootFields) {
+			rootFieldConds = precomputed
+		}
+	}
 	singleFetch.Info = &resolve.FetchInfo{
-		DataSourceID:   internal.sourceID,
-		DataSourceName: internal.sourceName,
-		RootFields:     internal.rootFields,
-		OperationType:  internal.operationType,
-		QueryPlan:      external.QueryPlan,
+		DataSourceID:        internal.sourceID,
+		DataSourceName:      internal.sourceName,
+		RootFields:          internal.rootFields,
+		RootFieldConditions: rootFieldConds,
+		OperationType:       internal.operationType,
+		QueryPlan:           external.QueryPlan,
 	}
 
 	if v.Config.DisableIncludeFieldDependencies {

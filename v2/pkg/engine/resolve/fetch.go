@@ -100,6 +100,7 @@ type SingleFetch struct {
 	FetchDependencies
 
 	InputTemplate        InputTemplate
+	QueryTemplate        *SubgraphQueryTemplate
 	DataSourceIdentifier []byte
 	Trace                *DataSourceLoadTrace
 	Info                 *FetchInfo
@@ -119,6 +120,13 @@ type FetchDependencies struct {
 	FetchID           int
 	DependsOnFetchIDs []int
 	DeferID           int
+	// ConditionID gates execution of this fetch at runtime (0 = ConditionAlwaysTrue).
+	ConditionID ConditionID
+	// PathGuards holds correlated multi-depth path-guard alternatives for nested fetches.
+	PathGuards []PathGuard
+	// ProviderConsumers records visible consumers that depend on hidden provider
+	// selections in this fetch for consumer-aware error attribution.
+	ProviderConsumers []ProviderConsumer
 }
 
 type PostProcessingConfiguration struct {
@@ -169,6 +177,7 @@ type BatchEntityFetch struct {
 	FetchDependencies
 
 	Input                BatchInput
+	QueryTemplate        *SubgraphQueryTemplate
 	DataSource           DataSource
 	PostProcessing       PostProcessingConfiguration
 	DataSourceIdentifier []byte
@@ -209,6 +218,7 @@ type EntityFetch struct {
 	FetchDependencies
 
 	Input                EntityInput
+	QueryTemplate        *SubgraphQueryTemplate
 	DataSource           DataSource
 	PostProcessing       PostProcessingConfiguration
 	DataSourceIdentifier []byte
@@ -238,6 +248,7 @@ func (*EntityFetch) FetchKind() FetchKind {
 type QueryPlan struct {
 	DependsOnFields []Representation
 	Query           string
+	Condition       string
 }
 
 type Representation struct {
@@ -336,6 +347,13 @@ func (fc *FetchConfiguration) Equals(other *FetchConfiguration) bool {
 // obtained via the print-once cache, so after this call both sides have their
 // print cached.
 func subgraphOperationsEqual(a, b *SubgraphOperation) bool {
+	// Conditional SubgraphOperations carry per-AST-node conditions whose
+	// directive-stripped PrintedQuery can match while representing different
+	// runtime selection predicates. Never deduplicate conditional operations,
+	// while still allowing unconditional fetches to deduplicate cleanly.
+	if a.IsConditional || b.IsConditional {
+		return false
+	}
 	if a.Envelope.Method != b.Envelope.Method {
 		return false
 	}
@@ -409,11 +427,12 @@ type FetchReason struct {
 // FetchInfo contains additional (derived) information about the fetch.
 // Some fields may not be generated depending on planner flags.
 type FetchInfo struct {
-	DataSourceID   string
-	DataSourceName string
-	RootFields     []GraphCoordinate
-	OperationType  ast.OperationType
-	QueryPlan      *QueryPlan
+	DataSourceID        string
+	DataSourceName      string
+	RootFields          []GraphCoordinate
+	RootFieldConditions []ConditionID // optional parallel slice to RootFields; nil/empty means ConditionAlwaysTrue
+	OperationType       ast.OperationType
+	QueryPlan           *QueryPlan
 
 	// CoordinateDependencies contain a list of GraphCoordinates (typeName+fieldName)
 	// and which fields from other fetches they depend on.
@@ -435,6 +454,15 @@ type GraphCoordinate struct {
 	TypeName             string `json:"typeName"`
 	FieldName            string `json:"fieldName"`
 	HasAuthorizationRule bool   `json:"-"`
+}
+
+// RootFieldCondition returns the execution ConditionID for RootFields[index],
+// defaulting to ConditionAlwaysTrue when RootFieldConditions is not populated.
+func (f *FetchInfo) RootFieldCondition(index int) ConditionID {
+	if f == nil || index < 0 || index >= len(f.RootFieldConditions) {
+		return ConditionAlwaysTrue
+	}
+	return f.RootFieldConditions[index]
 }
 
 type DataSourceLoadTrace struct {

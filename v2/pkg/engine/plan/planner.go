@@ -102,7 +102,13 @@ func (p *Planner) Plan(operation, definition *ast.Document, operationName string
 		return
 	}
 
-	p.prepareOperation(operation, definition, report)
+	var conditionalState *ConditionalPlanningState
+	if p.config.EnableConditionalPlanning {
+		conditionalState = newConditionalPlanningState(p.config.MaxConditionNodes)
+		p.prepareOperationWithConditions(operation, definition, conditionalState, report)
+	} else {
+		p.prepareOperation(operation, definition, report)
+	}
 	if report.HasErrors() {
 		return
 	}
@@ -148,6 +154,13 @@ func (p *Planner) Plan(operation, definition *ast.Document, operationName string
 		return nil
 	}
 
+	if conditionalState != nil {
+		if err := ComputeSelectionDemand(operation, definition, conditionalState, selectionsConfig, plannersConfigurations, p.planningVisitor.deferDescriptors); err != nil {
+			report.AddInternalError(err)
+			return nil
+		}
+	}
+
 	// Step 4. Create the response shape and skip fields added by the planner.
 	// Each subgraph DS planner writes its own GraphQL operation document using
 	// only the paths/fields it owns from its PlannerConfiguration.
@@ -160,6 +173,7 @@ func (p *Planner) Plan(operation, definition *ast.Document, operationName string
 
 	p.planningVisitor.planners = plannersConfigurations
 	p.planningVisitor.Config = p.config
+	p.planningVisitor.conditionalState = conditionalState
 	p.planningVisitor.skipFieldsRefs = selectionsConfig.skipFieldsRefs
 	p.planningVisitor.fieldMergingAliasRefs = selectionsConfig.fieldMergingAliasRefs
 	p.planningVisitor.unresolvableFieldRefs = selectionsConfig.unresolvableFieldRefs
@@ -185,6 +199,7 @@ func (p *Planner) Plan(operation, definition *ast.Document, operationName string
 		p.costVisitor.planners = plannersConfigurations
 		p.costVisitor.fieldPlanners = p.planningVisitor.fieldPlanners
 		p.costVisitor.operationDefinition = &p.planningVisitor.operationDefinitionRef
+		p.costVisitor.conditionalState = conditionalState
 
 		p.planningWalker.RegisterEnterFieldVisitor(p.costVisitor)
 		p.planningWalker.RegisterLeaveFieldVisitor(p.costVisitor)
@@ -230,6 +245,9 @@ func (p *Planner) Plan(operation, definition *ast.Document, operationName string
 	if p.config.ComputeCosts {
 		costCalc := NewCostCalculator(p.planningVisitor.Config)
 		costCalc.tree = p.costVisitor.finalCostTree()
+		if conditionalState != nil {
+			costCalc.conditionTable = conditionalState.Table
+		}
 		p.planningVisitor.plan.SetCostCalculator(costCalc)
 	}
 

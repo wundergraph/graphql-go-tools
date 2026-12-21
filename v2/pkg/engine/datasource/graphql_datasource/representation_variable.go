@@ -42,6 +42,13 @@ func buildRepresentationVariableNode(definition *ast.Document, cfg plan.Federati
 		}
 	}
 
+	var fieldCondID resolve.ConditionID
+	if cfg.FieldName != "" {
+		// Optional @requires fields carry the consumer's execution ConditionID
+		// so inactive requirements are omitted from live representations.
+		fieldCondID = cfg.ConditionID
+	}
+
 	visitor := &representationVariableVisitor{
 		typeName:                cfg.TypeName,
 		interfaceObjectTypeName: interfaceObjectTypeName,
@@ -49,6 +56,7 @@ func buildRepresentationVariableNode(definition *ast.Document, cfg plan.Federati
 		addOnType:               true,
 		addTypeName:             true,
 		remapPaths:              cfg.RemappedPaths,
+		conditionID:             fieldCondID,
 		Walker:                  walker,
 	}
 	walker.RegisterEnterDocumentVisitor(visitor)
@@ -63,6 +71,26 @@ func buildRepresentationVariableNode(definition *ast.Document, cfg plan.Federati
 }
 
 func mergeFields(left, right *resolve.Field) *resolve.Field {
+	// Combine visibility conditions when the same representation field is demanded
+	// by multiple @key / @requires configs: if either is unconditional, the merged
+	// representation field is unconditional; otherwise keep both SelectionGuards.
+	if left.ConditionID != right.ConditionID || len(left.SelectionGuards) > 0 || len(right.SelectionGuards) > 0 {
+		if left.ConditionID == resolve.ConditionAlwaysTrue && len(left.SelectionGuards) == 0 {
+			// left is already unconditional
+		} else if right.ConditionID == resolve.ConditionAlwaysTrue && len(right.SelectionGuards) == 0 {
+			left.ConditionID = resolve.ConditionAlwaysTrue
+			left.SelectionGuards = nil
+		} else {
+			if len(left.SelectionGuards) == 0 {
+				left.SelectionGuards = []resolve.SelectionGuard{{ConditionID: left.ConditionID}}
+			}
+			if len(right.SelectionGuards) == 0 {
+				left.SelectionGuards = append(left.SelectionGuards, resolve.SelectionGuard{ConditionID: right.ConditionID})
+			} else {
+				left.SelectionGuards = append(left.SelectionGuards, right.SelectionGuards...)
+			}
+		}
+	}
 	switch left.Value.NodeKind() {
 	case resolve.NodeKindObject:
 		left.Value = mergeObjects(left.Value, right.Value)
@@ -159,6 +187,7 @@ type representationVariableVisitor struct {
 	addOnType   bool
 	addTypeName bool
 	remapPaths  map[string]string
+	conditionID resolve.ConditionID
 }
 
 func (v *representationVariableVisitor) EnterDocument(key, definition *ast.Document) {
@@ -222,6 +251,7 @@ func (v *representationVariableVisitor) EnterField(ref int) {
 		Name:        fieldName,
 		Value:       v.resolveFieldValue(ref, fieldDefinitionType, true, []string{fieldPath}),
 		OnTypeNames: v.resolveOnTypeNames(ref),
+		ConditionID: v.conditionID,
 	}
 
 	if v.addOnType && v.currentFields[len(v.currentFields)-1].isRoot {

@@ -30,7 +30,14 @@ type Context struct {
 	// the resolver will use the new name to look up the old name to render the variable in the query.
 	RemapVariables map[string]string
 
-	VariablesHash    uint64
+	VariablesHash uint64
+	// Conditions holds the request-local evaluated @skip/@include/@defer condition bitset.
+	Conditions ConditionMask
+	// ConditionsEvaluated reports whether Conditions was explicitly evaluated for this request
+	// (e.g. pre-evaluated by Cosmo Router before ValidateStaticCost / Resolver).
+	ConditionsEvaluated bool
+	// DeferStates holds precomputed parent-first effective defer states for this request.
+	DeferStates      map[int]EffectiveDeferState
 	Files            []*httpclient.FileUpload
 	Request          Request
 	RenameTypeNames  []RenameTypeName
@@ -557,6 +564,9 @@ func (c *Context) Free() {
 	c.TypeNameStats = nil
 	c.responseCache = nil
 	c.negotiated = NegotiatedParams{}
+	c.Conditions = ConditionMask{}
+	c.ConditionsEvaluated = false
+	c.DeferStates = nil
 }
 
 func (c *Context) NegotiatedParams() NegotiatedParams {

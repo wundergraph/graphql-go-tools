@@ -257,6 +257,7 @@ type CostTreeNode struct {
 	returnsSimpleType       bool
 	returnsAbstractType     bool
 	isEnclosingTypeAbstract bool
+	conditionID             resolve.ConditionID
 }
 
 type ArgumentInfo struct {
@@ -451,6 +452,9 @@ type costInput struct {
 	isEstimation bool
 
 	ignoreImplementingTypeWeights bool
+
+	hasConditions bool
+	conditions    resolve.ConditionMask
 }
 
 // newCostInput bundles the cost-calculation inputs.
@@ -471,6 +475,16 @@ func newCostInput(isEstimation bool, c *CostCalculator, vars resolve.VariablesVi
 
 		ignoreImplementingTypeWeights: c.ignoreImplementingTypeWeights,
 	}
+}
+
+func (ci *costInput) nodeIsActive(node *CostTreeNode) bool {
+	if node.conditionID == resolve.ConditionAlwaysFalse {
+		return false
+	}
+	if !ci.hasConditions || node.conditionID == resolve.ConditionAlwaysTrue {
+		return true
+	}
+	return ci.conditions.IsTrue(node.conditionID)
 }
 
 // returnedTypeNames returns the runtime distribution of __typename for the array/object
@@ -497,6 +511,9 @@ func (ci *costInput) fieldUnreached(node *CostTreeNode) bool {
 // For actual cost, multipliers are computed as averages (totalCount/parentCount).
 func (node *CostTreeNode) cost(input *costInput) float64 {
 	if node == nil {
+		return 0
+	}
+	if !input.nodeIsActive(node) {
 		return 0
 	}
 	if !input.isEstimation && input.fieldUnreached(node) {
@@ -539,6 +556,9 @@ func (node *CostTreeNode) childrenCost(input *costInput) (total float64) {
 		// in the fragment and on the abstract type.
 		perTypeFields := make(map[string]struct{})
 		for _, child := range node.children {
+			if !input.nodeIsActive(child) {
+				continue
+			}
 			if child.fieldCoords.TypeName != node.fieldTypeName {
 				perTypeFields[child.fieldCoords.FieldName] = struct{}{}
 			}
@@ -927,6 +947,9 @@ type CostCalculator struct {
 	// implementing types on abstract (interface/union) fields that have no weight of their own.
 	// Emulates Apollo's cost behavior.
 	ignoreImplementingTypeWeights bool
+
+	// conditionTable holds the plan's compiled condition table when conditional planning is active.
+	conditionTable *resolve.ConditionTable
 }
 
 // NewCostCalculator creates a new cost calculator. The defaultListSize is floored to 1.
@@ -951,13 +974,45 @@ func NewCostCalculator(config Configuration) *CostCalculator {
 // EstimateCost returns the calculated total static cost.
 // config should be static per process or instance. vars could change between requests.
 func (c *CostCalculator) EstimateCost(vars resolve.VariablesView) int {
+	if c.conditionTable != nil && !c.conditionTable.IsEmpty() {
+		if mask, err := resolve.EvaluateConditions(c.conditionTable, vars); err == nil {
+			return c.EstimateCostWithConditions(vars, mask)
+		}
+		// Conservative fallback when condition evaluation fails: do NOT treat
+		// dynamic conditions as false (still skips ConditionAlwaysFalse nodes).
+		input := newCostInput(true, c, vars, nil)
+		return roundedCost(c.tree.cost(input))
+	}
 	input := newCostInput(true, c, vars, nil)
+	return roundedCost(c.tree.cost(input))
+}
+
+// EstimateCostWithConditions returns the static cost skipping inactive conditional nodes.
+func (c *CostCalculator) EstimateCostWithConditions(vars resolve.VariablesView, conditions resolve.ConditionMask) int {
+	input := newCostInput(true, c, vars, nil)
+	input.hasConditions = true
+	input.conditions = conditions
 	return roundedCost(c.tree.cost(input))
 }
 
 // ActualCost returns the actual cost of the operation that is based on the actual sizes of lists.
 func (c *CostCalculator) ActualCost(vars resolve.VariablesView, typeStats map[string]resolve.TypeNameStats) int {
+	if c.conditionTable != nil && !c.conditionTable.IsEmpty() {
+		if mask, err := resolve.EvaluateConditions(c.conditionTable, vars); err == nil {
+			return c.ActualCostWithConditions(vars, typeStats, mask)
+		}
+		input := newCostInput(false, c, vars, typeStats)
+		return roundedCost(c.tree.cost(input))
+	}
 	input := newCostInput(false, c, vars, typeStats)
+	return roundedCost(c.tree.cost(input))
+}
+
+// ActualCostWithConditions returns the actual cost skipping inactive conditional nodes.
+func (c *CostCalculator) ActualCostWithConditions(vars resolve.VariablesView, typeStats map[string]resolve.TypeNameStats, conditions resolve.ConditionMask) int {
+	input := newCostInput(false, c, vars, typeStats)
+	input.hasConditions = true
+	input.conditions = conditions
 	return roundedCost(c.tree.cost(input))
 }
 
@@ -975,11 +1030,31 @@ func roundedCost(cost float64) int {
 // requireOneSlicingArgument are valid against the arguments passed to those fields.
 // Violations are collected as external errors into the report.
 func (c *CostCalculator) ValidateSliceArguments(vars resolve.VariablesView, report *operationreport.Report) {
-	c.tree.validateSliceArguments(c.costConfigs, vars, report)
+	if c.conditionTable != nil && !c.conditionTable.IsEmpty() {
+		if mask, err := resolve.EvaluateConditions(c.conditionTable, vars); err == nil {
+			c.ValidateSliceArgumentsWithConditions(vars, mask, report)
+			return
+		}
+		// Conservative fallback on evaluation error: validate all non-constant-false nodes.
+		c.tree.validateSliceArguments(c.costConfigs, vars, false, resolve.ConstantOnlyConditionMask(), report)
+		return
+	}
+	c.tree.validateSliceArguments(c.costConfigs, vars, false, resolve.ConstantOnlyConditionMask(), report)
 }
 
-func (node *CostTreeNode) validateSliceArguments(configs map[DSHash]*DataSourceCostConfig, vars resolve.VariablesView, report *operationreport.Report) {
+// ValidateSliceArgumentsWithConditions validates slice arguments only on active conditional nodes.
+func (c *CostCalculator) ValidateSliceArgumentsWithConditions(vars resolve.VariablesView, conditions resolve.ConditionMask, report *operationreport.Report) {
+	c.tree.validateSliceArguments(c.costConfigs, vars, true, conditions, report)
+}
+
+func (node *CostTreeNode) validateSliceArguments(configs map[DSHash]*DataSourceCostConfig, vars resolve.VariablesView, hasConditions bool, conditions resolve.ConditionMask, report *operationreport.Report) {
 	if node == nil {
+		return
+	}
+	if node.conditionID == resolve.ConditionAlwaysFalse {
+		return
+	}
+	if hasConditions && node.conditionID != resolve.ConditionAlwaysTrue && !conditions.IsTrue(node.conditionID) {
 		return
 	}
 
@@ -1029,7 +1104,7 @@ func (node *CostTreeNode) validateSliceArguments(configs map[DSHash]*DataSourceC
 	}
 
 	for _, child := range node.children {
-		child.validateSliceArguments(configs, vars, report)
+		child.validateSliceArguments(configs, vars, hasConditions, conditions, report)
 	}
 }
 

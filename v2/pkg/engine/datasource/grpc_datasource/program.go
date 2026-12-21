@@ -9,6 +9,7 @@ import (
 	"github.com/wundergraph/go-arena"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
 )
 
 type program struct {
@@ -30,6 +31,7 @@ type fetchProgram struct {
 	request             *request
 	response            *response
 	requestedEntityType string
+	conditionID         resolve.ConditionID
 }
 
 type request struct {
@@ -165,6 +167,7 @@ func compileFetch(call *RPCCall, runtime *runtimeSchema, dependentCall *RPCCall)
 		methodFullName:      "/" + serviceName + "/" + call.MethodName,
 		responsePath:        call.ResponsePath,
 		requestedEntityType: call.RequestedEntityType,
+		conditionID:         call.ConditionID,
 	}
 
 	requestMessage := runtime.getMessageByName(call.Request.Name)

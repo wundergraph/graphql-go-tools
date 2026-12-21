@@ -13,11 +13,17 @@ type GraphQLSubscription struct {
 	Trigger  GraphQLSubscriptionTrigger
 	Response *GraphQLResponse
 	Filter   *SubscriptionFilter
+	// DeferRejectionConditions lists compiled (visibility && if) ConditionIDs
+	// for any nested conditional @defer directives on this subscription. If any
+	// evaluates true at runtime, the subscription is rejected before upstream
+	// subscription startup.
+	DeferRejectionConditions []ConditionID
 }
 
 type GraphQLSubscriptionTrigger struct {
 	Input          []byte
 	InputTemplate  InputTemplate
+	QueryTemplate  *SubgraphQueryTemplate
 	Variables      Variables
 	Source         SubscriptionDataSource
 	PostProcessing PostProcessingConfiguration
@@ -38,6 +44,10 @@ type GraphQLResponse struct {
 
 	RawFetches []*FetchItem
 	Fetches    *FetchTreeNode
+
+	// ConditionTable holds the immutable compiled @skip/@include/@defer boolean DAG for this plan.
+	// Nil when the operation has no conditional directives (zero-cost constant-only fast path).
+	ConditionTable *ConditionTable
 
 	Info        *GraphQLResponseInfo
 	DataSources []DataSourceInfo
@@ -70,6 +80,25 @@ type DeferDescriptor struct {
 	ParentID int      // ParentID is the id of the enclosing @defer (0 for top-level).
 	Label    string   // Label is the user-supplied label (empty when none);
 	Path     []string // Path is the response path of the fragment (where it was mounted in the operation);
+
+	// DeferConditionID is the runtime condition from @defer(if: $var).
+	// ConditionAlwaysTrue (0) means unconditionally deferred.
+	DeferConditionID ConditionID
+	// VisibilityConditionID is the runtime visibility condition from @skip/@include on or enclosing this fragment.
+	// ConditionAlwaysTrue (0) means unconditionally visible.
+	VisibilityConditionID ConditionID
+	// DemandConditionID is the disjunction of visibility conditions of selections directly owned by this defer group.
+	// ConditionAlwaysTrue (0) means at least one unconditional selection belongs to this defer.
+	DemandConditionID ConditionID
+}
+
+// HasPotentiallyActiveDefers reports whether any defer descriptor is visible,
+// actively deferred, and has active delivery demand under mask.
+func (r *GraphQLDeferResponse) HasPotentiallyActiveDefers(mask ConditionMask) bool {
+	if r == nil || len(r.DeferDescriptors) == 0 {
+		return false
+	}
+	return HasPotentiallyActiveDefers(ComputeEffectiveDeferStates(r.DeferDescriptors, mask))
 }
 
 func (r *GraphQLDeferResponse) QueryPlanString() string {
@@ -113,6 +142,9 @@ type GraphQLResponseInfo struct {
 type AuthorizationCoordinate struct {
 	DataSourceID string
 	Coordinate   GraphCoordinate
+	// ConditionID gates pre-fetch authorization when the protected field is conditional.
+	// ConditionAlwaysTrue (0) means always required.
+	ConditionID ConditionID
 }
 
 type RenameTypeName struct {

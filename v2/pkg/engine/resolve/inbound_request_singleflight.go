@@ -33,10 +33,11 @@ type requestShard struct {
 // so two requests share a flight only when every field matches.
 // Keep it pointer-free (strings are fine): otherwise maphash.Comparable moves it to the heap.
 type inboundRequestKey struct {
-	operationID   uint64
-	variablesHash uint64
-	headersHash   uint64
-	privateID     caching.Digest // zero when the request has no private identity
+	operationID    uint64
+	variablesHash  uint64
+	headersHash    uint64
+	conditionsHash uint64
+	privateID      caching.Digest // zero when the request has no private identity
 }
 
 const defaultRequestSingleFlightShardCount = 8
@@ -109,7 +110,13 @@ func (r *InboundRequestSingleFlight) join(ctx *Context, response *GraphQLRespons
 		return nil, nil, nil
 	}
 
-	key := inboundRequestKey{operationID: ctx.Request.ID, variablesHash: ctx.VariablesHash}
+	key := inboundRequestKey{
+		operationID:   ctx.Request.ID,
+		variablesHash: ctx.VariablesHash,
+	}
+	if ctx.ConditionsEvaluated {
+		key.conditionsHash = ctx.Conditions.HashAll()
+	}
 	if ctx.SubgraphHeadersBuilder != nil {
 		key.headersHash = ctx.SubgraphHeadersBuilder.HashAll()
 	}

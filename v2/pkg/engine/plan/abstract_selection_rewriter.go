@@ -8,6 +8,7 @@ import (
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astnormalization"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 )
 
 var (
@@ -318,7 +319,7 @@ func (r *fieldSelectionRewriter) unionFieldSelectionNeedsRewrite(selectionSetInf
 func (r *fieldSelectionRewriter) rewriteUnionSelection(fieldRef int, fieldInfo selectionSetInfo, unionTypeNames []string) error {
 	newSelectionRefs := make([]int, 0, len(unionTypeNames)+1) // 1 for __typename
 
-	r.flattenFragmentOnUnion(fieldInfo, unionTypeNames, &newSelectionRefs)
+	r.flattenFragmentOnUnion(fieldInfo, unionTypeNames, nil, &newSelectionRefs)
 
 	return r.replaceFieldSelections(fieldRef, newSelectionRefs)
 }
@@ -419,11 +420,11 @@ func (r *fieldSelectionRewriter) rewriteObjectSelection(fieldRef int, fieldInfo 
 	newSelectionRefs := make([]int, 0, 2)
 
 	if fieldInfo.hasFields {
-		newSelectionRefs = append(newSelectionRefs, r.createFragmentSelection(objectTypeName, fieldInfo.fields))
+		newSelectionRefs = append(newSelectionRefs, r.createFragmentSelection(objectTypeName, fieldInfo.fields, nil))
 	}
 
 	// handling of the object type is similar to the union type, so we reuse the same logic
-	r.flattenFragmentOnUnion(fieldInfo, []string{objectTypeName}, &newSelectionRefs)
+	r.flattenFragmentOnUnion(fieldInfo, []string{objectTypeName}, nil, &newSelectionRefs)
 
 	return r.replaceFieldSelections(fieldRef, newSelectionRefs)
 }
@@ -641,6 +642,7 @@ func (r *fieldSelectionRewriter) rewriteInterfaceSelection(fieldRef int, fieldIn
 		fieldInfo,
 		interfaceTypeNames,
 		interfaceTypeNames,
+		nil,
 		&newSelectionRefs,
 	)
 
@@ -656,7 +658,7 @@ func (r *fieldSelectionRewriter) rewriteInterfaceSelection(fieldRef int, fieldIn
 	return r.replaceFieldSelections(fieldRef, newSelectionRefs)
 }
 
-func (r *fieldSelectionRewriter) flattenFragmentOnInterface(selectionSetInfo selectionSetInfo, implementingTypes []string, allowedTypeNames []string, selectionRefs *[]int) {
+func (r *fieldSelectionRewriter) flattenFragmentOnInterface(selectionSetInfo selectionSetInfo, implementingTypes []string, allowedTypeNames []string, directiveRefs []int, selectionRefs *[]int) {
 	allowedImplementingTypes := make([]string, 0, len(implementingTypes))
 	for _, typeName := range implementingTypes {
 		if slices.Contains(allowedTypeNames, typeName) {
@@ -666,19 +668,58 @@ func (r *fieldSelectionRewriter) flattenFragmentOnInterface(selectionSetInfo sel
 
 	if selectionSetInfo.hasFields {
 		for _, typeName := range allowedImplementingTypes {
-			*selectionRefs = append(*selectionRefs, r.createFragmentSelection(typeName, selectionSetInfo.fields))
+			*selectionRefs = append(*selectionRefs, r.createFragmentSelection(typeName, selectionSetInfo.fields, directiveRefs))
 		}
 	}
 
-	r.flattenFragments(selectionSetInfo, allowedImplementingTypes, selectionRefs)
+	r.flattenFragments(selectionSetInfo, allowedImplementingTypes, directiveRefs, selectionRefs)
 }
 
-func (r *fieldSelectionRewriter) flattenFragmentOnUnion(selectionSetInfo selectionSetInfo, allowedTypeNames []string, selectionRefs *[]int) {
-	r.preserveTypeNameSelection(selectionSetInfo, selectionRefs)
-	r.flattenFragments(selectionSetInfo, allowedTypeNames, selectionRefs)
+func (r *fieldSelectionRewriter) flattenFragmentOnUnion(selectionSetInfo selectionSetInfo, allowedTypeNames []string, directiveRefs []int, selectionRefs *[]int) {
+	r.preserveTypeNameSelection(selectionSetInfo, directiveRefs, selectionRefs)
+	r.flattenFragments(selectionSetInfo, allowedTypeNames, directiveRefs, selectionRefs)
 }
 
-func (r *fieldSelectionRewriter) flattenFragments(selectionSetInfo selectionSetInfo, allowedTypeNames []string, selectionRefs *[]int) {
+func (r *fieldSelectionRewriter) filterConditionalDirectiveRefs(refs []int) []int {
+	if len(refs) == 0 {
+		return nil
+	}
+	var out []int
+	for _, ref := range refs {
+		name := r.operation.DirectiveNameBytes(ref)
+		if bytes.Equal(name, literal.SKIP) || bytes.Equal(name, literal.INCLUDE) {
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+func (r *fieldSelectionRewriter) flattenFragments(selectionSetInfo selectionSetInfo, allowedTypeNames []string, parentDirectives []int, selectionRefs *[]int) {
+	// Only router-owned @skip/@include directives are safe to flatten/propagate
+	// across nested inline fragments; forwarding arbitrary non-repeatable custom
+	// directives across flattened fragments would violate directive uniqueness
+	// and location rules.
+	parentCondDirs := r.filterConditionalDirectiveRefs(parentDirectives)
+	combineDirectives := func(extra []int) []int {
+		if len(parentCondDirs) == 0 {
+			return extra
+		}
+		extraCondDirs := r.filterConditionalDirectiveRefs(extra)
+		if len(extra) == 0 {
+			return parentCondDirs
+		}
+		if len(extraCondDirs) == len(extra) {
+			combined := make([]int, 0, len(parentCondDirs)+len(extra))
+			combined = append(combined, parentCondDirs...)
+			combined = append(combined, extra...)
+			return combined
+		}
+		combined := make([]int, 0, len(parentCondDirs)+len(extra))
+		combined = append(combined, parentCondDirs...)
+		combined = append(combined, extra...)
+		return combined
+	}
+
 	for _, inlineFragmentInfo := range selectionSetInfo.inlineFragmentsOnObjects {
 		// for object fragments it is necessary to check if inline fragment type is allowed
 		if !slices.Contains(allowedTypeNames, inlineFragmentInfo.typeName) {
@@ -686,7 +727,7 @@ func (r *fieldSelectionRewriter) flattenFragments(selectionSetInfo selectionSetI
 			continue
 		}
 
-		r.flattenFragmentOnObject(inlineFragmentInfo.selectionSetInfo, inlineFragmentInfo.typeName, selectionRefs)
+		r.flattenFragmentOnObject(inlineFragmentInfo.selectionSetInfo, inlineFragmentInfo.typeName, combineDirectives(inlineFragmentInfo.directiveRefs), selectionRefs)
 	}
 
 	for _, inlineFragmentInfo := range selectionSetInfo.inlineFragmentsOnInterfaces {
@@ -694,34 +735,43 @@ func (r *fieldSelectionRewriter) flattenFragments(selectionSetInfo selectionSetI
 		// in case of interfaces the only thing which is matter is an interception of implementing types
 		// and parent allowed types
 
-		r.flattenFragmentOnInterface(inlineFragmentInfo.selectionSetInfo, inlineFragmentInfo.typeNamesImplementingInterface, allowedTypeNames, selectionRefs)
+		r.flattenFragmentOnInterface(inlineFragmentInfo.selectionSetInfo, inlineFragmentInfo.typeNamesImplementingInterface, allowedTypeNames, combineDirectives(inlineFragmentInfo.directiveRefs), selectionRefs)
 	}
 
 	for _, inlineFragmentInfo := range selectionSetInfo.inlineFragmentsOnUnions {
 		// We do not check if union fragment type not exists in the current datasource
 		// in case of unions the only thing which is matter is an interception of implementing types
 		// and parent allowed types
-		r.flattenFragmentOnUnion(inlineFragmentInfo.selectionSetInfo, allowedTypeNames, selectionRefs)
+		r.flattenFragmentOnUnion(inlineFragmentInfo.selectionSetInfo, allowedTypeNames, combineDirectives(inlineFragmentInfo.directiveRefs), selectionRefs)
 	}
 }
 
-func (r *fieldSelectionRewriter) flattenFragmentOnObject(selectionSetInfo selectionSetInfo, typeName string, selectionRefs *[]int) {
+func (r *fieldSelectionRewriter) flattenFragmentOnObject(selectionSetInfo selectionSetInfo, typeName string, directiveRefs []int, selectionRefs *[]int) {
 	if selectionSetInfo.hasFields {
-		*selectionRefs = append(*selectionRefs, r.createFragmentSelection(typeName, selectionSetInfo.fields))
+		*selectionRefs = append(*selectionRefs, r.createFragmentSelection(typeName, selectionSetInfo.fields, directiveRefs))
 	}
 
+	parentCondDirs := r.filterConditionalDirectiveRefs(directiveRefs)
 	for _, inlineFragmentInfo := range selectionSetInfo.inlineFragmentsOnInterfaces {
 		// We do not check if interface fragment type not exists in the current datasource
 		// in case of interfaces the only thing which is matter is an interception of implementing types
 		// and parent allowed types
 
-		r.flattenFragmentOnInterface(inlineFragmentInfo.selectionSetInfo, inlineFragmentInfo.typeNamesImplementingInterface, []string{typeName}, selectionRefs)
+		combined := parentCondDirs
+		if len(inlineFragmentInfo.directiveRefs) > 0 {
+			combined = append(slices.Clone(parentCondDirs), inlineFragmentInfo.directiveRefs...)
+		}
+		r.flattenFragmentOnInterface(inlineFragmentInfo.selectionSetInfo, inlineFragmentInfo.typeNamesImplementingInterface, []string{typeName}, combined, selectionRefs)
 	}
 
 	for _, inlineFragmentInfo := range selectionSetInfo.inlineFragmentsOnUnions {
 		// We do not check if union fragment type not exists in the current datasource
 		// in case of unions the only thing which is matter is an interception of implementing types
 		// and parent allowed types
-		r.flattenFragmentOnUnion(inlineFragmentInfo.selectionSetInfo, []string{typeName}, selectionRefs)
+		combined := directiveRefs
+		if len(inlineFragmentInfo.directiveRefs) > 0 {
+			combined = append(slices.Clone(directiveRefs), inlineFragmentInfo.directiveRefs...)
+		}
+		r.flattenFragmentOnUnion(inlineFragmentInfo.selectionSetInfo, []string{typeName}, combined, selectionRefs)
 	}
 }

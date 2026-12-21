@@ -22,6 +22,12 @@ var parentDeferIDArgName = []byte("parentDeferId")
 //     preserves the delivery ordering of genuinely-nested defers),
 //   - repairs a stale parent (its defer id no longer exists in the document) to
 //     the nearest enclosing deferred ancestor, or removes it when there is none.
+//
+// DeferPopulateParentIds finalizes parentDeferId attributes on @__defer_internal fields.
+func DeferPopulateParentIds(walker *astvisitor.Walker) {
+	deferPopulateParentIds(walker)
+}
+
 func deferPopulateParentIds(walker *astvisitor.Walker) {
 	visitor := &deferPopulateParentIdsVisitor{Walker: walker}
 	walker.RegisterEnterDocumentVisitor(visitor)

@@ -242,14 +242,33 @@ func (v *requiredFieldsVisitor) effectiveDeferID() int {
 	return v.config.deferInfo.ID
 }
 
-// resolveDeferredAlias decides how to alias a deferred required field.
-// Precondition: v.config.deferInfo != nil && v.isRootLevel().
-//
-// Decision table (using effectiveDeferID as the scope identifier):
-//   - __internal_{fieldName} absent                                                        → addAlias, includeDeferID=false
-//   - __internal_{fieldName} present, same scope                                           → reuseFieldRef
-//   - __internal_{fieldName} present, diff scope, __internal_{effectiveID}_{fieldName} absent  → addAlias, includeDeferID=true
-//   - __internal_{fieldName} present, diff scope, __internal_{effectiveID}_{fieldName} present → reuseFieldRef
+// canReuseDeferredAlias reports whether existingRef is a planner-usable field
+// matching fieldName without arguments and without client-authored directives.
+func (v *requiredFieldsVisitor) canReuseDeferredAlias(existingRef int, fieldName ast.ByteSlice, effectiveID int) bool {
+	if !bytes.Equal(v.config.operation.FieldNameBytes(existingRef), fieldName) {
+		return false
+	}
+	if v.config.operation.FieldHasArguments(existingRef) {
+		return false
+	}
+	// Do not hijack a client-authored conditional field that happens to share an __internal_* alias.
+	if v.fieldHasSkipOrInclude(existingRef) {
+		return false
+	}
+	existingDeferID, _ := v.config.operation.FieldInternalDeferID(existingRef)
+	return existingDeferID == effectiveID
+}
+
+func (v *requiredFieldsVisitor) fieldHasSkipOrInclude(fieldRef int) bool {
+	for _, dirRef := range v.config.operation.Fields[fieldRef].Directives.Refs {
+		name := v.config.operation.DirectiveNameBytes(dirRef)
+		if bytes.Equal(name, literal.SKIP) || bytes.Equal(name, literal.INCLUDE) {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *requiredFieldsVisitor) resolveDeferredAlias(fieldName ast.ByteSlice, selectionSetRef int) deferAliasResult {
 	effectiveID := v.effectiveDeferID()
 
@@ -260,21 +279,21 @@ func (v *requiredFieldsVisitor) resolveDeferredAlias(fieldName ast.ByteSlice, se
 		// no alias yet — create the simple one
 		return deferAliasResult{addAlias: true, reuseFieldRef: ast.InvalidRef}
 	}
-	if existingDeferID, _ := v.config.operation.FieldInternalDeferID(existingRef); existingDeferID == effectiveID {
+	if v.canReuseDeferredAlias(existingRef, fieldName, effectiveID) {
 		// simple alias already belongs to this defer scope — reuse it
 		return deferAliasResult{reuseFieldRef: existingRef}
 	}
 
-	// --- Level 2: simple alias belongs to a different scope ---
+	// --- Level 2: simple alias belongs to a different scope or client alias ---
 	// look for an existing conflict alias __internal_{effectiveID}_{fieldName}
 	conflictAlias := fmt.Appendf(nil, "__internal_%d_%s", effectiveID, fieldName)
 	conflictExists, conflictRef := v.config.operation.SelectionSetHasFieldSelectionWithNameOrAliasBytes(selectionSetRef, conflictAlias)
-	if conflictExists {
+	if conflictExists && v.canReuseDeferredAlias(conflictRef, fieldName, effectiveID) {
 		// conflict alias already exists for this scope — reuse it
 		return deferAliasResult{reuseFieldRef: conflictRef}
 	}
 
-	// no existing conflict alias — create one with the effective ID included
+	// no reusable conflict alias — create a collision-free alias with the effective ID included
 	return deferAliasResult{addAlias: true, includeDeferID: true, reuseFieldRef: ast.InvalidRef}
 }
 
@@ -560,7 +579,8 @@ func (v *requiredFieldsVisitor) addRequiredField(keyFieldRef int, fieldName ast.
 	if addAlias {
 		var fullAliasName []byte
 		if includeDeferIDInAlias && v.config.deferInfo != nil {
-			fullAliasName = fmt.Appendf(nil, "__internal_%d_%s", v.effectiveDeferID(), fieldName)
+			prefix := fmt.Appendf(nil, "__internal_%d_%s", v.effectiveDeferID(), fieldName)
+			fullAliasName = v.resolveCollisionFreeAliasName(selectionSetRef, prefix)
 		} else {
 			fullAliasName = v.resolveRegularFieldAliasName(selectionSetRef, fieldName)
 		}
@@ -609,6 +629,10 @@ func (v *requiredFieldsVisitor) addRequiredField(keyFieldRef int, fieldName ast.
 
 func (v *requiredFieldsVisitor) resolveRegularFieldAliasName(selectionSetRef int, fieldName ast.ByteSlice) []byte {
 	initialAliasName := append([]byte("__internal_"), fieldName...)
+	return v.resolveCollisionFreeAliasName(selectionSetRef, initialAliasName)
+}
+
+func (v *requiredFieldsVisitor) resolveCollisionFreeAliasName(selectionSetRef int, initialAliasName []byte) []byte {
 	fullAliasName := initialAliasName
 
 	counter := int64(0)
@@ -619,7 +643,7 @@ func (v *requiredFieldsVisitor) resolveRegularFieldAliasName(selectionSetRef int
 		}
 
 		counter++
-		fullAliasName = strconv.AppendInt(append(initialAliasName, '_'), counter, 10)
+		fullAliasName = strconv.AppendInt(append(append([]byte(nil), initialAliasName...), '_'), counter, 10)
 	}
 
 	return fullAliasName

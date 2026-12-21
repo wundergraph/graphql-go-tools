@@ -25,6 +25,35 @@ func (m *mergeFields) traverseNode(node resolve.Node) {
 			m.traverseNode(n.Fields[0].Value)
 			return
 		}
+		// Capture original occurrence order before merging if repeated conditional keys
+		// could reorder response keys (e.g. `a @include(if: $x), b, a @include(if: $y)`).
+		type rawOccurrence struct {
+			name            []byte
+			conditionID     resolve.ConditionID
+			onTypeNames     [][]byte
+			parentTypeNames [][]resolve.ParentOnTypeNames
+			deferID         int
+			sourceOrder     int
+		}
+		var rawOccurrences []rawOccurrence
+		if m.needsFieldOrder(n.Fields) {
+			rawOccurrences = make([]rawOccurrence, 0, len(n.Fields))
+			for _, f := range n.Fields {
+				var deferID int
+				if f.Defer != nil {
+					deferID = f.Defer.DeferID
+				}
+				rawOccurrences = append(rawOccurrences, rawOccurrence{
+					name:            f.Name,
+					conditionID:     f.ConditionID,
+					onTypeNames:     f.OnTypeNames,
+					parentTypeNames: f.ParentOnTypeNames,
+					deferID:         deferID,
+					sourceOrder:     f.SourceOrder,
+				})
+			}
+		}
+
 		for i := 0; i < len(n.Fields); i++ {
 			// 1. duplicate fields with multiple onTypeNames so they can be merged
 			if len(n.Fields[i].OnTypeNames) >= 1 {
@@ -42,7 +71,7 @@ func (m *mergeFields) traverseNode(node resolve.Node) {
 			m.propagateParentTypeNames(n.Fields[i])
 		}
 		// 3. merge fields without onTypeNames "over" fields with onTypeNames
-		// A field without onTypeNames always resolves, so the merged field keeps no type condition.
+		// A field without onTypeNames always resolves (when unconditional), so the merged field keeps no type condition.
 		// For objects, the children of the conditional field move into the unconditional one.
 		for i := 0; i < len(n.Fields); i++ {
 			if n.Fields[i].OnTypeNames != nil {
@@ -78,6 +107,69 @@ func (m *mergeFields) traverseNode(node resolve.Node) {
 				}
 			}
 		}
+		if len(rawOccurrences) > 0 {
+			// Restore original document source order when all occurrences carry
+			// planner-recorded SourceOrder (so planner rewrites cannot scramble
+			// first-active response key order).
+			allHaveSourceOrder := true
+			for _, occ := range rawOccurrences {
+				if occ.sourceOrder == 0 {
+					allHaveSourceOrder = false
+					break
+				}
+			}
+			if allHaveSourceOrder {
+				slices.SortStableFunc(rawOccurrences, func(a, b rawOccurrence) int {
+					return a.sourceOrder - b.sourceOrder
+				})
+			}
+			order := make([]resolve.FieldOccurrence, 0, len(rawOccurrences))
+			for _, occ := range rawOccurrences {
+				matched := false
+				for idx, f := range n.Fields {
+					if !bytes.Equal(f.Name, occ.name) {
+						continue
+					}
+					if f.OnTypeNames != nil && !m.onTypeNamesOverlap(f.OnTypeNames, occ.onTypeNames) {
+						continue
+					}
+					// Preserve the original occurrence's type restriction (not widened f.OnTypeNames)
+					// so a typed conditional branch cannot claim first-active order on other types.
+					occTypes := occ.onTypeNames
+					if occTypes == nil {
+						occTypes = f.OnTypeNames
+					}
+					order = append(order, resolve.FieldOccurrence{
+						FieldIndex:      idx,
+						ConditionID:     occ.conditionID,
+						OnTypeNames:     occTypes,
+						ParentTypeNames: occ.parentTypeNames,
+						DeferID:         occ.deferID,
+					})
+					matched = true
+					if f.OnTypeNames == nil {
+						break
+					}
+				}
+				if !matched {
+					for idx, f := range n.Fields {
+						if bytes.Equal(f.Name, occ.name) {
+							order = append(order, resolve.FieldOccurrence{
+								FieldIndex:      idx,
+								ConditionID:     occ.conditionID,
+								OnTypeNames:     occ.onTypeNames,
+								ParentTypeNames: occ.parentTypeNames,
+								DeferID:         occ.deferID,
+							})
+							break
+						}
+					}
+				}
+			}
+			if len(order) > 0 {
+				n.FieldOrder = order
+			}
+		}
 		for i := 0; i < len(n.Fields); i++ {
 			m.traverseNode(n.Fields[i].Value)
 		}
@@ -86,9 +178,10 @@ func (m *mergeFields) traverseNode(node resolve.Node) {
 	}
 }
 
-// mergeTypeConditions ORs the type conditions of right into left.
-// A field without any condition always renders, so it clears the merged conditions.
-// Groups that differ at one depth only fold into one group, which keeps the common case at one group.
+// mergeTypeConditions ORs the type conditions (and compiled symbolic conditions)
+// of right into left. When either side carries a symbolic ConditionID or
+// SelectionGuards, multi-depth type conditions and symbolic conditions stay
+// paired inside SelectionGuards so branches never cross-pollinate.
 func (m *mergeFields) mergeTypeConditions(left, right *resolve.Field) {
 	if m.unconditional(left) {
 		return
@@ -96,27 +189,171 @@ func (m *mergeFields) mergeTypeConditions(left, right *resolve.Field) {
 	if m.unconditional(right) {
 		left.OnTypeNames = nil
 		left.ParentOnTypeNames = nil
+		left.ConditionID = resolve.ConditionAlwaysTrue
+		left.SelectionGuards = nil
+		left.Defer = nil
 		return
 	}
-	// Different onTypeNames cannot stay on the merged field, so they move into the groups as depth 0.
+
+	var leftDeferID, rightDeferID int
+	if left.Defer != nil {
+		leftDeferID = left.Defer.DeferID
+	}
+	if right.Defer != nil {
+		rightDeferID = right.Defer.DeferID
+	}
+
+	hasSymbolic := left.ConditionID != resolve.ConditionAlwaysTrue ||
+		right.ConditionID != resolve.ConditionAlwaysTrue ||
+		len(left.SelectionGuards) > 0 ||
+		len(right.SelectionGuards) > 0 ||
+		leftDeferID != rightDeferID
+
+	// Fast path for non-conditional fields with identical defer ownership:
+	// preserve exact legacy ParentOnTypeNames folding.
+	if !hasSymbolic {
+		// Different onTypeNames cannot stay on the merged field, so they move into the groups as depth 0.
+		foldOwnTypes := !m.sameOnTypeNames(left.OnTypeNames, right.OnTypeNames)
+		groups := append(m.conditionGroups(left, foldOwnTypes), m.conditionGroups(right, foldOwnTypes)...)
+		if foldOwnTypes {
+			left.OnTypeNames = nil
+		}
+		left.ParentOnTypeNames = nil
+		for _, group := range groups {
+			if len(group) == 0 {
+				// One path has no parent condition, so the merged field has none.
+				left.ParentOnTypeNames = nil
+				return
+			}
+			left.ParentOnTypeNames = m.addConditionGroup(left.ParentOnTypeNames, group)
+		}
+		return
+	}
+
+	// Paired SelectionGuards path for conditional or mixed-defer fields.
 	foldOwnTypes := !m.sameOnTypeNames(left.OnTypeNames, right.OnTypeNames)
-	groups := append(m.conditionGroups(left, foldOwnTypes), m.conditionGroups(right, foldOwnTypes)...)
+	leftGuards := m.fieldSelectionGuards(left, foldOwnTypes)
+	rightGuards := m.fieldSelectionGuards(right, foldOwnTypes)
 	if foldOwnTypes {
 		left.OnTypeNames = nil
 	}
 	left.ParentOnTypeNames = nil
-	for _, group := range groups {
-		if len(group) == 0 {
-			// One path has no parent condition, so the merged field has none.
-			left.ParentOnTypeNames = nil
+	left.ConditionID = resolve.ConditionAlwaysTrue
+	merged := leftGuards
+	for _, g := range rightGuards {
+		merged = m.appendUniqueSelectionGuard(merged, g)
+	}
+	// Only an unconditional INITIAL-delivery guard (DeferID == 0) dominates all
+	// other branches; an unconditional deferred guard must keep SelectionGuards
+	// intact so defer delivery ownership is preserved.
+	for _, g := range merged {
+		if len(g.ParentTypeConditions) == 0 && g.ConditionID == resolve.ConditionAlwaysTrue && g.DeferID == 0 {
+			left.SelectionGuards = nil
+			left.Defer = nil
 			return
 		}
-		left.ParentOnTypeNames = m.addConditionGroup(left.ParentOnTypeNames, group)
 	}
+	left.SelectionGuards = merged
 }
 
 func (m *mergeFields) unconditional(field *resolve.Field) bool {
-	return field.OnTypeNames == nil && len(field.ParentOnTypeNames) == 0
+	return field.OnTypeNames == nil &&
+		len(field.ParentOnTypeNames) == 0 &&
+		field.ConditionID == resolve.ConditionAlwaysTrue &&
+		len(field.SelectionGuards) == 0 &&
+		field.Defer == nil
+}
+
+func (m *mergeFields) needsFieldOrder(fields []*resolve.Field) bool {
+	if len(fields) < 3 {
+		return false
+	}
+	for i := 0; i < len(fields); i++ {
+		fi := fields[i]
+		for j := i + 2; j < len(fields); j++ {
+			fj := fields[j]
+			if !bytes.Equal(fi.Name, fj.Name) {
+				continue
+			}
+			// Only fields that will actually merge (same or untyped OnTypeNames)
+			// and have at least one symbolic condition can reorder response keys.
+			if fi.OnTypeNames != nil && fj.OnTypeNames != nil && !m.onTypeNamesOverlap(fi.OnTypeNames, fj.OnTypeNames) {
+				continue
+			}
+			if fi.ConditionID != resolve.ConditionAlwaysTrue ||
+				fj.ConditionID != resolve.ConditionAlwaysTrue ||
+				len(fi.SelectionGuards) > 0 || len(fj.SelectionGuards) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *mergeFields) onTypeNamesOverlap(a, b [][]byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	for _, x := range a {
+		for _, y := range b {
+			if bytes.Equal(x, y) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *mergeFields) fieldSelectionGuards(field *resolve.Field, foldOwnTypes bool) []resolve.SelectionGuard {
+	var deferID int
+	if field.Defer != nil {
+		deferID = field.Defer.DeferID
+	}
+	if len(field.SelectionGuards) > 0 {
+		out := make([]resolve.SelectionGuard, len(field.SelectionGuards))
+		for i, g := range field.SelectionGuards {
+			pts := slices.Clone(g.ParentTypeConditions)
+			if foldOwnTypes && field.OnTypeNames != nil {
+				pts = append(pts, resolve.ParentOnTypeNames{Depth: 0, Names: field.OnTypeNames})
+			}
+			out[i] = resolve.SelectionGuard{
+				ParentTypeConditions: pts,
+				ConditionID:          g.ConditionID,
+				DeferID:              g.DeferID,
+			}
+		}
+		return out
+	}
+	groups := m.conditionGroups(field, foldOwnTypes)
+	out := make([]resolve.SelectionGuard, len(groups))
+	for i, group := range groups {
+		out[i] = resolve.SelectionGuard{
+			ParentTypeConditions: group,
+			ConditionID:          field.ConditionID,
+			DeferID:              deferID,
+		}
+	}
+	return out
+}
+
+func (m *mergeFields) appendUniqueSelectionGuard(guards []resolve.SelectionGuard, candidate resolve.SelectionGuard) []resolve.SelectionGuard {
+	for _, existing := range guards {
+		if existing.ConditionID == candidate.ConditionID && existing.DeferID == candidate.DeferID &&
+			len(existing.ParentTypeConditions) == len(candidate.ParentTypeConditions) {
+			same := true
+			for i := range existing.ParentTypeConditions {
+				if existing.ParentTypeConditions[i].Depth != candidate.ParentTypeConditions[i].Depth ||
+					!m.sameOnTypeNames(existing.ParentTypeConditions[i].Names, candidate.ParentTypeConditions[i].Names) {
+					same = false
+					break
+				}
+			}
+			if same {
+				return guards
+			}
+		}
+	}
+	return append(guards, candidate)
 }
 
 // conditionGroups returns the parent type condition groups of a field.
@@ -262,8 +499,15 @@ func (m *mergeFields) setParentTypeNames(field *resolve.Field, typeNames [][]byt
 	}
 }
 
-// appendConditionToGroups ANDs condition into every group of the field.
+// appendConditionToGroups ANDs condition into every group (and every paired
+// SelectionGuard) of the field.
 func (m *mergeFields) appendConditionToGroups(field *resolve.Field, condition resolve.ParentOnTypeNames) {
+	if len(field.SelectionGuards) > 0 {
+		for i := range field.SelectionGuards {
+			field.SelectionGuards[i].ParentTypeConditions = append(field.SelectionGuards[i].ParentTypeConditions, condition)
+		}
+		return
+	}
 	if len(field.ParentOnTypeNames) == 0 {
 		field.ParentOnTypeNames = [][]resolve.ParentOnTypeNames{{condition}}
 		return

@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
 )
 
 // FederationMetaData is the federation configuration of a single data source (subgraph).
@@ -227,6 +228,8 @@ type FederationFieldConfiguration struct {
 	parsedSelectionSet     *ast.Document
 	RemappedPaths          map[string]string
 	RequiredFieldArguments []RequiredFieldArgumentInfo
+	// ConditionID gates inclusion of optional @requires fields in entity representations.
+	ConditionID resolve.ConditionID
 }
 
 type RequiredFieldArgumentInfo struct {

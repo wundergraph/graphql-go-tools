@@ -369,7 +369,15 @@ func (g *GraphQLVariableResolveRenderer) RenderVariable(ctx context.Context, dat
 func (g *GraphQLVariableResolveRenderer) RenderVariableWithArena(ctx context.Context, dataArena arena.Arena, data *astjson.Value, out io.Writer) error {
 	r := g.getResolvable()
 	r.astjsonArena = dataArena
-	defer g.putResolvable(r)
+	if mask, ok := ConditionsFromContext(ctx); ok {
+		r.representationConditions = mask
+		r.hasRepresentationConditions = true
+	}
+	defer func() {
+		r.representationConditions = ConditionMask{}
+		r.hasRepresentationConditions = false
+		g.putResolvable(r)
+	}()
 
 	// make depth 1 to not render as the root object fields - we need braces
 	r.depth = 1

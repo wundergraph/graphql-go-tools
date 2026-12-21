@@ -140,6 +140,15 @@ type processorOptions struct {
 	disableCollectAuthorizationCoordinates bool
 	enableMultiFetch                       bool
 	enableScheduleFetches                  bool
+	enableConditionalPlanning              bool
+}
+
+// EnableConditionalPlanning configures postprocessing stages (MultiFetch,
+// deduplication) for conditional-planning mode.
+func EnableConditionalPlanning() ProcessorOption {
+	return func(o *processorOptions) {
+		o.enableConditionalPlanning = true
+	}
 }
 
 // EnableScheduleFetches activates the nested schedule-tree scheduler.
@@ -249,14 +258,16 @@ func NewProcessor(options ...ProcessorOption) *Processor {
 				disable: opts.disableRewriteOpNames,
 			},
 			dedupe: &deduplicateSingleFetches{
-				disable: opts.disableDeduplicateSingleFetches,
+				disable:                   opts.disableDeduplicateSingleFetches,
+				enableConditionalPlanning: opts.enableConditionalPlanning,
 			},
 			// this must go first, as we need to deduplicate fetches so that subsequent processors can work correctly
 			addMissingNestedDependencies: &addMissingNestedDependencies{
 				disable: opts.disableAddMissingNestedDependencies,
 			},
 			createMultiFetch: &createMultiFetch{
-				disable: !enableMultiFetch,
+				disable:                   !enableMultiFetch,
+				enableConditionalPlanning: opts.enableConditionalPlanning,
 			},
 			renderSubgraphInputs: &renderSubgraphInputs{
 				disableRewriteOpNames: opts.disableRewriteOpNames,
@@ -289,11 +300,25 @@ func NewProcessor(options ...ProcessorOption) *Processor {
 	}
 }
 
+// ProcessWithError runs Process and returns any fatal postprocessing error
+// (such as Tier 2 SubgraphQueryTemplate admission failure or post-demand gRPC
+// compilation failure) so callers reject and never cache failed plans.
+func (p *Processor) ProcessWithError(pre plan.Plan) error {
+	p.Process(pre)
+	return p.Err()
+}
+
+// Err returns any fatal error recorded during the most recent Process call.
+func (p *Processor) Err() error {
+	return p.fetchTreeProcessors.renderSubgraphInputs.err
+}
+
 // Process takes a raw query plan and optimizes it by deduplicating fetches,
 // ordering them correctly by dependencies, and resolving any templated inputs.
 // It groups already-ordered fetches into parallel execution batches
 // when they have the same dependency requirements satisfied.
 func (p *Processor) Process(pre plan.Plan) {
+	p.fetchTreeProcessors.renderSubgraphInputs.err = nil
 	switch t := pre.(type) {
 	case *plan.SynchronousResponsePlan:
 		p.responseTreeProcessors.mergeFields.Process(t.Response.Data)
@@ -311,6 +336,13 @@ func (p *Processor) Process(pre plan.Plan) {
 		// extract deferred fetches into their own fetch trees while the tree is
 		// still flat, so each group is organized (and merged) independently.
 		p.extractDeferFetches.Process(t)
+
+		// In conditional planning mode, absorb eligible same-subgraph non-entity
+		// deferred fetches into ancestor scope fetches so runtime promotion
+		// (@defer(if: false)) executes in 1 upstream request (0 extra fetches).
+		if p.fetchTreeProcessors.dedupe.enableConditionalPlanning {
+			absorbSameSubgraphPromotedDefers(t.Response)
+		}
 
 		// process the initial response fetch tree
 		p.fetchTreeProcessors.organizeFetchTree(t.Response.Response.Fetches)

@@ -49,15 +49,31 @@ func (a *FieldAuthorization) authorizePreFetch(response *GraphQLResponse) error 
 		return nil
 	}
 
+	mask := a.ctx.Conditions
+	if !a.ctx.ConditionsEvaluated {
+		mask = ConstantOnlyConditionMask()
+	}
+
 	coordinateIndex := make(map[GraphCoordinate]int, len(response.Info.AuthorizationCoordinates))
 	coordinates := make([]GraphCoordinate, 0, len(response.Info.AuthorizationCoordinates))
 	for i := range response.Info.AuthorizationCoordinates {
-		coordinate := response.Info.AuthorizationCoordinates[i].Coordinate
+		authCoord := response.Info.AuthorizationCoordinates[i]
+		if authCoord.ConditionID != ConditionAlwaysTrue {
+			// Fail closed at authorization boundaries: if a condition ID is out of
+			// range or malformed, enforce authorization rather than silently skipping it.
+			if active, evalErr := mask.EvalChecked(authCoord.ConditionID); evalErr == nil && !active {
+				continue
+			}
+		}
+		coordinate := authCoord.Coordinate
 		if _, exists := coordinateIndex[coordinate]; exists {
 			continue
 		}
 		coordinateIndex[coordinate] = len(coordinates)
 		coordinates = append(coordinates, coordinate)
+	}
+	if len(coordinates) == 0 {
+		return nil
 	}
 	decisions, err := a.ctx.preFetchFieldAuthorizer.AuthorizeFields(a.ctx, coordinates)
 	if err != nil {
@@ -68,6 +84,11 @@ func (a *FieldAuthorization) authorizePreFetch(response *GraphQLResponse) error 
 	}
 	for i := range response.Info.AuthorizationCoordinates {
 		authCoordinate := response.Info.AuthorizationCoordinates[i]
+		if authCoordinate.ConditionID != ConditionAlwaysTrue {
+			if active, evalErr := mask.EvalChecked(authCoordinate.ConditionID); evalErr == nil && !active {
+				continue
+			}
+		}
 		decision := decisions[coordinateIndex[authCoordinate.Coordinate]]
 		if decision.Allowed {
 			a.seedAllow(authCoordinate.DataSourceID, authCoordinate.Coordinate)

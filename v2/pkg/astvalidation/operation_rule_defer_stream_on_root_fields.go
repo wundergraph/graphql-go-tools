@@ -13,9 +13,22 @@ import (
 // In a subscription the rule also rejects a nested directive that the if argument enables.
 // Run the rule as a prevalidation rule, because normalization removes a disabled @defer before full validation.
 func DeferStreamOnValidOperations() Rule {
+	return deferStreamOnValidOperations(false)
+}
+
+// DeferStreamOnValidOperationsSymbolic behaves like DeferStreamOnValidOperations without
+// evaluating runtime variable values on nested subscription directives, so normalization
+// stays independent of conditional variables. Nested subscription directives with variable
+// `if` arguments are validated at runtime after condition evaluation.
+func DeferStreamOnValidOperationsSymbolic() Rule {
+	return deferStreamOnValidOperations(true)
+}
+
+func deferStreamOnValidOperations(ignoreVariableValues bool) Rule {
 	return func(walker *astvisitor.Walker) {
 		visitor := deferStreamOnValidOpsVisitor{
-			Walker: walker,
+			Walker:               walker,
+			ignoreVariableValues: ignoreVariableValues,
 		}
 		walker.RegisterEnterDocumentVisitor(&visitor)
 		walker.RegisterEnterOperationVisitor(&visitor)
@@ -29,6 +42,7 @@ type deferStreamOnValidOpsVisitor struct {
 	operation, definition *ast.Document
 	currentOperationType  ast.OperationType
 	currentOperationRef   int
+	ignoreVariableValues  bool
 }
 
 func (d *deferStreamOnValidOpsVisitor) EnterDocument(operation, definition *ast.Document) {
@@ -77,12 +91,63 @@ func (d *deferStreamOnValidOpsVisitor) EnterDirective(ref int) {
 
 	if d.isRootSelection(d.definition.Index.SubscriptionTypeName) ||
 		(d.currentOperationType == ast.OperationTypeSubscription &&
-			d.operation.CoerceIfArgument(ref, d.currentOperationRef) == ast.IfArgumentTrue) {
+			d.isNestedSubscriptionDeferEnabled(ref, directiveName)) {
 		d.StopWithExternalErr(operationreport.ErrDeferStreamDirectiveNotAllowedOnSubs(
 			directiveName,
 			directivePosition,
 		))
 	}
+}
+
+func (d *deferStreamOnValidOpsVisitor) isNestedSubscriptionDeferEnabled(directiveRef int, directiveName ast.ByteSlice) bool {
+	// Only postpone runtime variable checks for @defer (never for @stream,
+	// which is not handled by runtime defer evaluation).
+	if !d.ignoreVariableValues || bytes.Equal(directiveName, literal.STREAM) {
+		return d.operation.CoerceIfArgument(directiveRef, d.currentOperationRef) == ast.IfArgumentTrue
+	}
+	// If any enclosing ancestor selection carries @skip/@include, visibility is
+	// variable-dependent and the planner compiles visibility && deferIf into
+	// SubscriptionDeferConditions for exact runtime rejection.
+	if d.hasConditionalAncestor() {
+		return false
+	}
+	ifValue, hasIf := d.operation.DirectiveArgumentValueByName(directiveRef, literal.IF)
+	if !hasIf {
+		return true
+	}
+	if ifValue.Kind == ast.ValueKindBoolean {
+		return bool(d.operation.BooleanValue(ifValue.Ref))
+	}
+	// Variables and invalid literals are handled during variable/runtime validation,
+	// keeping variable-independent normalization deterministic.
+	return false
+}
+
+func (d *deferStreamOnValidOpsVisitor) hasConditionalAncestor() bool {
+	for _, anc := range d.Ancestors {
+		var dirs ast.DirectiveList
+		switch anc.Kind {
+		case ast.NodeKindField:
+			if !d.operation.Fields[anc.Ref].HasDirectives {
+				continue
+			}
+			dirs = d.operation.Fields[anc.Ref].Directives
+		case ast.NodeKindInlineFragment:
+			if !d.operation.InlineFragments[anc.Ref].HasDirectives {
+				continue
+			}
+			dirs = d.operation.InlineFragments[anc.Ref].Directives
+		default:
+			continue
+		}
+		for _, dirRef := range dirs.Refs {
+			name := d.operation.DirectiveNameBytes(dirRef)
+			if bytes.Equal(name, literal.SKIP) || bytes.Equal(name, literal.INCLUDE) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isRootSelection reports whether the parent type of the directive location is the root type.

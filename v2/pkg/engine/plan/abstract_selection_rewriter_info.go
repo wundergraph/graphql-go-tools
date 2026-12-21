@@ -42,6 +42,7 @@ type inlineFragmentSelection struct {
 	selectionRef       int
 	typeName           string
 	hasDirectives      bool
+	directiveRefs      []int
 	definitionNodeKind ast.NodeKind
 	definitionNodeRef  int
 	selectionSetInfo   selectionSetInfo
@@ -122,6 +123,10 @@ func (r *fieldSelectionRewriter) collectInlineFragmentInformation(
 	}
 
 	hasDirectives := r.operation.InlineFragmentHasDirectives(inlineFragmentRef)
+	var directiveRefs []int
+	if hasDirectives {
+		directiveRefs = append(directiveRefs, r.operation.InlineFragments[inlineFragmentRef].Directives.Refs...)
+	}
 
 	// Note: We are getting inline fragment type from the FEDERATED graph definition,
 	// because it could be absent in the current SUBGRAPH document
@@ -139,6 +144,7 @@ func (r *fieldSelectionRewriter) collectInlineFragmentInformation(
 		selectionRef:       inlineFragmentSelectionRef,
 		typeName:           typeCondition,
 		hasDirectives:      hasDirectives,
+		directiveRefs:      directiveRefs,
 		definitionNodeKind: definitionNode.Kind,
 		definitionNodeRef:  definitionNode.Ref,
 		selectionSetInfo:   selectionSetInfo,
