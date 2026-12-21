@@ -32,7 +32,7 @@ func runBothNativeAndFrozen(t *testing.T, opts ResolvableOptions, ctx *Context, 
 	var nativeBuf bytes.Buffer
 	require.NoError(t, nativeRes.Resolve(ctx.Context(), root, nil, &nativeBuf))
 
-	frozen, err := FreezeObject(root, FreezeOptions{ROM: rom, KeepAllFieldInfo: keepAllFieldInfo})
+	frozen, err := FreezeObject(root, FreezeOptions{ROM: rom})
 	require.NoError(t, err)
 	require.NotNil(t, frozen)
 
@@ -216,14 +216,14 @@ func TestFrozenResponseRetainsFieldInfoForCustomFieldValueRenderer(t *testing.T)
 		},
 	}
 
-	frozen, err := FreezeObject(root, FreezeOptions{KeepAllFieldInfo: false})
+	frozen, err := FreezeObject(root, FreezeOptions{})
 	require.NoError(t, err)
 	require.Len(t, frozen.Fields, 2)
 	require.Len(t, frozen.FieldInfos, 2, "all fields with Info must keep Name/Type/ParentType for custom FieldValueRenderer")
 	assert.Equal(t, "email", frozen.Str(frozen.FieldInfos[0].Name))
 	assert.Equal(t, "User", frozen.Str(frozen.FieldInfos[0].ExactParentTypeName))
 	assert.Equal(t, "String", frozen.Str(frozen.FieldInfos[0].NamedType))
-	assert.Equal(t, StrRef{}, frozen.FieldInfos[0].DataSourceID, "non-auth field omits DataSourceID when KeepAllFieldInfo=false")
+	assert.Equal(t, StrRef{}, frozen.FieldInfos[0].DataSourceID, "non-auth field omits DataSourceID")
 	assert.Equal(t, "s1", frozen.Str(frozen.FieldInfos[1].DataSourceID))
 
 	// Verify a masking FieldValueRenderer receives identical metadata on native vs frozen,

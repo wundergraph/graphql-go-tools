@@ -246,60 +246,54 @@ func TestCompactCostCalculatorSaturatesEstimatedAndActualListCosts(t *testing.T)
 func TestCompactCostCalculatorMatchesNativeFloatingPointCancellationOrder(t *testing.T) {
 	t.Parallel()
 
-	build := func() *CostCalculator {
-		root := &CostTreeNode{fieldCoords: costTreeRootNodeCoords}
-		items := &CostTreeNode{
-			parent:           root,
-			fieldCoords:      FieldCoordinate{TypeName: "Query", FieldName: "items"},
-			fieldTypeName:    "Item",
-			fieldPath:        "Query.items",
-			returnsListType:  true,
-			dataSourceHashes: []DSHash{1},
-			arguments: map[string]ArgumentInfo{
-				"first": {typeName: "Int", isSimple: true, hasVariable: true, varName: "n"},
-			},
-		}
-		idField := &CostTreeNode{
-			parent:            items,
-			fieldCoords:       FieldCoordinate{TypeName: "Item", FieldName: "id"},
-			fieldTypeName:     "ID",
-			fieldPath:         "Query.items.id",
-			returnsSimpleType: true,
-			dataSourceHashes:  []DSHash{1},
-		}
-		items.children = []*CostTreeNode{idField}
-		root.children = []*CostTreeNode{items}
+	root := &CostTreeNode{fieldCoords: costTreeRootNodeCoords}
+	items := &CostTreeNode{
+		parent:           root,
+		fieldCoords:      FieldCoordinate{TypeName: "Query", FieldName: "items"},
+		fieldTypeName:    "Item",
+		fieldPath:        "Query.items",
+		returnsListType:  true,
+		dataSourceHashes: []DSHash{1},
+		arguments: map[string]ArgumentInfo{
+			"first": {typeName: "Int", isSimple: true, hasVariable: true, varName: "n"},
+		},
+	}
+	idField := &CostTreeNode{
+		parent:            items,
+		fieldCoords:       FieldCoordinate{TypeName: "Item", FieldName: "id"},
+		fieldTypeName:     "ID",
+		fieldPath:         "Query.items.id",
+		returnsSimpleType: true,
+		dataSourceHashes:  []DSHash{1},
+	}
+	items.children = []*CostTreeNode{idField}
+	root.children = []*CostTreeNode{items}
 
-		return &CostCalculator{
-			tree:            root,
-			defaultListSize: 10,
-			costConfigs: map[DSHash]*DataSourceCostConfig{
-				1: {
-					Weights: map[FieldCoordinate]*FieldCost{
-						{TypeName: "Query", FieldName: "items"}: {
-							Weight:          -(1 << 30),
-							HasWeight:       true,
-							ArgumentWeights: map[string]int{"first": 32},
-						},
-						{TypeName: "Item", FieldName: "id"}: {
-							Weight:    1 << 30,
-							HasWeight: true,
-						},
+	calc := &CostCalculator{
+		tree:            root,
+		defaultListSize: 10,
+		costConfigs: map[DSHash]*DataSourceCostConfig{
+			1: {
+				Weights: map[FieldCoordinate]*FieldCost{
+					{TypeName: "Query", FieldName: "items"}: {
+						Weight:          -(1 << 30),
+						HasWeight:       true,
+						ArgumentWeights: map[string]int{"first": 32},
 					},
-					ListSizes: map[FieldCoordinate]*FieldListSize{
-						{TypeName: "Query", FieldName: "items"}: {
-							SlicingArguments: []string{"first"},
-						},
+					{TypeName: "Item", FieldName: "id"}: {
+						Weight:    1 << 30,
+						HasWeight: true,
+					},
+				},
+				ListSizes: map[FieldCoordinate]*FieldListSize{
+					{TypeName: "Query", FieldName: "items"}: {
+						SlicingArguments: []string{"first"},
 					},
 				},
 			},
-		}
+		},
 	}
-
-	native := build()
-	compact := build()
-	compact.Compact(compact.costConfigs, nil)
+	calc.Compact(calc.costConfigs, nil)
 	vars := makeVariablesView(t, `{"n":1073741824}`)
-	assert.Equal(t, 32, native.EstimateCost(vars))
-	assert.Equal(t, native.EstimateCost(vars), compact.EstimateCost(vars))
+	assert.Equal(t, 32, calc.EstimateCost(vars))
 }

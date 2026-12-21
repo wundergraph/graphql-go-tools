@@ -638,8 +638,13 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 		resolvable.currentDefer = nil
 		resolvable.deferDescriptors = response.DeferDescriptors
 
+		frozen, err := response.Response.resolvedFrozen()
+		if err != nil {
+			return nil, err
+		}
+
 		// render initial response
-		err = resolvable.ResolveResponse(ctx.ctx, response.Response, writer)
+		err = resolvable.ResolveFrozen(ctx.ctx, frozen, response.Response.Fetches, writer)
 		if err != nil {
 			// Nothing has been committed to the wire yet (the writer only buffers
 			// until Flush), so return the error for the router to format as a
@@ -677,6 +682,7 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 				outstanding := int64(len(liveTop))
 				dc := &deferContext{
 					response:   response,
+					frozen:     frozen,
 					info:       response.Response.Info,
 					db:         db,
 					resolvable: resolvable,
@@ -698,6 +704,7 @@ func (r *Resolver) ResolveGraphQLDeferResponse(ctx *Context, response *GraphQLDe
 // parallel branch) and is passed as its own arg.
 type deferContext struct {
 	response   *GraphQLDeferResponse
+	frozen     *FrozenResponse
 	info       *GraphQLResponseInfo
 	db         *DataBuffer
 	resolvable *Resolvable
@@ -763,13 +770,7 @@ func (r *Resolver) resolveDeferSingle(dc *deferContext, ctx *Context, group *Def
 
 	descriptor := dc.resolvable.deferDescriptors[group.DeferID]
 	dc.resolvable.currentDefer = &descriptor
-	var liveChildren map[int]DeferDescriptor
-	var err error
-	if dc.response.Response.Data == nil && dc.response.Response.frozen != nil {
-		liveChildren, err = dc.resolvable.ResolveFrozenDeferBatch(dc.response.Response.frozen, dc.writer, outstanding)
-	} else {
-		liveChildren, err = dc.resolvable.ResolveDeferBatch(dc.response.Response.Data, dc.writer, outstanding)
-	}
+	liveChildren, err := dc.resolvable.ResolveFrozenDeferBatch(dc.frozen, dc.writer, outstanding)
 	if err != nil {
 		return nil, err
 	}
@@ -850,30 +851,17 @@ func (r *Resolver) authorizeSubscriptionPreFetch(ctx *Context, response *GraphQL
 	if response == nil {
 		return nil, false, nil
 	}
-	var coordinate GraphCoordinate
-	if response.Data != nil {
-		if len(response.Data.Fields) == 0 {
-			return nil, false, nil
-		}
-		rootField := response.Data.Fields[0]
-		if rootField.Info == nil || !rootField.Info.HasAuthorizationRule || len(rootField.Info.Source.IDs) == 0 {
-			return nil, false, nil
-		}
-		coordinate = GraphCoordinate{
-			TypeName:  rootField.Info.ExactParentTypeName,
-			FieldName: rootField.Info.Name,
-		}
-	} else if response.frozen != nil {
-		fi := response.frozen.RootFirstFieldInfo()
-		if fi == nil || fi.Flags&frozenFieldInfoHasAuthRule == 0 || fi.Flags&frozenFieldInfoHasSourceID == 0 {
-			return nil, false, nil
-		}
-		coordinate = GraphCoordinate{
-			TypeName:  response.frozen.Str(fi.ExactParentTypeName),
-			FieldName: response.frozen.Str(fi.Name),
-		}
-	} else {
+	frozen, err := response.resolvedFrozen()
+	if err != nil {
+		return nil, false, err
+	}
+	fi := frozen.RootFirstFieldInfo()
+	if fi == nil || fi.Flags&frozenFieldInfoHasAuthRule == 0 || fi.Flags&frozenFieldInfoHasSourceID == 0 {
 		return nil, false, nil
+	}
+	coordinate := GraphCoordinate{
+		TypeName:  frozen.Str(fi.ExactParentTypeName),
+		FieldName: frozen.Str(fi.Name),
 	}
 	decisions, err := ctx.preFetchFieldAuthorizer.AuthorizeFields(ctx, []GraphCoordinate{coordinate})
 	if err != nil {
@@ -986,6 +974,7 @@ func (t *trigger) filterSubscription(id SubscriptionIdentifier, data []byte) (*s
 type subscriptionState struct {
 	triggerID uint64
 	resolve   *GraphQLSubscription
+	frozen    *FrozenResponse
 	ctx       *Context
 	writer    SubscriptionResponseWriter
 	id        SubscriptionIdentifier
@@ -1148,7 +1137,7 @@ func (r *Resolver) executeSubscriptionUpdate(resolveCtx *Context, sub *subscript
 	}
 	resolvable.skipValueCompletion = loader.skipValueCompletion
 
-	if err := resolvable.ResolveResponse(resolveCtx.ctx, sub.resolve.Response, sub.writer); err != nil {
+	if err := resolvable.ResolveFrozen(resolveCtx.ctx, sub.frozen, sub.resolve.Response.Fetches, sub.writer); err != nil {
 		r.resolveArenaPool.Release(resolveArena)
 		r.errorFormatter.WriteError(resolveCtx, err, sub.resolve.Response, sub.writer)
 		sub.writeMu.Unlock()
@@ -1263,10 +1252,15 @@ func (r *Resolver) addSubscription(triggerID uint64, add *addSubscription) error
 	if r.options.Debug {
 		fmt.Printf("resolver:trigger:subscription:add:%d:%d\n", triggerID, add.id.SubscriptionID)
 	}
+	frozen, err := add.resolve.Response.resolvedFrozen()
+	if err != nil {
+		return err
+	}
 	s := &subscriptionState{
 		triggerID: triggerID,
 		ctx:       add.ctx,
 		resolve:   add.resolve,
+		frozen:    frozen,
 		writer:    add.writer,
 		id:        add.id,
 		completed: add.completed,

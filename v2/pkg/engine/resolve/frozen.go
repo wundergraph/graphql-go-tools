@@ -138,9 +138,6 @@ type FreezeOptions struct {
 	// ROM is an optional shared per-router SchemaROM for deduplicating
 	// abstract PossibleTypes and Enum value lists across all cached plans.
 	ROM *SchemaROM
-	// KeepAllFieldInfo retains FrozenFieldInfo for every field even when
-	// HasAuthorizationRule is false (needed only if custom FieldValueRenderer is used).
-	KeepAllFieldInfo bool
 }
 
 // Str returns a read-only string view of ref inside f.Bytes with zero allocations.
@@ -617,11 +614,11 @@ func (fr *freezer) emitNode(n Node) (NodeRef, error) {
 				var dsID, dsName StrRef
 				if len(f.Info.Source.IDs) > 0 {
 					fiFlags |= frozenFieldInfoHasSourceID
-					if f.Info.HasAuthorizationRule || fr.opts.KeepAllFieldInfo {
+					if f.Info.HasAuthorizationRule {
 						dsID = fr.internString(f.Info.Source.IDs[0])
 					}
 				}
-				if len(f.Info.Source.Names) > 0 && (f.Info.HasAuthorizationRule || fr.opts.KeepAllFieldInfo) {
+				if len(f.Info.Source.Names) > 0 && f.Info.HasAuthorizationRule {
 					dsName = fr.internString(f.Info.Source.Names[0])
 				}
 				fr.out.FieldInfos = append(fr.out.FieldInfos, FrozenFieldInfo{
@@ -717,6 +714,35 @@ func (fr *freezer) emitNode(n Node) (NodeRef, error) {
 	return ref, nil
 }
 
+// FreezeForExecution compiles g.Data into a pointer-free FrozenResponse without
+// stripping FetchInfo.QueryPlan or clearing g.Data. Use this for uncached plans
+// (e.g., tracing or IncludeQueryPlanInResponse) so execution compiles at most once
+// while keeping diagnostic query plan data intact.
+func (g *GraphQLResponse) FreezeForExecution(opts FreezeOptions) error {
+	if g == nil || g.frozen != nil || g.Data == nil {
+		return nil
+	}
+	frozen, err := FreezeObject(g.Data, opts)
+	if err != nil {
+		return err
+	}
+	g.frozen = frozen
+	return nil
+}
+
+// resolvedFrozen returns g.frozen if already compiled, or compiles g.Data on
+// demand into a local FrozenResponse without mutating g (safe for concurrent
+// direct callers that did not pre-compile g).
+func (g *GraphQLResponse) resolvedFrozen() (*FrozenResponse, error) {
+	if g == nil {
+		return nil, nil
+	}
+	if g.frozen != nil {
+		return g.frozen, nil
+	}
+	return FreezeObject(g.Data, FreezeOptions{})
+}
+
 // CompactForCache freezes the response tree into pointer-free noscan arrays,
 // strips non-execution fields from the FetchTree (CoordinateDependencies,
 // QueryPlan, and FetchReasons replaced by compact nullableRequiresCoords),
@@ -726,12 +752,8 @@ func (g *GraphQLResponse) CompactForCache(opts FreezeOptions) error {
 	if g == nil {
 		return nil
 	}
-	if g.Data != nil && g.frozen == nil {
-		frozen, err := FreezeObject(g.Data, opts)
-		if err != nil {
-			return err
-		}
-		g.frozen = frozen
+	if err := g.FreezeForExecution(opts); err != nil {
+		return err
 	}
 	if g.Fetches != nil {
 		compactFetchTreeForCache(g.Fetches, opts)

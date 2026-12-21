@@ -374,7 +374,7 @@ func (g *GraphQLVariableResolveRenderer) RenderVariableWithArena(ctx context.Con
 
 	// make depth 1 to not render as the root object fields - we need braces
 	r.depth = 1
-	if g.Node == nil && g.frozen != nil {
+	if g.frozen != nil {
 		return r.ResolveFrozenNode(g.frozen, data, out)
 	}
 	return r.ResolveNode(g.Node, data, out)

@@ -22,7 +22,6 @@ import (
 // ResolveFrozen resolves a GraphQL response directly from a pointer-free FrozenResponse.
 func (r *Resolvable) ResolveFrozen(ctx context.Context, frozen *FrozenResponse, fetchTree *FetchTreeNode, out io.Writer) error {
 	r.frozen = frozen
-	r.currentFieldInfo = nil
 	r.currentFrozenFieldInfo = nil
 	defer func() {
 		r.frozen = nil
@@ -98,7 +97,6 @@ func (r *Resolvable) ResolveFrozen(ctx context.Context, frozen *FrozenResponse, 
 // GraphQLVariableResolveRenderer entity representation rendering).
 func (r *Resolvable) ResolveFrozenNode(frozen *FrozenResponse, data *astjson.Value, out io.Writer) error {
 	r.frozen = frozen
-	r.currentFieldInfo = nil
 	r.currentFrozenFieldInfo = nil
 	defer func() {
 		r.frozen = nil
@@ -127,7 +125,6 @@ func (r *Resolvable) ResolveFrozenNode(frozen *FrozenResponse, data *astjson.Val
 // ResolveFrozenDeferBatch renders an incremental @defer batch from a FrozenResponse.
 func (r *Resolvable) ResolveFrozenDeferBatch(frozen *FrozenResponse, out io.Writer, outstanding *int64) (liveChildren map[int]DeferDescriptor, err error) {
 	r.frozen = frozen
-	r.currentFieldInfo = nil
 	r.currentFrozenFieldInfo = nil
 	defer func() {
 		r.frozen = nil
@@ -588,7 +585,6 @@ func (r *Resolvable) walkFrozenFields(obj *FrozenNode, value *astjson.Value, par
 			}
 		}
 
-		r.currentFieldInfo = nil
 		r.currentFrozenFieldInfo = f.FieldInfo(field.InfoIdx)
 		err := r.walkFrozenNode(field.Value, value)
 		if err {

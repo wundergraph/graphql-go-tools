@@ -6,12 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"slices"
 	"sort"
 	"strconv"
-
-	"github.com/pkg/errors"
-	"github.com/tidwall/gjson"
 
 	"github.com/wundergraph/astjson"
 	"github.com/wundergraph/go-arena"
@@ -140,11 +136,7 @@ type Resolvable struct {
 	// object layer; enclosingTypeName() returns the current one for error messages.
 	enclosingTypeNames []string
 
-	// currentFieldInfo is the FieldInfo of the field currently being rendered,
-	// passed to a custom field-value renderer.
-	currentFieldInfo *FieldInfo
-
-	// frozen holds the active FrozenResponse during frozen-plan walks.
+	// frozen holds the active FrozenResponse during walks.
 	frozen                 *FrozenResponse
 	currentFrozenFieldInfo *FrozenFieldInfo
 	reachedFrozenFields    map[uint32]struct{}
@@ -154,12 +146,6 @@ type Resolvable struct {
 	// Used to compute the actual cost of the operation.
 	// Only populated when ResolvableOptions.EnableCostControl is true.
 	typeNameStats map[string]TypeNameStats
-
-	// reachedFields memoizes plan fields whose response path was already marked as reached in
-	// typeNameStats, so array elements do not re-render the same path string. A plan field
-	// occupies exactly one response position, so the pointer identifies the path.
-	// Only populated when ResolvableOptions.EnableCostControl is true.
-	reachedFields map[*Field]struct{}
 
 	// subgraphExtensions holds the `extensions` objects collected from subgraph
 	// fetches, merged into the response extensions during rendering.
@@ -271,10 +257,8 @@ func (r *Resolvable) Reset() {
 	r.allowedExtensions = nil
 	clear(r.subgraphExtensions)
 	clear(r.typeNameStats)
-	clear(r.reachedFields)
 	clear(r.reachedFrozenFields)
 	r.frozen = nil
-	r.currentFieldInfo = nil
 	r.currentFrozenFieldInfo = nil
 	clear(r.pathScratch[:cap(r.pathScratch)])
 	r.pathScratch = r.pathScratch[:0]
@@ -295,8 +279,8 @@ func (r *Resolvable) initCostControl() {
 	if r.typeNameStats == nil {
 		r.typeNameStats = make(map[string]TypeNameStats)
 	}
-	if r.reachedFields == nil {
-		r.reachedFields = make(map[*Field]struct{})
+	if r.reachedFrozenFields == nil {
+		r.reachedFrozenFields = make(map[uint32]struct{})
 	}
 }
 
@@ -369,215 +353,44 @@ func (r *Resolvable) InitSubscription(ctx *Context, initialData []byte, postProc
 	return
 }
 
+// ResolveNode compiles node and delegates to the single frozen walker.
 func (r *Resolvable) ResolveNode(node Node, data *astjson.Value, out io.Writer) error {
-	r.out = out
-	r.enableRender = false
-	r.printErr = nil
-	r.authorizationError = nil
-	// don't init errors! It will heavily increase memory usage
-	r.errors = nil
-
-	hasErrors := r.walkNode(node, data)
-	if hasErrors {
-		return fmt.Errorf("error resolving node")
+	frozen, err := FreezeNode(node, FreezeOptions{})
+	if err != nil {
+		return err
 	}
-
-	r.enableRender = true
-	hasErrors = r.walkNode(node, data)
-	if hasErrors {
-		return fmt.Errorf("error resolving node: %w", r.printErr)
-	}
-	return nil
+	return r.ResolveFrozenNode(frozen, data, out)
 }
 
-// ResolveResponse dispatches to ResolveFrozen when response.Data has been dropped
-// in favor of a pointer-free FrozenResponse, otherwise falls back to Resolve.
+// ResolveResponse executes response through the single frozen walker, reusing
+// response.frozen when already compiled (cached or pre-frozen plans) and
+// compiling response.Data on demand otherwise.
 func (r *Resolvable) ResolveResponse(ctx context.Context, response *GraphQLResponse, out io.Writer) error {
-	if response != nil && response.Data == nil && response.frozen != nil {
-		return r.ResolveFrozen(ctx, response.frozen, response.Fetches, out)
+	frozen, err := response.resolvedFrozen()
+	if err != nil {
+		return err
 	}
-	return r.Resolve(ctx, response.Data, response.Fetches, out)
+	return r.ResolveFrozen(ctx, frozen, response.Fetches, out)
 }
 
+// Resolve compiles rootData and delegates to the single frozen walker.
 func (r *Resolvable) Resolve(ctx context.Context, rootData *Object, fetchTree *FetchTreeNode, out io.Writer) error {
-	r.out = out
-	r.enableRender = false
-	r.printErr = nil
-	r.authorizationError = nil
-
-	if r.ctx.ExecutionOptions.SkipLoader {
-		// we didn't resolve any data, so there's no point in generating errors
-		// the goal is to only render extensions, e.g. to expose the query plan
-		r.printBytes(lBrace)
-		r.printBytes(quote)
-		r.printBytes(literalData)
-		r.printBytes(quote)
-		r.printBytes(colon)
-		r.printBytes(null)
-		if r.hasExtensions() {
-			r.printBytes(comma)
-			r.printErr = r.printExtensions(ctx, fetchTree)
-		}
-		r.printBytes(rBrace)
-		return r.printErr
+	frozen, err := FreezeObject(rootData, FreezeOptions{})
+	if err != nil {
+		return err
 	}
-
-	r.skipAddingNullErrors = r.hasErrors() && !r.hasData()
-
-	if r.authorization.preFetchEnabled() {
-		// Also report denied protected fields the data walk cannot reach (empty list / null
-		// parent): past such points the walk descends the plan alone. A denied field stops the
-		// descent into its own subtree, so a denied parent is never re-reported via its children.
-		r.unreachedAuthWalk = true
-	}
-
-	hasErrors := r.walkObject(rootData, r.data)
-	r.unreachedAuthWalk = false
-	if r.authorizationError != nil {
-		return r.authorizationError
-	}
-	r.printBytes(lBrace)
-	if r.hasErrors() {
-		r.printErrors()
-	}
-
-	if hasErrors {
-		r.printBytes(quote)
-		r.printBytes(literalData)
-		r.printBytes(quote)
-		r.printBytes(colon)
-		r.printBytes(null)
-	} else {
-		r.printData(rootData)
-	}
-	if r.hasExtensions() {
-		r.printBytes(comma)
-		r.printErr = r.printExtensions(ctx, fetchTree)
-	}
-
-	if r.deferMode {
-		if hasErrors {
-			// The walk does not null the root object in r.data.
-			// Store the null data so that no defer anchor reads as alive and no deferred fetch runs.
-			r.data = astjson.NullValue
-		}
-		// Announce only the top-level defers whose anchor survived. The release of a parent announces its nested defers.
-		// Without a surviving defer, the frame is an ordinary execution result,
-		// because an initial incremental response needs a non-empty pending list next to hasNext.
-		live := r.liveChildDescriptors(0)
-		if len(live) > 0 {
-			r.printPendingEntries(live)
-			r.printHasNext(true)
-		}
-	}
-
-	r.printBytes(rBrace)
-
-	return r.printErr
+	return r.ResolveFrozen(ctx, frozen, fetchTree, out)
 }
 
-// ResolveDeferBatch renders the incremental chunk for r.currentDefer, announces
-// the pending entries for its direct children whose anchor survived, adjusts the
-// outstanding counter (announce children, complete self), writes this frame's
-// terminal hasNext, and returns the ids of the live direct children so the caller
-// can schedule exactly those. Nested children are announced lazily here, in their
-// parent's release frame.
+// ResolveDeferBatch compiles rootData and delegates to the single frozen defer walker.
 func (r *Resolvable) ResolveDeferBatch(rootData *Object, out io.Writer, outstanding *int64) (liveChildren map[int]DeferDescriptor, err error) {
-	r.out = out
-	r.printErr = nil
-	r.authorizationError = nil
-
-	// First pass (pre-walk): validate, collect errors, decide whether the
-	// fragment root survived null-propagation. r.deferItemDataNull is set
-	// inside walkObject when null propagated through a non-nullable chain.
-	r.enableRender = false
-	r.deferMode = true
-	r.enableDeferRender = false
-	r.deferIncrementalItemWritten = false
-	r.deferItemDataNull = false
-
-	_ = r.walkObject(rootData, r.data)
-	if r.authorizationError != nil {
-		// Scope the authorizer error to this defer: record it as the fragment's
-		// error and route it to the completed-with-errors form, completing the
-		// announced pending.
-		r.addError(r.authorizationError.Error(), nil)
-		r.authorizationError = nil
-		r.deferItemDataNull = true
+	frozen, err := FreezeObject(rootData, FreezeOptions{})
+	if err != nil {
+		return nil, err
 	}
-
-	shouldSkipIncremental := r.deferItemDataNull
-
-	// Second pass: render incremental data into a scratch buffer first so a
-	// render-phase error (e.g. a custom field-value renderer failing) never leaves
-	// a partial frame on the wire — on error the buffer is discarded and the error
-	// is scoped to this defer's completed entry.
-	var incrementalItems []byte
-	if !shouldSkipIncremental {
-		savedOut := r.out
-		// The scratch buffer is arena-backed (heap fallback when no arena is set),
-		// keeping the intermediate bytes on the engine's memory model.
-		scratch := arena.NewArenaBuffer(r.astjsonArena)
-		r.out = scratch
-
-		r.enableRender = true
-		r.deferIncrementalItemWritten = false
-		r.enableDeferRender = false
-
-		_ = r.walkObject(rootData, r.data)
-
-		r.out = savedOut
-		if r.printErr != nil {
-			r.addError(r.printErr.Error(), nil)
-			r.printErr = nil
-			shouldSkipIncremental = true
-		} else {
-			incrementalItems = scratch.Bytes()
-		}
-	}
-
-	// Direct children whose anchor survived the render are announced now (lazily)
-	// and scheduled by the caller; the rest are cancelled.
-	liveChildren = r.liveChildDescriptors(r.currentDefer.ID)
-
-	// Counter: announce live children, complete self. The frame that drives the
-	// outstanding count to zero writes the terminal hasNext:false. Every defer's
-	// render runs under dc.db.Lock() (held by the caller), which serialises this
-	// mutation with the frame writes.
-	*outstanding += int64(len(liveChildren)) - 1
-	isLast := *outstanding == 0
-
-	// Open the per-defer envelope.
-	r.printBytes(lBrace)
-
-	if !shouldSkipIncremental {
-		r.printBytes(quote)
-		r.printBytes(literalIncremental)
-		r.printBytes(quote)
-		r.printBytes(colon)
-		r.printBytes(lBrack)
-		r.printBytes(incrementalItems)
-		r.printBytes(rBrack)
-		r.printBytes(comma)
-	}
-
-	// Always emit completed for this defer id. Errors are attached only when the
-	// fragment had no deliverable incremental data (they ride in incremental[]
-	// otherwise).
-	r.renderCompleted(shouldSkipIncremental && r.hasErrors())
-
-	// Announce the surviving direct children (lazy nested pending). No-op when
-	// there are none.
-	r.printPendingEntries(liveChildren)
-
-	// hasNext is independent of internal defer errors — they're scoped
-	// to this defer's `completed.errors` and do not terminate the response.
-	r.printHasNext(!isLast)
-
-	r.printBytes(rBrace)
-
-	return liveChildren, r.printErr
+	return r.ResolveFrozenDeferBatch(frozen, out, outstanding)
 }
+
 
 // renderCompleted writes `"completed":[{"id":"<n>"[,"errors":[...]]}]` for the
 // current defer. When withErrors is true the accumulated r.errors are attached
@@ -900,19 +713,6 @@ func (r *Resolvable) printErrors() {
 	r.printNode(r.errors)
 	r.printBytes(comma)
 	r.wroteErrors = true
-}
-
-func (r *Resolvable) printData(root *Object) {
-	r.printBytes(quote)
-	r.printBytes(literalData)
-	r.printBytes(quote)
-	r.printBytes(colon)
-	r.printBytes(lBrace)
-	r.enableRender = true
-	_ = r.walkObject(root, r.data)
-	r.enableRender = false
-	r.printBytes(rBrace)
-	r.wroteData = true
 }
 
 func (r *Resolvable) printExtensions(ctx context.Context, fetchTree *FetchTreeNode) error {
@@ -1277,11 +1077,7 @@ func (r *Resolvable) renderFieldValue(value *astjson.Value, valueBytes []byte, n
 	// as such, we skip here because this is not rendering the client response
 	if r.ctx != nil && r.ctx.fieldRenderer != nil {
 		var name, fieldType, parentType string
-		if r.currentFieldInfo != nil {
-			name = r.currentFieldInfo.Name
-			fieldType = r.currentFieldInfo.NamedType
-			parentType = r.currentFieldInfo.ExactParentTypeName
-		} else if r.currentFrozenFieldInfo != nil && r.frozen != nil {
+		if r.currentFrozenFieldInfo != nil && r.frozen != nil {
 			name = r.frozen.Str(r.currentFrozenFieldInfo.Name)
 			fieldType = r.frozen.Str(r.currentFrozenFieldInfo.NamedType)
 			parentType = r.frozen.Str(r.currentFrozenFieldInfo.ExactParentTypeName)
@@ -1332,273 +1128,6 @@ func (r *Resolvable) popNodePathElement(path []string) {
 	r.depth--
 }
 
-func (r *Resolvable) walkNode(node Node, value *astjson.Value) bool {
-	if r.authorizationError != nil {
-		return true
-	}
-	switch n := node.(type) {
-	case *Object:
-		return r.walkObject(n, value)
-	case *Array:
-		return r.walkArray(n, value)
-	case *Null:
-		return r.walkNull()
-	case *String:
-		return r.walkString(n, value)
-	case *StaticString:
-		return r.walkStaticString(n)
-	case *Boolean:
-		return r.walkBoolean(n, value)
-	case *Integer:
-		return r.walkInteger(n, value)
-	case *Float:
-		return r.walkFloat(n, value)
-	case *BigInt:
-		return r.walkBigInt(n, value)
-	case *Scalar:
-		return r.walkScalar(n, value)
-	case *EmptyObject:
-		return r.walkEmptyObject(n)
-	case *EmptyArray:
-		return r.walkEmptyArray(n)
-	case *CustomNode:
-		return r.walkCustom(n, value)
-	case *Enum:
-		return r.walkEnum(n, value)
-	default:
-		return false
-	}
-}
-
-func (r *Resolvable) walkObject(obj *Object, parent *astjson.Value) (hasError bool) {
-	if obj.Unresolvable {
-		// The object selection set was dropped during planning because the abstract type
-		// has no possible runtime types able to provide the requested fields.
-		// The field could never be resolved, so we always fail, regardless of the data.
-		if !r.render() {
-			fieldName := ""
-			if len(obj.Path) > 0 {
-				fieldName = obj.Path[len(obj.Path)-1]
-			}
-			r.addError(fmt.Sprintf("Unable to resolve field '%s' of abstract type '%s': no runtime types are able to provide the requested fields.", fieldName, obj.TypeName), obj.Path)
-		}
-		return r.err()
-	}
-	r.enclosingTypeNames = append(r.enclosingTypeNames, obj.TypeName)
-	defer func() {
-		r.enclosingTypeNames = r.enclosingTypeNames[:len(r.enclosingTypeNames)-1]
-	}()
-	value := parent.Get(obj.Path...)
-	if value == nil || value.Type() == astjson.TypeNull {
-		if r.unreachedAuthWalk {
-			r.pushNodePathElement(obj.Path)
-			r.walkUnreachedFields(obj)
-			r.popNodePathElement(obj.Path)
-			if r.inUnreachedSubtree {
-				// synthetic level: no data to render or null-propagate
-				return false
-			}
-		}
-		if obj.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(obj.Path, parent)
-		return r.err()
-	}
-	r.pushNodePathElement(obj.Path)
-	isRoot := r.depth < 2
-	defer r.popNodePathElement(obj.Path)
-	if value.Type() != astjson.TypeObject {
-		r.addError("Object cannot represent non-object value.", obj.Path)
-		return r.err()
-	}
-
-	typeName := value.GetStringBytes("__typename")
-	if typeName == nil && obj.isAbstract() {
-		// an abstract value without a runtime type cannot be validated against
-		// the contract, so it must be rejected
-		if !r.render() {
-			if r.options.ApolloCompatibilityValueCompletionInExtensions {
-				r.addValueCompletion(fmt.Sprintf("Invalid __typename found for object at %s.", r.pathLastElementDescription(obj.TypeName)), errorcodes.InvalidGraphql)
-			} else {
-				r.addErrorWithCode(fmt.Sprintf("Subgraph '%s' returned an invalid value for __typename field.", obj.SourceName), errorcodes.InvalidGraphql)
-			}
-			if !obj.Nullable {
-				return r.err()
-			}
-			return false
-		}
-		return r.walkNull()
-	}
-	if typeName != nil && len(obj.PossibleTypes) > 0 {
-		// when we have a typename field present in a json object, we need to check if the type is valid
-
-		if _, ok := obj.PossibleTypes[string(typeName)]; !ok {
-			if !r.render() {
-				// during pre-walk we need to add an error when the typename do not match a possible type
-				if r.options.ApolloCompatibilityValueCompletionInExtensions {
-					r.addValueCompletion(fmt.Sprintf("Invalid __typename found for object at %s.", r.pathLastElementDescription(obj.TypeName)), errorcodes.InvalidGraphql)
-				} else if _, inaccessible := obj.InaccessibleTypes[string(typeName)]; inaccessible {
-					// the type is a member of the abstract type but @inaccessible so the error must not leak its name
-					r.addErrorWithCode(fmt.Sprintf("Subgraph '%s' returned an invalid value for __typename field.", obj.SourceName), errorcodes.InvalidGraphql)
-				} else {
-					r.addErrorWithCode(fmt.Sprintf("Subgraph '%s' returned invalid value '%s' for __typename field.", obj.SourceName, string(typeName)), errorcodes.InvalidGraphql)
-				}
-
-				// if object is not nullable at pre-walk we need to return an error
-				// to immediately stop the resolving of the current object and bubble up null
-				if !obj.Nullable {
-					return r.err()
-				}
-
-				// if object is nullable we can just set it to null
-				// so return no error here
-				return false
-			} else {
-				// at print walk we will render the object to null if it was nullable
-				// in case it is not nullable - we already reported an error and won't walk this object again
-				return r.walkNull()
-			}
-		}
-	}
-
-	// Cost-control stats are recorded during the render pass: by then the pre-walk has
-	// applied all nulls (denials and non-null violations alike), so the stats describe
-	// exactly the response the client receives.
-	if r.render() && r.options.EnableCostControl {
-		r.recordObjectTypeStats(obj, typeName)
-	}
-
-	// render opening object brace for defer and non defer situation
-	if r.render() && !isRoot {
-		r.printBytes(lBrace)
-	}
-
-	r.typeNames = append(r.typeNames, typeName)
-	defer func() {
-		r.typeNames = r.typeNames[:len(r.typeNames)-1]
-	}()
-
-	if !r.deferMode {
-		if r.walkFields(obj, value, parent, walkFieldsFilter{}) {
-			return true
-		}
-
-		// close the object brace for non defer mode
-		if r.render() && !isRoot {
-			r.printBytes(rBrace)
-		}
-		return false
-	}
-
-	renderFields, passThroughFields := r.collectDeferFields(obj)
-
-	if len(renderFields) > 0 {
-		startedRender := false
-
-		if !r.enableDeferRender {
-			r.enableDeferRender = true
-			startedRender = true
-
-			if r.enableRender && r.deferIncrementalItemWritten {
-				r.printBytes(comma)
-			}
-
-			if r.currentDefer != nil {
-				r.printDeferEnvelopeOpen()
-			}
-		}
-
-		// render the initial batch of fields
-		hasErrors := r.walkFields(obj, value, parent, walkFieldsFilter{renderFields: renderFields, passThrough: false, enabled: true})
-
-		if startedRender {
-			if r.currentDefer != nil {
-				if !r.enableRender && hasErrors {
-					// Pre-walk: null propagated through a non-nullable chain; signal render pass.
-					r.deferItemDataNull = true
-				}
-				r.printDeferEnvelopeClose()
-				r.deferIncrementalItemWritten = true
-			}
-			r.enableDeferRender = false
-		}
-
-		if hasErrors {
-			return true
-		}
-	}
-
-	// we do not search for the other fields when defer is 0 because it is impossible to have non-deferred fields under the deferred parent
-	if r.currentDefer != nil && len(passThroughFields) > 0 {
-		// look for additional nested fields which may have matching defer id
-		if r.walkFields(obj, value, parent, walkFieldsFilter{passThroughFields: passThroughFields, passThrough: true, enabled: true}) {
-			return true
-		}
-	}
-
-	// close the object brace in the defer mode
-	if r.render() && !isRoot {
-		r.printBytes(rBrace)
-	}
-	return false
-}
-
-func (r *Resolvable) collectDeferFields(obj *Object) (renderFields map[int]struct{}, passThroughFields map[int]struct{}) {
-	renderFields = make(map[int]struct{})
-	passThroughFields = make(map[int]struct{})
-
-	for i := range obj.Fields {
-		if r.shouldSkipFieldByTypeCondition(obj.Fields[i]) {
-			continue
-		}
-
-		if r.currentDefer == nil {
-			// we are rendering the initial response
-
-			// skip all fields with defer
-			if obj.Fields[i].Defer != nil {
-				continue
-			}
-
-			// collect object fields without defer
-			renderFields[i] = struct{}{}
-		}
-
-		// we are rendering defer response
-
-		// collect fields without defer into passThrough fields
-		if obj.Fields[i].Defer == nil {
-			if !r.fieldNodeKindAllowsSeek(obj.Fields[i]) {
-				continue
-			}
-
-			passThroughFields[i] = struct{}{}
-			continue
-		}
-
-		// allow looking into the fields with other defer ids
-		if obj.Fields[i].Defer.DeferID != r.currentDefer.ID {
-			// but only if they are ancestor to the current defer id
-			if !r.isDeferAncestor(obj.Fields[i].Defer.DeferID, r.currentDefer.ParentID) {
-				continue
-			}
-
-			if !r.fieldNodeKindAllowsSeek(obj.Fields[i]) {
-				continue
-			}
-
-			passThroughFields[i] = struct{}{}
-			continue
-		}
-
-		// store fields with matching defer id
-		renderFields[i] = struct{}{}
-	}
-
-	return
-}
-
 func (r *Resolvable) isDeferAncestor(fieldDeferID, parentID int) bool {
 	for {
 		// top level defer can't have a parent
@@ -1615,269 +1144,12 @@ func (r *Resolvable) isDeferAncestor(fieldDeferID, parentID int) bool {
 	}
 }
 
-func (r *Resolvable) fieldNodeKindAllowsSeek(field *Field) bool {
-	kind := field.Value.NodeKind()
-	if kind != NodeKindObject {
-		if kind != NodeKindArray {
-			// skip scalar fields
-			return false
-		}
-
-		// Skip array if its item type is not an object kind.
-		if field.Value.(*Array).Item.NodeKind() != NodeKindObject {
-			// we could have a nested array,
-			// but we do not care for now
-			return false
-		}
-	}
-
-	return true
-}
 
 type walkFieldsFilter struct {
 	renderFields      map[int]struct{}
 	passThroughFields map[int]struct{}
 	passThrough       bool
 	enabled           bool
-}
-
-func (r *Resolvable) walkFields(obj *Object, value *astjson.Value, parent *astjson.Value, filter walkFieldsFilter) (hasErrors bool) {
-	addComma := false
-
-	for i := range obj.Fields {
-		if filter.enabled {
-			// if mode is passThrough
-			if filter.passThrough {
-				// skip all fields to which we should not go into
-				if _, ok := filter.passThroughFields[i]; !ok {
-					continue
-				}
-			} else {
-				// if mode is render
-				// skip all fields that we should not render
-				if _, ok := filter.renderFields[i]; !ok {
-					continue
-				}
-			}
-		} else {
-			if r.shouldSkipFieldByTypeCondition(obj.Fields[i]) {
-				continue
-			}
-		}
-
-		if !r.render() {
-			skip := r.authorizeField(value, obj.Fields[i])
-			if skip {
-				if obj.Fields[i].Value.NodeNullable() {
-					// if the field value is nullable, we can just set it to null
-					// we already set an error in authorizeField
-					path := obj.Fields[i].Value.NodePath()
-					field := value.Get(path...)
-					if field != nil {
-						astjson.SetNull(r.astjsonArena, value, path...)
-					}
-
-					continue
-				} else if obj.Nullable && len(obj.Path) > 0 {
-					// if the field value is not nullable, but the object is nullable
-					// we can just set the whole object to null
-					astjson.SetNull(r.astjsonArena, parent, obj.Path...)
-					return false
-				}
-
-				// if the field value is not nullable and the object is not nullable
-				// we return true to indicate an error
-				return true
-			}
-		}
-		if r.render() {
-			if addComma {
-				r.printBytes(comma)
-			}
-			r.printBytes(quote)
-			r.printBytes(obj.Fields[i].Name)
-			r.printBytes(quote)
-			r.printBytes(colon)
-			r.recordFieldReached(value, obj.Fields[i])
-			if r.fieldHasDenyDecision(value, obj.Fields[i]) {
-				r.printBytes(null)
-				addComma = true
-				continue
-			}
-		}
-		r.currentFieldInfo = obj.Fields[i].Info
-		err := r.walkNode(obj.Fields[i].Value, value)
-		if err {
-			if r.render() {
-				// Field key already written; complete with null to produce valid JSON.
-				r.printBytes(null)
-				if obj.Nullable {
-					// Nullable parent: absorb the error, render null, continue to next field.
-					addComma = true
-					continue
-				}
-				// Non-nullable parent: propagate error; caller closes the envelope.
-				return err
-			}
-			if obj.Nullable {
-				if len(obj.Path) > 0 {
-					astjson.SetNull(r.astjsonArena, parent, obj.Path...)
-					return false
-				}
-			}
-			return err
-		}
-		addComma = true
-	}
-
-	return false
-}
-
-func (r *Resolvable) shouldSkipFieldByTypeCondition(field *Field) bool {
-	if len(field.ParentOnTypeNames) != 0 && !slices.ContainsFunc(field.ParentOnTypeNames, r.parentTypeNamesMatch) {
-		return true
-	}
-	if field.OnTypeNames != nil && r.skipFieldOnTypeNames(field) {
-		return true
-	}
-
-	return false
-}
-
-func (r *Resolvable) authorizeField(value *astjson.Value, field *Field) (skipField bool) {
-	if field.Info == nil {
-		return false
-	}
-	if !field.Info.HasAuthorizationRule {
-		return false
-	}
-	if r.ctx.authorizer == nil && !r.authorization.preFetchEnabled() {
-		return false
-	}
-	if len(field.Info.Source.IDs) == 0 {
-		return false
-	}
-	dataSourceID := field.Info.Source.IDs[0]
-	dataSourceName := firstString(field.Info.Source.Names)
-	gc := r.fieldAuthorizationCoordinate(value, field)
-	result, authErr := r.authorization.decide(value, dataSourceID, gc)
-	if authErr != nil {
-		r.authorizationError = authErr
-		return true
-	}
-	if result != nil {
-		r.addRejectFieldError(result.Reason, DataSourceInfo{
-			ID:   dataSourceID,
-			Name: dataSourceName,
-		}, field)
-		return true
-	}
-	return false
-}
-
-// fieldAuthorizationCoordinate derives the graph coordinate under which authorization
-// decisions for this field are cached.
-// Pre-fetch decisions are seeded from plan-time coordinates,
-// while post-fetch decisions are memoized under the runtime type of the enclosing object.
-// value is the enclosing object's data, it may be nil for unreached fields.
-func (r *Resolvable) fieldAuthorizationCoordinate(value *astjson.Value, field *Field) GraphCoordinate {
-	typeName := field.Info.ExactParentTypeName
-	if !r.authorization.preFetchEnabled() && value != nil {
-		typeName = r.objectFieldTypeName(value, field)
-	}
-	return GraphCoordinate{
-		TypeName:  typeName,
-		FieldName: field.Info.Name,
-	}
-}
-
-func (r *Resolvable) addRejectFieldError(reason string, ds DataSourceInfo, field *Field) {
-	nodePath := field.Value.NodePath()
-	r.pushNodePathElement(nodePath)
-	fieldPath := r.renderFieldPath()
-
-	var errorMessage string
-	if reason == "" {
-		errorMessage = fmt.Sprintf("Unauthorized to load field '%s'.", fieldPath)
-	} else {
-		errorMessage = fmt.Sprintf("Unauthorized to load field '%s', Reason: %s.", fieldPath, reason)
-	}
-	r.ctx.appendSubgraphErrors(ds, errors.New(errorMessage),
-		NewSubgraphError(ds, fieldPath, reason, 0))
-	r.ensureErrorsInitialized()
-	fastjsonext.AppendErrorWithExtensionsCodeToArray(r.astjsonArena, r.errors, errorMessage, errorcodes.UnauthorizedFieldOrType, r.path)
-	r.popNodePathElement(nodePath)
-}
-
-func (r *Resolvable) objectFieldTypeName(v *astjson.Value, field *Field) string {
-	typeName := v.GetStringBytes("__typename")
-	if typeName != nil {
-		return string(typeName)
-	}
-	return field.Info.ExactParentTypeName
-}
-
-// walkUnreachedFields descends the plan below a point the data walk cannot reach (null/missing
-// object, empty array) and emits UNAUTHORIZED_FIELD_OR_TYPE errors for denied protected fields
-// there. A denied field stops the descent — its error covers its subtree. Decisions are pure
-// cache reads (pre-fetch mode only); no authorizer calls, no data mutation. Recursion goes
-// through the regular walk functions with a null value, re-entering their null branches, so
-// r.path — and with it error paths and messages — comes from the ordinary walk bookkeeping.
-func (r *Resolvable) walkUnreachedFields(obj *Object) {
-	if obj == nil {
-		return
-	}
-	wasInside := r.inUnreachedSubtree
-	r.inUnreachedSubtree = true
-	for i := range obj.Fields {
-		field := obj.Fields[i]
-		if r.emitUnreachedFieldDeny(field) {
-			continue
-		}
-		switch field.Value.NodeKind() {
-		case NodeKindObject, NodeKindArray:
-			r.walkNode(field.Value, astjson.NullValue)
-		}
-	}
-	r.inUnreachedSubtree = wasInside
-}
-
-// walkUnreachedItem descends into an array item the data walk has no element for (empty or null
-// array)
-func (r *Resolvable) walkUnreachedItem(item Node) {
-	switch item.NodeKind() {
-	case NodeKindObject, NodeKindArray:
-	default:
-		return
-	}
-
-	wasInside := r.inUnreachedSubtree
-	r.inUnreachedSubtree = true
-
-	// push the "@" wildcard position any element would occupy
-	r.pushNodePathElement([]string{"@"})
-	r.walkNode(item, astjson.NullValue)
-	r.popNodePathElement([]string{"@"})
-
-	r.inUnreachedSubtree = wasInside
-}
-
-// emitUnreachedFieldDeny reports whether the field carries a seeded deny decision, emitting the
-// corresponding UNAUTHORIZED_FIELD_OR_TYPE error if so.
-func (r *Resolvable) emitUnreachedFieldDeny(field *Field) bool {
-	if field.Info == nil || !field.Info.HasAuthorizationRule || len(field.Info.Source.IDs) == 0 {
-		return false
-	}
-	dataSourceID := field.Info.Source.IDs[0]
-	reason, denied := r.authorization.denyReason(dataSourceID, r.fieldAuthorizationCoordinate(nil, field))
-	if !denied {
-		return false
-	}
-	r.addRejectFieldError(reason, DataSourceInfo{
-		ID:   dataSourceID,
-		Name: firstString(field.Info.Source.Names),
-	}, field)
-	return true
 }
 
 func firstString(values []string) string {
@@ -1889,191 +1161,6 @@ func firstString(values []string) string {
 
 // parentTypeNamesMatch reports whether every depth of one group matches the runtime parent types.
 // A depth without a runtime __typename never matches.
-func (r *Resolvable) parentTypeNamesMatch(group []ParentOnTypeNames) bool {
-WithNext:
-	for i := range group {
-		typeName := r.typeNames[len(r.typeNames)-1-group[i].Depth]
-		if typeName == nil {
-			return false
-		}
-		for j := range group[i].Names {
-			if bytes.Equal(typeName, group[i].Names[j]) {
-				continue WithNext
-			}
-		}
-		return false
-	}
-	return true
-}
-
-func (r *Resolvable) skipFieldOnTypeNames(field *Field) bool {
-	typeName := r.typeNames[len(r.typeNames)-1]
-	if typeName == nil {
-		return true
-	}
-	for i := range field.OnTypeNames {
-		if bytes.Equal(typeName, field.OnTypeNames[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func (r *Resolvable) walkArray(arr *Array, value *astjson.Value) bool {
-	parent := value
-	value = value.Get(arr.Path...)
-	if astjson.ValueIsNull(value) {
-		if r.unreachedAuthWalk {
-			r.pushNodePathElement(arr.Path)
-			r.walkUnreachedItem(arr.Item)
-			r.popNodePathElement(arr.Path)
-			if r.inUnreachedSubtree {
-				// synthetic level: no data to render or null-propagate
-				return false
-			}
-		}
-		if arr.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(arr.Path, parent)
-		return r.err()
-	}
-	r.pushNodePathElement(arr.Path)
-	defer r.popNodePathElement(arr.Path)
-	if value.Type() != astjson.TypeArray {
-		r.addError("Array cannot represent non-array value.", arr.Path)
-		return r.err()
-	}
-	if r.render() {
-		r.printBytes(lBrack)
-	}
-	values := value.GetArray()
-
-	if len(values) == 0 && r.unreachedAuthWalk && !r.inUnreachedSubtree {
-		// no elements to walk: check the item's plan subtree for denied protected fields
-		r.walkUnreachedItem(arr.Item)
-	}
-
-	if r.render() && r.options.EnableCostControl {
-		// Record array stats for Cost Control. Size counts only non-null elements: the
-		// pre-walk nulls elements the client does not receive (denied or invalid), and
-		// those must not be charged.
-		fieldPath := r.renderFieldPath()
-		stats := r.typeNameStats[fieldPath]
-		for _, arrayValue := range values {
-			if arrayValue.Type() == astjson.TypeNull {
-				continue
-			}
-			stats.Size++
-			var typeName string
-			if b := arrayValue.GetStringBytes("__typename"); b != nil {
-				typeName = string(b)
-			} else if obj, ok := arr.Item.(*Object); ok {
-				typeName = obj.TypeName
-			}
-			if typeName != "" {
-				if stats.TypeNames == nil {
-					stats.TypeNames = make(map[string]int)
-				}
-				stats.TypeNames[typeName]++
-			}
-		}
-		r.typeNameStats[fieldPath] = stats
-	}
-
-	hasPrintedValue := false
-	for i, arrayValue := range values {
-		skip := false
-		if r.render() && arr.SkipItem != nil {
-			skip = arr.SkipItem(r.ctx, arrayValue)
-		}
-
-		if skip {
-			continue
-		}
-
-		if r.render() && i != 0 && hasPrintedValue {
-			r.printBytes(comma)
-		}
-
-		hasPrintedValue = true
-
-		r.pushArrayPathElement(i)
-		err := r.walkNode(arr.Item, arrayValue)
-		r.popArrayPathElement()
-		if err {
-			if (arr.Item.NodeKind() == NodeKindObject || arr.Item.NodeKind() == NodeKindArray) && arr.Item.NodeNullable() {
-				value.SetArrayItem(r.astjsonArena, i, astjson.NullValue)
-				continue
-			}
-			if arr.Nullable {
-				if len(arr.Path) == 0 {
-					return true
-				}
-				astjson.SetNull(r.astjsonArena, parent, arr.Path...)
-				return false
-			}
-			return err
-		}
-	}
-	if r.render() {
-		r.printBytes(rBrack)
-	}
-	return false
-}
-
-// recordObjectTypeStats records the runtime __typename of a single (non-array) object.
-func (r *Resolvable) recordObjectTypeStats(obj *Object, typeName []byte) {
-	// An array item Object has an empty Path
-	if len(obj.Path) == 0 {
-		return
-	}
-	fieldPath := r.renderFieldPath()
-	stats := r.typeNameStats[fieldPath]
-	stats.Size++
-	if stats.TypeNames == nil {
-		stats.TypeNames = make(map[string]int, 1)
-	}
-	// Fall back to the declared abstract type name when the subgraph did not return __typename.
-	name := obj.TypeName
-	if typeName != nil {
-		name = string(typeName)
-	}
-	stats.TypeNames[name]++
-	r.typeNameStats[fieldPath] = stats
-}
-
-// recordFieldReached marks the rendered field's response path in typeNameStats for cost
-// control, creating an empty entry if none exists. Denied fields are skipped.
-// value is the enclosing object's data, used to resolve the field's runtime type.
-func (r *Resolvable) recordFieldReached(value *astjson.Value, field *Field) {
-	if !r.options.EnableCostControl {
-		return
-	}
-	if _, ok := r.reachedFields[field]; ok {
-		return
-	}
-	if r.fieldHasDenyDecision(value, field) {
-		return
-	}
-	r.reachedFields[field] = struct{}{}
-	nodePath := field.Value.NodePath()
-	r.pushNodePathElement(nodePath)
-	fieldPath := r.renderFieldPath()
-	r.popNodePathElement(nodePath)
-	if _, ok := r.typeNameStats[fieldPath]; !ok {
-		r.typeNameStats[fieldPath] = TypeNameStats{}
-	}
-}
-
-// fieldHasDenyDecision reports whether the field carries a cached authorization deny decision.
-func (r *Resolvable) fieldHasDenyDecision(value *astjson.Value, field *Field) bool {
-	if field.Info == nil || !field.Info.HasAuthorizationRule || len(field.Info.Source.IDs) == 0 {
-		return false
-	}
-	_, denied := r.authorization.denyReason(field.Info.Source.IDs[0], r.fieldAuthorizationCoordinate(value, field))
-	return denied
-}
 
 func (r *Resolvable) walkNull() bool {
 	if r.render() {
@@ -2082,164 +1169,6 @@ func (r *Resolvable) walkNull() bool {
 	return false
 }
 
-func (r *Resolvable) walkStaticString(str *StaticString) bool {
-	if r.render() {
-		r.printBytes(quote)
-		r.printBytes([]byte(str.Value))
-		r.printBytes(quote)
-	}
-	return false
-}
-
-func (r *Resolvable) walkString(s *String, value *astjson.Value) bool {
-	parent := value
-	value = value.Get(s.Path...)
-	if astjson.ValueIsNull(value) {
-		if s.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(s.Path, parent)
-		return r.err()
-	}
-	if value.Type() != astjson.TypeString {
-		r.marshalBuf = value.MarshalTo(r.marshalBuf[:0])
-		r.addError(fmt.Sprintf("String cannot represent non-string value: \"%s\"", string(r.marshalBuf)), s.Path)
-		return r.err()
-	}
-	if r.render() {
-		if s.IsTypeName {
-			content := value.GetStringBytes()
-			for i := range r.renameTypeNames {
-				if bytes.Equal(content, r.renameTypeNames[i].From) {
-					r.printBytes(quote)
-					r.printBytes(r.renameTypeNames[i].To)
-					r.printBytes(quote)
-					return false
-				}
-			}
-			r.printNode(value)
-			return false
-		}
-		if s.UnescapeResponseJson {
-			content := value.GetStringBytes()
-			content = bytes.ReplaceAll(content, []byte(`\"`), []byte(`"`))
-			if !gjson.ValidBytes(content) {
-				r.printBytes(quote)
-				r.printBytes(content)
-				r.printBytes(quote)
-			} else {
-				r.renderScalarFieldBytes(content, s.Nullable)
-			}
-		} else {
-			r.renderScalarFieldValue(value, s.Nullable)
-		}
-	}
-	return false
-}
-
-func (r *Resolvable) walkBoolean(b *Boolean, value *astjson.Value) bool {
-	parent := value
-	value = value.Get(b.Path...)
-	if astjson.ValueIsNull(value) {
-		if b.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(b.Path, parent)
-		return r.err()
-	}
-	if value.Type() != astjson.TypeTrue && value.Type() != astjson.TypeFalse {
-		r.marshalBuf = value.MarshalTo(r.marshalBuf[:0])
-		r.addError(fmt.Sprintf("Bool cannot represent non-boolean value: \"%s\"", string(r.marshalBuf)), b.Path)
-		return r.err()
-	}
-	if r.render() {
-		r.renderScalarFieldValue(value, b.Nullable)
-	}
-	return false
-}
-
-func (r *Resolvable) walkInteger(i *Integer, value *astjson.Value) bool {
-	parent := value
-	value = value.Get(i.Path...)
-	if astjson.ValueIsNull(value) {
-		if i.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(i.Path, parent)
-		return r.err()
-	}
-	if value.Type() != astjson.TypeNumber {
-		r.marshalBuf = value.MarshalTo(r.marshalBuf[:0])
-		r.addError(fmt.Sprintf("Int cannot represent non-integer value: \"%s\"", string(r.marshalBuf)), i.Path)
-		return r.err()
-	}
-	if r.render() {
-		r.renderScalarFieldValue(value, i.Nullable)
-	}
-	return false
-}
-
-func (r *Resolvable) walkFloat(f *Float, value *astjson.Value) bool {
-	parent := value
-	value = value.Get(f.Path...)
-	if astjson.ValueIsNull(value) {
-		if f.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(f.Path, parent)
-		return r.err()
-	}
-	if !r.render() {
-		if value.Type() != astjson.TypeNumber {
-			r.marshalBuf = value.MarshalTo(r.marshalBuf[:0])
-			r.addError(fmt.Sprintf("Float cannot represent non-float value: \"%s\"", string(r.marshalBuf)), f.Path)
-			return r.err()
-		}
-	}
-	if r.render() {
-		if r.options.ApolloCompatibilityTruncateFloatValues {
-			floatValue := value.GetFloat64()
-			if floatValue == float64(int64(floatValue)) {
-				_, _ = fmt.Fprintf(r.out, "%d", int64(floatValue))
-				return false
-			}
-		}
-		r.renderScalarFieldValue(value, f.Nullable)
-	}
-	return false
-}
-
-func (r *Resolvable) walkBigInt(b *BigInt, value *astjson.Value) bool {
-	parent := value
-	value = value.Get(b.Path...)
-	if astjson.ValueIsNull(value) {
-		if b.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(b.Path, parent)
-		return r.err()
-	}
-	if r.render() {
-		r.renderScalarFieldValue(value, b.Nullable)
-	}
-	return false
-}
-
-func (r *Resolvable) walkScalar(s *Scalar, value *astjson.Value) bool {
-	parent := value
-	value = value.Get(s.Path...)
-	if astjson.ValueIsNull(value) {
-		if s.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(s.Path, parent)
-		return r.err()
-	}
-	if r.render() {
-		r.renderScalarFieldValue(value, s.Nullable)
-	}
-	return false
-}
 
 func (r *Resolvable) walkEmptyObject(_ *EmptyObject) bool {
 	if r.render() {
@@ -2257,28 +1186,6 @@ func (r *Resolvable) walkEmptyArray(_ *EmptyArray) bool {
 	return false
 }
 
-func (r *Resolvable) walkCustom(c *CustomNode, value *astjson.Value) bool {
-	parent := value
-	value = value.Get(c.Path...)
-	if astjson.ValueIsNull(value) {
-		if c.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(c.Path, parent)
-		return r.err()
-	}
-	r.marshalBuf = value.MarshalTo(r.marshalBuf[:0])
-	resolved, err := c.Resolve(r.ctx, r.marshalBuf)
-	if err != nil {
-		r.addError(err.Error(), c.Path)
-		return r.err()
-	}
-	if r.render() {
-		r.renderScalarFieldBytes(resolved, c.Nullable)
-	}
-	return false
-}
-
 func (r *Resolvable) writeArrayElementToBuffer(buf *bytes.Buffer, typeName string) {
 	_, _ = buf.WriteString("array element of type ")
 	_, _ = buf.WriteString(typeName)
@@ -2287,109 +1194,6 @@ func (r *Resolvable) writeArrayElementToBuffer(buf *bytes.Buffer, typeName strin
 	_, _ = buf.WriteString(".")
 }
 
-func (r *Resolvable) renderInaccessibleEnumValueError(e *Enum) {
-	buf := pool.BytesBuffer.Get()
-	defer pool.BytesBuffer.Put(buf)
-	_, _ = buf.WriteString("Invalid value found for ")
-	pathLength := len(r.path)
-	// The enum is an array element
-	if pathLength > 1 && r.path[pathLength-1].Name == "" {
-		r.writeArrayElementToBuffer(buf, e.TypeName)
-		if r.options.ApolloCompatibilityValueCompletionInExtensions {
-			r.addValueCompletion(buf.String(), errorcodes.InvalidGraphql)
-		} else {
-			r.addErrorWithCode(buf.String(), errorcodes.InvalidGraphql)
-		}
-		return
-	}
-	// The enum is a leaf field
-	_, _ = buf.WriteString("field ")
-	if e.Path == nil {
-		if pathLength < 1 {
-			_, _ = buf.WriteString(invalidPath)
-		} else {
-			_, _ = buf.WriteString(r.renderRootFieldCoordinates(r.path[pathLength-1].Name))
-		}
-		_, _ = buf.WriteString(".")
-		return
-	}
-	leafPathLength := len(e.Path)
-	if leafPathLength < 1 {
-		_, _ = buf.WriteString(invalidPath)
-		_, _ = buf.WriteString(".")
-		return
-	}
-	switch pathLength {
-	case 0:
-		_, _ = buf.WriteString(r.renderRootFieldCoordinates(e.Path[leafPathLength-1]))
-		_, _ = buf.WriteString(".")
-	default:
-		_, _ = buf.WriteString(r.enclosingTypeName())
-		_, _ = buf.WriteString(".")
-		_, _ = buf.WriteString(e.Path[leafPathLength-1])
-		_, _ = buf.WriteString(".")
-	}
-	if r.options.ApolloCompatibilityValueCompletionInExtensions {
-		r.addValueCompletionWithPath(buf.String(), errorcodes.InvalidGraphql, e.Path)
-	} else {
-		r.addErrorWithCodeAndPath(buf.String(), errorcodes.InvalidGraphql, e.Path)
-	}
-}
-
-func (r *Resolvable) walkEnum(e *Enum, value *astjson.Value) bool {
-	parent := value
-	value = value.Get(e.Path...)
-	if astjson.ValueIsNull(value) {
-		if e.Nullable {
-			return r.walkNull()
-		}
-		r.addNonNullableFieldError(e.Path, parent)
-		return r.err()
-	}
-	if value.Type() != astjson.TypeString {
-		r.marshalBuf = value.MarshalTo(r.marshalBuf[:0])
-		r.addErrorWithCodeAndPath(fmt.Sprintf(`Enum "%s" cannot represent value: %s`, e.TypeName, string(r.marshalBuf)), errorcodes.InternalServerError, e.Path)
-		return r.err()
-	}
-	valueString := string(value.GetStringBytes())
-	if !e.isValidValue(valueString) {
-		/* When an invalid value is returned, the data is set to null.
-		 * If the value is nullable, the null data should not propagate up, so r.walkNull() is returned.
-		 * To avoid appending an error twice, the appending only happens on the first walk
-		 * and not the second walk (which prints the data).
-		 */
-		if !r.render() {
-			if r.options.ApolloCompatibilityValueCompletionInExtensions {
-				r.renderInaccessibleEnumValueError(e)
-			} else {
-				r.addErrorWithCodeAndPath(fmt.Sprintf(`Enum "%s" cannot represent value: "%s"`, e.TypeName, valueString), errorcodes.InternalServerError, e.Path)
-			}
-		}
-		if e.Nullable {
-			return r.walkNull()
-		}
-		return r.err()
-	}
-	if !e.isAccessibleValue(valueString) {
-		/* When an inaccessible value is returned, the data is set to null.
-		 * If the value is nullable, the null data should not propagate up, so r.walkNull() is returned.
-		 * To avoid appending an error/value completion twice, the appending only happens on the first walk
-		 * and not the second walk (which prints the data).
-		 */
-		if !r.render() {
-			r.renderInaccessibleEnumValueError(e)
-		}
-		// Inaccessible enum values are always converted to null
-		if e.Nullable {
-			return r.walkNull()
-		}
-		return r.err()
-	}
-	if r.render() {
-		r.renderEnumValue(value, e.Nullable)
-	}
-	return false
-}
 
 func (r *Resolvable) addNonNullableFieldError(fieldPath []string, parent *astjson.Value) {
 	if r.skipAddingNullErrors {

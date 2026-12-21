@@ -230,6 +230,7 @@ func (p *Planner) Plan(operation, definition *ast.Document, operationName string
 	if p.config.ComputeCosts {
 		costCalc := NewCostCalculator(p.planningVisitor.Config)
 		costCalc.tree = p.costVisitor.finalCostTree()
+		costCalc.Compact(nil, nil)
 		p.planningVisitor.plan.SetCostCalculator(costCalc)
 	}
 
