@@ -720,6 +720,28 @@ func isItemAllowedByTypename(obj *astjson.Value, typeNames []string) bool {
 	return slices.Contains(typeNames, __typeNameStr)
 }
 
+func flattenArrayItems(a arena.Arena, arr *astjson.Value) []*astjson.Value {
+	elems := arr.GetArray()
+	if !slices.ContainsFunc(elems, func(elem *astjson.Value) bool {
+		return elem != nil && elem.Type() == astjson.TypeArray
+	}) {
+		return elems
+	}
+	selected := arena.AllocateSlice[*astjson.Value](a, 0, len(elems))
+	return appendFlattenedArrayItems(a, selected, elems)
+}
+
+func appendFlattenedArrayItems(a arena.Arena, dst []*astjson.Value, elems []*astjson.Value) []*astjson.Value {
+	for _, elem := range elems {
+		if elem != nil && elem.Type() == astjson.TypeArray {
+			dst = appendFlattenedArrayItems(a, dst, elem.GetArray())
+			continue
+		}
+		dst = arena.SliceAppend(a, dst, elem)
+	}
+	return dst
+}
+
 func selectItems(a arena.Arena, items []*astjson.Value, element FetchItemPathElement) []*astjson.Value {
 	if len(items) == 0 {
 		return nil
@@ -738,7 +760,7 @@ func selectItems(a arena.Arena, items []*astjson.Value, element FetchItemPathEle
 			return nil
 		}
 		if field.Type() == astjson.TypeArray {
-			return field.GetArray()
+			return flattenArrayItems(a, field)
 		}
 		return []*astjson.Value{field}
 	}
@@ -752,7 +774,7 @@ func selectItems(a arena.Arena, items []*astjson.Value, element FetchItemPathEle
 			continue
 		}
 		if field.Type() == astjson.TypeArray {
-			selected = arena.SliceAppend(a, selected, field.GetArray()...)
+			selected = appendFlattenedArrayItems(a, selected, field.GetArray())
 			continue
 		}
 		selected = arena.SliceAppend(a, selected, field)
