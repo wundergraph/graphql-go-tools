@@ -8,7 +8,14 @@ import (
 	"github.com/wundergraph/graphql-go-tools/execution/graphql"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/graphql_datasource"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/plan"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
 )
+
+func withLegacyDefer() ExecutionOptions {
+	return func(ctx *internalExecutionContext) {
+		ctx.resolveContext.ExecutionOptions.DeferResponseFormat = resolve.DeferResponseFormatLegacy
+	}
+}
 
 func TestExecutionEngine_Execute_Defer(t *testing.T) {
 	type TestCase struct {
@@ -526,6 +533,29 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 				dataSources: tc.dataSources,
 				expectedResponse: `{"data":{"user":{"name":"Black"}},"pending":[{"id":"1","path":["user"],"label":"titleLabel"}],"hasNext":true}
 {"incremental":[{"data":{"title":"Sabbat"},"id":"1"}],"completed":[{"id":"1"}],"hasNext":false}
+`,
+			}, withStreamingResponse()))
+
+			t.Run("single deferred field with label in the deferSpec=20220824 format", runWithoutError(ExecutionEngineTestCase{
+				schema: schema,
+				operation: func(t *testing.T) graphql.Request {
+					return graphql.Request{
+						OperationName: "DeferUserTitle",
+						Query: `
+						query DeferUserTitle {
+							user {
+								name
+								... @defer(label: "titleLabel") {
+									title
+								}
+							}
+						}`,
+					}
+				},
+				dataSources:   tc.dataSources,
+				engineOptions: []ExecutionOptions{withLegacyDefer()},
+				expectedResponse: `{"data":{"user":{"name":"Black"}},"hasNext":true}
+{"incremental":[{"data":{"title":"Sabbat"},"path":["user"],"label":"titleLabel"}],"hasNext":false}
 `,
 			}, withStreamingResponse()))
 
@@ -2524,6 +2554,33 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 {"incremental":[{"data":{"items":[{"id":"1"},{"id":"2"}]},"id":"1"}],"completed":[{"id":"1"}],"pending":[{"id":"2","path":["items"]}],"hasNext":true}
 {"incremental":[{"data":{"subItems":[{"id":"s1"},{"id":"s2"}]},"id":"2","subPath":[0]},{"data":{"subItems":[{"id":"s3"}]},"id":"2","subPath":[1]}],"completed":[{"id":"2"}],"pending":[{"id":"3","path":["items"]}],"hasNext":true}
 {"incremental":[{"data":{"description":"Desc1"},"id":"3","subPath":[0,"subItems",0]},{"data":{"description":"Desc2"},"id":"3","subPath":[0,"subItems",1]},{"data":{"description":"Desc3"},"id":"3","subPath":[1,"subItems",0]}],"completed":[{"id":"3"}],"hasNext":false}
+`,
+			}, withStreamingResponse()))
+
+			t.Run("items subItems and description all in separate nested defers in the deferSpec=20220824 format", runWithoutError(ExecutionEngineTestCase{
+				schema: schema,
+				operation: func(t *testing.T) graphql.Request {
+					return graphql.Request{Query: `
+						{
+							... @defer {
+								items {
+									id
+									... @defer(label: "sub") {
+										subItems {
+											id
+											... @defer { description }
+										}
+									}
+								}
+							}
+						}`}
+				},
+				dataSources:   dataSources,
+				engineOptions: []ExecutionOptions{withLegacyDefer()},
+				expectedResponse: `{"data":{},"hasNext":true}
+{"incremental":[{"data":{"items":[{"id":"1"},{"id":"2"}]},"path":[]}],"hasNext":true}
+{"incremental":[{"data":{"subItems":[{"id":"s1"},{"id":"s2"}]},"path":["items",0],"label":"sub"},{"data":{"subItems":[{"id":"s3"}]},"path":["items",1],"label":"sub"}],"hasNext":true}
+{"incremental":[{"data":{"description":"Desc1"},"path":["items",0,"subItems",0]},{"data":{"description":"Desc2"},"path":["items",0,"subItems",1]},{"data":{"description":"Desc3"},"path":["items",1,"subItems",0]}],"hasNext":false}
 `,
 			}, withStreamingResponse()))
 		})
