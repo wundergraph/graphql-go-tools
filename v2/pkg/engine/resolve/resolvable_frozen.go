@@ -119,7 +119,7 @@ func (r *Resolvable) ResolveFrozenNode(frozen *FrozenResponse, data *astjson.Val
 	if hasErrors {
 		return fmt.Errorf("error resolving node: %w", r.printErr)
 	}
-	return nil
+	return r.printErr
 }
 
 // ResolveFrozenDeferBatch renders an incremental @defer batch from a FrozenResponse.
