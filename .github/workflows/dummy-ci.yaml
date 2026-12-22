@@ -8,6 +8,7 @@ on:
       - 'LICENSE'
       - 'README.md'
       - 'release-please-config.json'
+      - 'context7.json'
 jobs:
   ci:
     name: CI Success
