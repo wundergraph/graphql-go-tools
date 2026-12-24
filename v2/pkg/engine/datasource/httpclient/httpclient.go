@@ -63,7 +63,12 @@ func wrapQuotesIfString(b []byte) []byte {
 
 	inType := gjson.ParseBytes(b).Type
 	switch inType {
-	case gjson.Number, gjson.String:
+	case gjson.Number:
+		// gjson infers numbers from a prefix, even for bare gRPC targets like "notifications:8443".
+		if json.Valid(b) {
+			return b
+		}
+	case gjson.String:
 		return b
 	case gjson.JSON:
 		var value any
