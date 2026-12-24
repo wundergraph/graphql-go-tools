@@ -55,16 +55,15 @@ func (i *Input) AppendInputBytes(bytes []byte) (ref ByteSliceReference) {
 
 // AppendInputString appends source text verbatim and returns its range in RawBytes.
 // Use it for GraphQL names, syntax, or literal text that is already escaped.
-// To encode a Go string value for a regular GraphQL string, use [Input.AppendEscapedStringContent].
+// To encode a Go string value for a regular GraphQL string, use [Input.AppendStringContent].
 func (i *Input) AppendInputString(input string) ByteSliceReference {
 	return i.AppendInputBytes([]byte(input))
 }
 
-// AppendEscapedStringContent appends a UTF-8 value as the content of a regular
-// GraphQL string. It escapes quotes, backslashes, and control characters and omits
-// the surrounding quotes. Use the returned range as the Content of a [StringValue]
-// with BlockString set to false.
-func (i *Input) AppendEscapedStringContent(value string) ByteSliceReference {
+// AppendStringContent escapes value and appends it as the content
+// of a regular GraphQL string, without the surrounding quotes.
+// Pass the original, unescaped Go string.
+func (i *Input) AppendStringContent(value string) ByteSliceReference {
 	start := len(i.RawBytes)
 	i.RawBytes = escape.JSONString(i.RawBytes, value)
 	i.Length = len(i.RawBytes)

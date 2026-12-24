@@ -217,7 +217,7 @@ func (d *Document) ImportVariableValueArgument(argName, variableName ByteSlice) 
 // Pass the unescaped UTF-8 value as it should read after printing and parsing.
 func (d *Document) AddStringArgument(name, value string) int {
 	strValueRef := d.AddStringValue(StringValue{
-		Content: d.Input.AppendEscapedStringContent(value),
+		Content: d.Input.AppendStringContent(value),
 	})
 
 	arg := Argument{
