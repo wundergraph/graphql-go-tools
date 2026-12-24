@@ -9,6 +9,71 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestStringValueAsString(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		content string
+		want    string
+		block   bool
+	}{
+		{`a \"b\" \\ \/ \t\n`, "a \"b\" \\ / \t\n", false},
+		{`a\\nb`, `a\nb`, false},
+		{`\u0041\uD83D\uDE00\u{1F600}`, "A😀😀", false},
+		{`\\u0041\\u{1F600}`, `\u0041\u{1F600}`, false},
+		{`\u{22}\n\u005C\u0031`, "\"\n\\1", false},
+		{`\uDF00\u{110000}\u12`, `\uDF00\u{110000}\u12`, false},
+		{`end\`, `end\`, false},
+		{`\q\n`, "\\q\n", false},
+		{`\u{41\u{42}`, `\u{41B`, false},
+		{`\u{D800}`, `\u{D800}`, false},
+		{`\uD800\u0041`, `\uD800A`, false},
+		{`a\nb`, `a\nb`, true},
+		{"\n    a\n      b\n    ", "a\n  b", true},
+	}
+
+	for _, tc := range cases {
+		var doc Document
+		ref := doc.ImportStringValue([]byte(tc.content), tc.block)
+		assert.Equal(t, tc.want, doc.StringValueAsString(ref), "%q (block=%t)", tc.content, tc.block)
+	}
+}
+
+func TestStringValueEquality(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		left, right string
+		equal       bool
+	}{
+		{`row\n\u{1F600}`, `row\u000A😀`, true},
+		{`\uD83D\uDE00`, `\u{1F600}`, true},
+		{`row\n1`, `row\n2`, false},
+		{`\u0041`, "AB", false},
+		{`\\n`, `\n`, false},
+		{"\xff", `\uFFFD`, false},
+	}
+	for _, tc := range cases {
+		var doc Document
+		left := doc.ImportStringValue([]byte(tc.left), false)
+		right := doc.ImportStringValue([]byte(tc.right), false)
+		assert.Equal(t, tc.equal, doc.StringValuesAreEquals(left, right), "%q and %q", tc.left, tc.right)
+	}
+}
+
+func TestStringValueEqualityAllocations(t *testing.T) {
+	prefixes := []string{`row\n`, `\u0041\u{1F600}`, `\u{xyz}`}
+	for _, prefix := range prefixes {
+		var doc Document
+		left := doc.ImportStringValue([]byte(prefix+"1"), false)
+		right := doc.ImportStringValue([]byte(prefix+"2"), false)
+		allocs := testing.AllocsPerRun(10, func() {
+			doc.StringValuesAreEquals(left, right)
+		})
+		assert.Zero(t, allocs, "%q", prefix)
+	}
+}
+
 func TestDocument_ValueToJSON(t *testing.T) {
 	run := func(prepareDoc func(doc *Document) Value, expectedOutput string) func(t *testing.T) {
 		operation := NewDocument()
@@ -101,7 +166,10 @@ func TestDocument_ValueToJSON(t *testing.T) {
 			Kind: ValueKindString,
 			Ref:  0,
 		}
-	}, `"foo\u0000bar\u0009baz\n"`))
+	}, `"foo\u0000bar\tbaz\n"`))
+	t.Run("GraphQL Unicode escape and literal backslash", run(func(doc *Document) Value {
+		return Value{Kind: ValueKindString, Ref: doc.ImportStringValue([]byte(`\u{41}/\\u0041`), false)}
+	}, `"A/\\u0041"`))
 	t.Run("ValueKindString - block", run(func(doc *Document) Value {
 		doc.Input.AppendInputString(`"""`)
 		doc.StringValues = append(doc.StringValues, StringValue{

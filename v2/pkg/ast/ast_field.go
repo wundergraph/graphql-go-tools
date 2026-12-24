@@ -294,7 +294,7 @@ func (d *Document) FieldDeferInfo(fieldRef int) (id int, label string, parentID 
 		return 0, "", 0, false
 	}
 	if labelValue, ok := d.DirectiveArgumentValueByName(directiveRef, []byte("label")); ok && labelValue.Kind == ValueKindString {
-		label = d.StringValueContentString(labelValue.Ref)
+		label = d.StringValueAsString(labelValue.Ref)
 	}
 	if parentValue, ok := d.DirectiveArgumentValueByName(directiveRef, []byte("parentDeferId")); ok && parentValue.Kind == ValueKindInteger {
 		parentID = int(d.IntValueAsInt(parentValue.Ref))

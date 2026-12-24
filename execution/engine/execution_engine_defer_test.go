@@ -529,6 +529,17 @@ func TestExecutionEngine_Execute_Defer(t *testing.T) {
 `,
 			}, withStreamingResponse()))
 
+			t.Run("escape sequences in a defer label", runWithoutError(ExecutionEngineTestCase{
+				schema: schema,
+				operation: func(t *testing.T) graphql.Request {
+					return graphql.Request{Query: `{ user { name ... @defer(label: "\u{41}/\\u0041") { title } } }`}
+				},
+				dataSources: tc.dataSources,
+				expectedResponse: `{"data":{"user":{"name":"Black"}},"pending":[{"id":"1","path":["user"],"label":"A/\\u0041"}],"hasNext":true}
+{"incremental":[{"data":{"title":"Sabbat"},"id":"1"}],"completed":[{"id":"1"}],"hasNext":false}
+`,
+			}, withStreamingResponse()))
+
 			t.Run("multiple deferred fields with label", runWithoutError(ExecutionEngineTestCase{
 				schema: schema,
 				operation: func(t *testing.T) graphql.Request {

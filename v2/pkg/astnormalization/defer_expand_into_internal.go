@@ -3,7 +3,6 @@ package astnormalization
 import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/ast"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astvisitor"
-	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/escape"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
 )
@@ -116,10 +115,7 @@ func (f *deferExpandIntoInternalVisitor) EnterInlineFragment(ref int) {
 	labelValue, hasLabel := f.operation.DirectiveArgumentValueByName(directiveRef, literal.LABEL)
 	label := ""
 	if hasLabel && labelValue.Kind == ast.ValueKindString {
-		label = f.operation.StringValueContentString(labelValue.Ref)
-		if f.operation.StringValueIsBlockString(labelValue.Ref) {
-			label = string(escape.JSONString(nil, label))
-		}
+		label = f.operation.StringValueAsString(labelValue.Ref)
 	}
 
 	f.currentDeferId++

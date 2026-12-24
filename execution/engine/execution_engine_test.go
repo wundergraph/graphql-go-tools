@@ -55,7 +55,7 @@ func mustConfiguration(t *testing.T, input graphql_datasource.ConfigurationInput
 func mustFactory(t testing.TB, httpClient *http.Client) plan.PlannerFactory[graphql_datasource.Configuration] {
 	t.Helper()
 
-	factory, err := graphql_datasource.NewFactory(context.Background(), httpClient, graphql_datasource.NewGraphQLSubscriptionClient(context.Background(),
+	factory, err := graphql_datasource.NewFactory(t.Context(), httpClient, graphql_datasource.NewGraphQLSubscriptionClient(t.Context(),
 		graphql_datasource.WithUpgradeClient(httpClient), graphql_datasource.WithStreamingClient(httpClient)))
 	require.NoError(t, err)
 
@@ -85,8 +85,6 @@ func runExecutionTest(testCase ExecutionEngineTestCase, withError bool, expected
 			// DatasourceVisitor:             true,
 		}
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
 		var opts _executionTestOptions
 		for _, option := range options {
 			option(&opts)
@@ -105,7 +103,7 @@ func runExecutionTest(testCase ExecutionEngineTestCase, withError bool, expected
 			ValidateRequiredExternalFields:               opts.validateRequiredExternalFields,
 		}
 		resolveOpts.ResolvableOptions.EnableCostControl = opts.computeCosts
-		engine, err := NewExecutionEngine(ctx, abstractlogger.Noop{}, engineConf, resolveOpts)
+		engine, err := NewExecutionEngine(t.Context(), abstractlogger.Noop{}, engineConf, resolveOpts)
 		require.NoError(t, err)
 
 		operation := testCase.operation(t)
@@ -126,9 +124,7 @@ func runExecutionTest(testCase ExecutionEngineTestCase, withError bool, expected
 			})
 		}
 
-		execCtx, execCtxCancel := context.WithCancel(context.Background())
-		execCtx = context.WithValue(execCtx, fetchSequencerCtxKey, seq)
-		defer execCtxCancel()
+		execCtx := context.WithValue(t.Context(), fetchSequencerCtxKey, seq)
 		deferWriter := &testExecutionDeferWriter{EngineResultWriter: &resultWriter}
 		engineOptions := append([]ExecutionOptions{WithDeferResponseWriter(deferWriter)}, testCase.engineOptions...)
 		err = engine.Execute(execCtx, &operation, &resultWriter, engineOptions...)

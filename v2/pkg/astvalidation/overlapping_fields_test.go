@@ -7,6 +7,9 @@ import (
 	"testing"
 	"text/template"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astnormalization"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafeparser"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
@@ -14,6 +17,70 @@ import (
 
 // inspired by: https://tech.xing.com/graphql-overlapping-fields-can-be-merged-fast-ea6e92e0a01
 func TestOverlappingFieldsCanBeMerged(t *testing.T) {
+	t.Parallel()
+
+	const stringArgumentSchema = `schema { query: Query } scalar String type Query { f(x: String): String }`
+
+	t.Run("parsed and programmatically added string arguments", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name       string
+			value      string
+			wantState  ValidationState
+			wantFields int
+		}{
+			{"tab", "a\tb", Valid, 1},
+			{"literal backslash and t", `a\tb`, Invalid, 2},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				definition := unsafeparser.ParseGraphqlDocumentString(stringArgumentSchema)
+				operation := unsafeparser.ParseGraphqlDocumentString("{ f(x: \"a\tb\") f }")
+				operation.AddArgumentToField(1, operation.AddStringArgument("x", tc.value))
+
+				var report operationreport.Report
+				state := DefaultOperationValidator().Validate(&operation, &definition, &report)
+				assert.Equal(t, tc.wantState, state, report.Error())
+
+				report.Reset()
+				astnormalization.NewWithOpts(astnormalization.WithExtractVariables()).NormalizeOperation(&operation, &definition, &report)
+				require.False(t, report.HasErrors(), report.Error())
+				assert.Len(t, operation.VariableDefinitions, tc.wantFields)
+				root := operation.OperationDefinitions[0].SelectionSet
+				assert.Len(t, operation.SelectionSets[root].SelectionRefs, tc.wantFields)
+			})
+		}
+	})
+
+	t.Run("equivalent regular and block strings share one variable", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct{ escaped, literal string }{
+			{`\u2028`, "\u2028"},
+			{`\u2029`, "\u2029"},
+			{`\b`, "\b"},
+			{`\f`, "\f"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.escaped, func(t *testing.T) {
+				t.Parallel()
+
+				definition := unsafeparser.ParseGraphqlDocumentString(stringArgumentSchema)
+				query := fmt.Sprintf(`{ f(x: "a%sb") f(x: """a%sb""") }`, tc.escaped, tc.literal)
+				operation := unsafeparser.ParseGraphqlDocumentString(query)
+
+				var report operationreport.Report
+				astnormalization.NewWithOpts(astnormalization.WithExtractVariables()).NormalizeOperation(&operation, &definition, &report)
+				require.False(t, report.HasErrors(), report.Error())
+				assert.Len(t, operation.VariableDefinitions, 1)
+				state := DefaultOperationValidator().Validate(&operation, &definition, &report)
+				assert.Equal(t, Valid, state, report.Error())
+			})
+		}
+	})
 
 	t.Run("valid", func(t *testing.T) {
 		definitionBytes := RenderTemplate(5, OverlappingFieldsDefinition)
