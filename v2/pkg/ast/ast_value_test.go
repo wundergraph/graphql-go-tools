@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestDocument_StringValueAsString(t *testing.T) {
+func TestStringValueAsString(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -36,6 +36,41 @@ func TestDocument_StringValueAsString(t *testing.T) {
 		var doc Document
 		ref := doc.ImportStringValue([]byte(tc.content), tc.block)
 		assert.Equal(t, tc.want, doc.StringValueAsString(ref), "%q (block=%t)", tc.content, tc.block)
+	}
+}
+
+func TestStringValueEquality(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		left, right string
+		equal       bool
+	}{
+		{`row\n\u{1F600}`, `row\u000A😀`, true},
+		{`\uD83D\uDE00`, `\u{1F600}`, true},
+		{`row\n1`, `row\n2`, false},
+		{`\u0041`, "AB", false},
+		{`\\n`, `\n`, false},
+		{"\xff", `\uFFFD`, false},
+	}
+	for _, tc := range cases {
+		var doc Document
+		left := doc.ImportStringValue([]byte(tc.left), false)
+		right := doc.ImportStringValue([]byte(tc.right), false)
+		assert.Equal(t, tc.equal, doc.StringValuesAreEquals(left, right), "%q and %q", tc.left, tc.right)
+	}
+}
+
+func TestStringValueEqualityAllocations(t *testing.T) {
+	prefixes := []string{`row\n`, `\u0041\u{1F600}`, `\u{xyz}`}
+	for _, prefix := range prefixes {
+		var doc Document
+		left := doc.ImportStringValue([]byte(prefix+"1"), false)
+		right := doc.ImportStringValue([]byte(prefix+"2"), false)
+		allocs := testing.AllocsPerRun(10, func() {
+			doc.StringValuesAreEquals(left, right)
+		})
+		assert.Zero(t, allocs, "%q", prefix)
 	}
 }
 

@@ -116,7 +116,7 @@ func (d *Document) StringValuesAreEquals(left, right int) bool {
 	}
 	leftRaw := d.Input.ByteSliceString(leftValue.Content)
 	rightRaw := d.Input.ByteSliceString(rightValue.Content)
-	return leftRaw == rightRaw || escape.UnescapeGraphQLString(leftRaw) == escape.UnescapeGraphQLString(rightRaw)
+	return escape.EqualGraphQLStrings(leftRaw, rightRaw)
 }
 
 func (d *Document) AddStringValue(value StringValue) (ref int) {

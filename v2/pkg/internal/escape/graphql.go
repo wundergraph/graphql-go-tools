@@ -1,7 +1,6 @@
 package escape
 
 import (
-	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -31,6 +30,37 @@ func UnescapeGraphQLString(s string) string {
 	}
 	out.WriteString(s)
 	return out.String()
+}
+
+// EqualGraphQLStrings compares regular string values without building decoded strings.
+func EqualGraphQLStrings(left, right string) bool {
+	if left == right {
+		return true
+	}
+	if !strings.Contains(left, `\`) && !strings.Contains(right, `\`) {
+		return false
+	}
+	for len(left) > 0 && len(right) > 0 {
+		l, leftRest := readStringRune(left)
+		r, rightRest := readStringRune(right)
+		if l != r {
+			return false
+		}
+		left, right = leftRest, rightRest
+	}
+	return len(left) == len(right)
+}
+
+func readStringRune(s string) (rune, string) {
+	if s[0] == '\\' {
+		return readEscapedRune(s)
+	}
+	r, size := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError && size == 1 {
+		// Preserve byte equality for invalid UTF-8 accepted by the lexer.
+		r = -rune(s[0])
+	}
+	return r, s[size:]
 }
 
 // readEscapedRune reads one escape starting at the backslash and returns the
@@ -68,11 +98,11 @@ func readBracedScalar(s string) (rune, string, bool) {
 	if end < 0 || digits[end] != '}' {
 		return 0, s, false
 	}
-	value, err := strconv.ParseUint(digits[:end], 16, 32)
-	if err != nil || !utf8.ValidRune(rune(value)) {
+	value, ok := parseHexRune(digits[:end])
+	if !ok || !utf8.ValidRune(value) {
 		return 0, s, false
 	}
-	return rune(value), digits[end+1:], true
+	return value, digits[end+1:], true
 }
 
 // readUTF16Escape reads one fixed-width \uXXXX code unit.
@@ -81,9 +111,29 @@ func readUTF16Escape(s string) (rune, string, bool) {
 	if !ok || len(digits) < 4 {
 		return 0, s, false
 	}
-	unit, err := strconv.ParseUint(digits[:4], 16, 16)
-	if err != nil {
-		return 0, s, false
+	unit, ok := parseHexRune(digits[:4])
+	return unit, digits[4:], ok
+}
+
+// parseHexRune accepts surrogate code units for UTF-16 pairs. Invalid escapes
+// are literal text, so avoid allocating a parse error for each comparison.
+func parseHexRune(digits string) (rune, bool) {
+	var value rune
+	for _, c := range digits {
+		value <<= 4
+		switch {
+		case '0' <= c && c <= '9':
+			value += c - '0'
+		case 'a' <= c && c <= 'f':
+			value += c - 'a' + 10
+		case 'A' <= c && c <= 'F':
+			value += c - 'A' + 10
+		default:
+			return 0, false
+		}
+		if value > utf8.MaxRune {
+			return 0, false
+		}
 	}
-	return rune(unit), digits[4:], true
+	return value, len(digits) > 0
 }
