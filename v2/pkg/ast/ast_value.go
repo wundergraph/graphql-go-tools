@@ -2,7 +2,6 @@ package ast
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -149,24 +148,12 @@ func (d *Document) writeJSONValue(buf *bytes.Buffer, value Value) error {
 			buf.Write(literal.TRUE)
 		}
 	case ValueKindString:
-		if d.StringValueIsBlockString(value.Ref) {
-			content := d.BlockStringValueContentString(value.Ref)
-
-			enc := json.NewEncoder(buf)
-			enc.SetEscapeHTML(false)
-			if err := enc.Encode(content); err != nil {
-				return err
-			}
-
-			// Remove the extra newline that Encode adds
-			buf.Truncate(buf.Len() - 1)
-		} else {
-			buf.WriteByte('"')
-			if err := escape.WriteJSONString(buf, d.StringValueAsString(value.Ref)); err != nil {
-				return err
-			}
-			buf.WriteByte('"')
+		// Variable extraction compares JSON bytes, so both string forms need the same encoding.
+		buf.WriteByte('"')
+		if err := escape.WriteJSONString(buf, d.StringValueAsString(value.Ref)); err != nil {
+			return err
 		}
+		buf.WriteByte('"')
 	case ValueKindList:
 		buf.WriteByte(literal.LBRACK_BYTE)
 		for ii, ref := range d.ListValues[value.Ref].Refs {
