@@ -75,6 +75,7 @@ func FuzzPrintedDocumentParsesAsTheSameDocument(f *testing.F) {
 		"\"a\\\n  b\" type C",
 		"\"\"\"\n  one\n    two\\ \n\"\"\" query A(\"b \\\" c\" $d: Int) { e }",
 		"type A { \"\"\"  b\"\"\" c(\"\"\"\n d \\\"\"\" e \n\n\"\"\" f: Int): Int }",
+		`query @live { employees { id } }`,
 	}
 	for _, seed := range seeds {
 		f.Add(seed)

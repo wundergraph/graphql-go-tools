@@ -198,6 +198,8 @@ func TestRequest_IsIntrospectionQuery(t *testing.T) {
 		t.Run("with inline fragment", run(inlineFragmentedIntrospectionQueryType, true))
 		t.Run("with inline fragment on type query", run(inlineFragmentedIntrospectionQueryWithFragmentOnQuery, true))
 		t.Run("with fragment", run(fragmentedIntrospectionQuery, true))
+		t.Run("with repeated fragment spread", run(repeatedFragmentSpreadIntrospectionQuery, true))
+		t.Run("with nested fragment spreads", run(nestedFragmentSpreadIntrospectionQuery, true))
 	})
 
 	t.Run("type introspection query", func(t *testing.T) {
@@ -217,6 +219,14 @@ func TestRequest_IsIntrospectionQuery(t *testing.T) {
 		t.Run("type introspection query with additional non-introspection fields", run(nonTypeIntrospectionQueryWithAdditionalFields, false))
 		t.Run("schema introspection with multiple queries in payload", run(nonSchemaIntrospectionQueryWithMultipleQueries, false))
 		t.Run("type introspection with multiple queries in payload", run(nonTypeIntrospectionQueryWithMultipleQueries, false))
+		t.Run("data query in inline fragment on type query", run(nonIntrospectionQueryInInlineFragment, false))
+		t.Run("data query in inline fragment without type condition", run(nonIntrospectionQueryInUntypedInlineFragment, false))
+		t.Run("data query in fragment", run(nonIntrospectionQueryInFragment, false))
+		t.Run("schema introspection with additional non-introspection fields in inline fragment", run(nonSchemaIntrospectionQueryWithAdditionalFieldsInInlineFragment, false))
+		t.Run("schema introspection next to data query in fragment", run(nonSchemaIntrospectionQueryWithDataQueryInFragment, false))
+		t.Run("undefined fragment", run(nonIntrospectionQueryWithUndefinedFragment, false))
+		t.Run("self referencing fragment", run(nonIntrospectionQueryWithSelfReferencingFragment, false))
+		t.Run("data query in nested fragment", run(nonIntrospectionQueryInNestedFragment, false))
 	})
 }
 
@@ -300,5 +310,15 @@ const nonSchemaIntrospectionQueryWithAdditionalFields = `{"operationName":"Intro
 const nonTypeIntrospectionQueryWithAdditionalFields = `{"operationName":"IntrospectionQuery","query":"query IntrospectionQuery { __type(name: \"Droid\") { name } user { name account { balance } } }"}`
 const nonSchemaIntrospectionQueryWithMultipleQueries = `{"operationName":"Hello","query":"query Hello { world } query IntrospectionQuery { __schema { types { name } } }"}`
 const nonTypeIntrospectionQueryWithMultipleQueries = `{"operationName":"Hello","query":"query Hello { world } query IntrospectionQuery { __type(name: \"Droid\") { name } }"}`
+const nonIntrospectionQueryInInlineFragment = `{"query":"{ ... on Query { hero { name } } }"}`
+const nonIntrospectionQueryInUntypedInlineFragment = `{"query":"{ ... { hero { name } } }"}`
+const nonIntrospectionQueryInFragment = `{"query":"{ ...HeroFragment } fragment HeroFragment on Query { hero { name } }"}`
+const nonSchemaIntrospectionQueryWithAdditionalFieldsInInlineFragment = `{"query":"{ ... on Query { __schema { types { name } } hero { name } } }"}`
+const nonSchemaIntrospectionQueryWithDataQueryInFragment = `{"query":"{ __schema { types { name } } ...HeroFragment } fragment HeroFragment on Query { hero { name } }"}`
+const nonIntrospectionQueryWithUndefinedFragment = `{"query":"{ ...MissingFragment }"}`
+const nonIntrospectionQueryWithSelfReferencingFragment = `{"query":"{ ...LoopFragment } fragment LoopFragment on Query { ...LoopFragment }"}`
+const repeatedFragmentSpreadIntrospectionQuery = `{"query":"{ ...SchemaFragment ...SchemaFragment } fragment SchemaFragment on Query { __schema { types { name } } }"}`
+const nestedFragmentSpreadIntrospectionQuery = `{"query":"{ ...OuterFragment } fragment OuterFragment on Query { ...InnerFragment } fragment InnerFragment on Query { __schema {types { name } } }"}`
+const nonIntrospectionQueryInNestedFragment = `{"query":"{ ...OuterFragment } fragment OuterFragment on Query { __schema { types { name } } ...InnerFragment } fragment InnerFragment on Query { hero { name } }"}`
 
 const mutationQuery = `{"operationName":null,"query":"mutation Foo {bar}"}`
