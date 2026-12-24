@@ -326,6 +326,7 @@ func TestAssembleGraphQLRequestInputQuotesBareGRPCTargets(t *testing.T) {
 		"-edge:8443",
 	} {
 		t.Run(target, func(t *testing.T) {
+			t.Parallel()
 			input := AssembleGraphQLRequestInput([]byte(`{}`), []byte(`{me{id}}`), []byte(`{}`), target, "POST")
 			var envelope struct{ URL string }
 			require.NoError(t, json.Unmarshal(input, &envelope), "%s", input)
