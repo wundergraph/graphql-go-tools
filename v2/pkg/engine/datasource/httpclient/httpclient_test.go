@@ -314,6 +314,38 @@ func TestSetInputURLEscapesLiteral(t *testing.T) {
 	assert.Equal(t, `{"url":"http://example.test/?value=part\\name"}`, string(input))
 }
 
+func TestAssembleGraphQLRequestInputQuotesBareGRPCTargets(t *testing.T) {
+	t.Parallel()
+
+	for _, target := range []string{
+		"test-svc.ns.svc.cluster.local:8443",
+		"test-svc:8443",
+		"Test:8443",
+		"Nodes:8443",
+		"1st-svc:8443",
+		"-edge:8443",
+	} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			input := AssembleGraphQLRequestInput([]byte(`{}`), []byte(`{me{id}}`), []byte(`{}`), target, "POST")
+			var envelope struct{ URL string }
+			require.NoError(t, json.Unmarshal(input, &envelope), "%s", input)
+			assert.Equal(t, target, envelope.URL)
+		})
+	}
+}
+
+func TestWrapQuotesIfStringPreservesOnlyValidJSONNumbers(t *testing.T) {
+	t.Parallel()
+
+	for _, number := range []string{"42", "-1.5", "1e3"} {
+		assert.Equal(t, number, string(wrapQuotesIfString([]byte(number))))
+	}
+	for _, value := range []string{"nan", "Infinity", "01"} {
+		assert.Equal(t, `"`+value+`"`, string(wrapQuotesIfString([]byte(value))))
+	}
+}
+
 func TestAssembleGraphQLRequestInput(t *testing.T) {
 	variables := []byte(`{"representations":[$$0$$]}`)
 	query := []byte(`query{me{id}}`)
