@@ -151,6 +151,7 @@ vary: [String]! = []) on QUERY directive @include(if: Boolean!) repeatable on FI
 							...aliasedLyingFieldTargetNotDefined
 						}
 					}`, "{dog {...aliasedLyingFieldTargetNotDefined}}")
+		run(t, `query @live { employees { id } }`, `query@live {employees {id}}`)
 	})
 	t.Run("arguments", func(t *testing.T) {
 		run(t, `
