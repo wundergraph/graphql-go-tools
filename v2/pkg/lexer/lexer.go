@@ -226,42 +226,31 @@ func (l *Lexer) readDigit(tok *token.Token) {
 
 func (l *Lexer) readFloat(hasReadExponentAlready bool, tok *token.Token) {
 
-	var r byte
-	for {
-		r = l.peekRune(false)
-		if !runeIsDigit(r) {
-			break
+	hasExponent := hasReadExponentAlready
+	if !hasExponent {
+		for runeIsDigit(l.peekRune(false)) {
+			l.readRune()
 		}
-		l.readRune()
-	}
 
-	if hasReadExponentAlready {
-		float := keyword.FLOAT
-		tok.Keyword = float
-		tok.SetEnd(l.input.InputPosition, l.input.TextPosition)
-		return
-	}
-
-	optionalExponent := l.peekRune(false)
-	if optionalExponent == runes.EXPONENT_LOWER || optionalExponent == runes.EXPONENT_UPPER {
-		l.readRune()
-	}
-
-	optionalPlusMinus := l.peekRune(false)
-	if optionalPlusMinus == runes.SUB || optionalPlusMinus == runes.ADD {
-		l.readRune()
-	}
-
-	for {
-		r = l.peekRune(false)
-		if !runeIsDigit(r) {
-			break
+		optionalExponent := l.peekRune(false)
+		if optionalExponent == runes.EXPONENT_LOWER || optionalExponent == runes.EXPONENT_UPPER {
+			l.readRune()
+			hasExponent = true
 		}
-		l.readRune()
 	}
 
-	float := keyword.FLOAT
-	tok.Keyword = float
+	if hasExponent {
+		optionalPlusMinus := l.peekRune(false)
+		if optionalPlusMinus == runes.SUB || optionalPlusMinus == runes.ADD {
+			l.readRune()
+		}
+
+		for runeIsDigit(l.peekRune(false)) {
+			l.readRune()
+		}
+	}
+
+	tok.Keyword = keyword.FLOAT
 	tok.SetEnd(l.input.InputPosition, l.input.TextPosition)
 }
 
