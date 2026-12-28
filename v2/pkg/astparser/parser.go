@@ -626,6 +626,27 @@ func (p *Parser) parseFloatValue(negativeSign *position.Position) (ref int, pos 
 		return ast.InvalidRef, position.Position{}
 	}
 
+	// An exponent must contain at least one digit.
+	// https://spec.graphql.org/September2025/#sec-Float-Value
+	raw := p.document.Input.ByteSlice(value.Literal)
+	if len(raw) > 0 {
+		switch raw[len(raw)-1] {
+		case 'e', 'E', '+', '-':
+			if !p.report.HasErrors() {
+				p.report.AddExternalError(operationreport.ExternalError{
+					Message: fmt.Sprintf("invalid float - missing exponent digits: %q", string(raw)),
+					Locations: []operationreport.Location{
+						{
+							Line:   value.TextPosition.LineStart,
+							Column: value.TextPosition.CharStart,
+						},
+					},
+				})
+			}
+			return ast.InvalidRef, position.Position{}
+		}
+	}
+
 	floatValue := ast.FloatValue{
 		Raw: value.Literal,
 	}
